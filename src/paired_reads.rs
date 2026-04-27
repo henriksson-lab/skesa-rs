@@ -483,7 +483,7 @@ fn most_likely_extension_matches(
         if successors.is_empty() {
             return false;
         }
-        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
         let successor = successors[0];
         if successor.nt != expected {
             return false;
@@ -506,7 +506,7 @@ fn most_likely_extension_matches_flat(
         if successors.is_empty() {
             return false;
         }
-        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
         let successor = successors[0];
         if successor.nt != expected {
             return false;
@@ -735,11 +735,9 @@ fn most_likely_extension_from(
         if successors.is_empty() {
             return extension;
         }
-        // C++ MostLikelyExtension breaks abundance ties by lex-smallest nt
-        // (graphdigger.hpp:1782-1788). Without the secondary key, Rust would
-        // pick whichever entry the underlying graph iteration happens to put
-        // first.
-        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+        // C++ MostLikelyExtension sorts only by abundance; equal-abundance
+        // successors keep the graph iteration order used by GetNodeSuccessors.
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
         let successor = successors[0];
         extension.push(successor.nt);
         node = successor.kmer;
@@ -761,7 +759,7 @@ fn most_likely_extension_from_flat(
         if successors.is_empty() {
             return extension;
         }
-        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
         let successor = successors[0];
         extension.push(successor.nt);
         node = successor.kmer;
@@ -955,21 +953,18 @@ fn clip_read_for_connection(
     }
 }
 
-fn extend_connected_read(
+fn extend_connected_read_from_nodes(
     read: &str,
+    first_left_node: crate::kmer::Kmer,
+    last_right_node: crate::kmer::Kmer,
     kmers: &KmerCount,
     kmer_len: usize,
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
 ) -> String {
-    if read.len() < kmer_len {
-        return read.to_string();
-    }
-
-    let first = crate::kmer::Kmer::from_kmer_str(&read[..kmer_len]);
     let left_on_reverse = stringent_extension_from(
-        first.revcomp(kmer_len),
+        first_left_node.revcomp(kmer_len),
         kmers,
         kmer_len,
         kmer_len,
@@ -979,9 +974,8 @@ fn extend_connected_read(
     );
     let left = reverse_complement(&left_on_reverse);
 
-    let last = crate::kmer::Kmer::from_kmer_str(&read[read.len() - kmer_len..]);
     let right = stringent_extension_from(
-        last,
+        last_right_node,
         kmers,
         kmer_len,
         kmer_len,
@@ -1922,8 +1916,10 @@ fn connect_pairs_one_group(
             if !merged.is_empty() {
                 let merged_before_extension_len = merged.len();
                 let merged = if extend_connected {
-                    extend_connected_read(
+                    extend_connected_read_from_nodes(
                         &merged,
+                        nodes1[0],
+                        *nodes2.last().unwrap(),
                         kmers,
                         kmer_len,
                         fraction,
@@ -1978,7 +1974,7 @@ fn connect_pairs_one_group(
                     is_stranded,
                 );
                 let left_extension = reverse_complement(&left_extension);
-                not_connected.push_back_str(&format!("{left_extension}{read1}"));
+                let left_read = format!("{left_extension}{read1}");
                 let right_extension = stringent_extension_from(
                     *nodes2.last().unwrap(),
                     kmers,
@@ -1989,16 +1985,20 @@ fn connect_pairs_one_group(
                     is_stranded,
                 );
                 read2_rc.push_str(&right_extension);
-                not_connected.push_back_str(&reverse_complement(&read2_rc));
-            } else if debug_pair_job && pair_idx < 25 {
-                eprintln!(
-                    "RUST_PAIR idx={} status=none r1_len={} r2_len={} last={} first2={}",
-                    pair_idx,
-                    read1.len(),
-                    read2_rc.len(),
-                    last_kmer.to_kmer_string(kmer_len),
-                    first_kmer2.to_kmer_string(kmer_len),
-                );
+                let right_read = reverse_complement(&read2_rc);
+                not_connected.push_back_str(&left_read);
+                not_connected.push_back_str(&right_read);
+            } else {
+                if debug_pair_job && pair_idx < 25 {
+                    eprintln!(
+                        "RUST_PAIR idx={} status=none r1_len={} r2_len={} last={} first2={}",
+                        pair_idx,
+                        read1.len(),
+                        read2_rc.len(),
+                        last_kmer.to_kmer_string(kmer_len),
+                        first_kmer2.to_kmer_string(kmer_len),
+                    );
+                }
             }
         }
     }

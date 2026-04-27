@@ -4,7 +4,7 @@ Pure Rust port of NCBI's [SKESA](https://github.com/ncbi/SKESA) (Strategic K-mer
 
 Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi/SKESA/commit/27caba2ed075c7f44dd5bd4a24332c23b5b2bdaa), 2024-10-11)
 
-* 2026-04-26: This crate has only passed a bare minimum of testing. Still slower than original SKESA. Use on own risk
+* 2026-04-27: This crate has only passed a bare minimum of testing. Current local `--cores 4` SKESA benchmarks are roughly on par with the original. Use at your own risk
 
 
 ## This is an LLM-mediated faithful (hopefully) translation, not the original code!
@@ -92,14 +92,14 @@ packed count fields, and loader behavior.
 ## Building
 
 ```bash
-# Library + CLI (default)
+# Library only (default; no clap dependency)
 cargo build --release
 
-# Library only (no clap dependency)
-cargo build --release --no-default-features
+# Library + CLI
+cargo build --release --features cli
 
 # Native CPU optimizations (recommended for benchmarking)
-RUSTFLAGS="-C target-cpu=native" cargo build --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release --features cli
 ```
 
 ## Usage
@@ -190,6 +190,18 @@ Use `tools/benchmark_command.py` for parity/performance measurements so Rust and
 bundled C++ commands record the same metadata. Put large temporary inputs,
 outputs, and JSON results under `/husky/henriksson/for_claude/skesa` when that
 path is writable in the current environment.
+
+Current local diagnostic snapshot (`SRR1703350_10x`, paired FASTQ.gz, `--cores 4`,
+`--kmer 21 --min-count 2 --vector-percent 1.0 --estimated-kmers 100
+--min-contig 200`, contigs-only output):
+
+| implementation | wall time | CPU time | max RSS | output SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| Rust `target/release/skesa-rs` | `1:23.80` | `211.13s` | `785,596 KB` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
+| bundled C++ `SKESA/skesa` | `1:41.16` | `225.57s` | `781,940 KB` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
+
+Treat this as a local diagnostic run, not a portable performance claim. The Rust
+and C++ output files were compared byte-for-byte for this snapshot.
 
 ```bash
 python3 tools/benchmark_command.py \

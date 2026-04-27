@@ -23,6 +23,23 @@
         "https://github.com/ncbi/SKESA",
         "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=SRR1703350&result=read_run&fields=run_accession,fastq_ftp,fastq_md5,fastq_bytes&format=tsv&download=false"
       ]
+    },
+    {
+      "id": "srr1703350_10x",
+      "accession": "SRR1703350",
+      "organism": "README example paired-end run",
+      "library_layout": "PAIRED",
+      "subsets": [
+        {
+          "records_per_file": 50000,
+          "filename_template": "SRR1703350_10x_{index}.fastq.gz"
+        }
+      ],
+      "notes": "Larger gzipped subset of the upstream SKESA README example run, used by the ignored Rust-only --cores 4 smoke benchmark. It is kept external because the compressed subset is tens of megabytes.",
+      "source_urls": [
+        "https://github.com/ncbi/SKESA",
+        "https://www.ebi.ac.uk/ena/portal/api/filereport?accession=SRR1703350&result=read_run&fields=run_accession,fastq_ftp,fastq_md5,fastq_bytes&format=tsv&download=false"
+      ]
     }
   ]
 }

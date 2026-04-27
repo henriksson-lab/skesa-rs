@@ -1,11 +1,12 @@
 [package]
 name = "skesa-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Rust port of NCBI's SKESA genome assembler"
 license = "Unlicense"
 readme = "README.md"
 documentation = "https://docs.rs/skesa-rs"
+repository = "https://github.com/henriksson-lab/skesa-rs"
 keywords = ["bioinformatics", "assembly", "genome", "kmer", "debruijn"]
 categories = ["science", "command-line-utilities"]
 include = [
@@ -13,6 +14,7 @@ include = [
     "build.rs",
     "examples/streaming_noodles.rs",
     "src/**/*.rs",
+    "tests/*.rs",
     "tests/data/**",
     "Cargo.toml",
     "Cargo.lock",
@@ -41,6 +43,14 @@ required-features = ["cli"]
 [[bench]]
 name = "kmer_bench"
 harness = false
+
+[[test]]
+name = "edge_cases"
+required-features = ["cli"]
+
+[[test]]
+name = "integration_tests"
+required-features = ["cli"]
 
 [profile.release]
 lto = "thin"

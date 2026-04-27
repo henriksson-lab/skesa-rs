@@ -270,26 +270,32 @@ fn count_chunked(
         }
 
         // For each bucket index in this cycle's range, merge the per-ReadPair
-        // contributions, sort, and uniq. Buckets in this cycle process in
-        // parallel — they're independent.
-        let cycle_uniq: Vec<KmerCount> = (0..active)
+        // contributions, sort, and uniq. Consume `raw` so each bucket job owns
+        // its source vectors and can release them as soon as that bucket is
+        // merged, mirroring C++ SortAndMergeJob's swap/release behavior.
+        let mut bucket_groups: Vec<Vec<KmerCount>> = (0..active).map(|_| Vec::new()).collect();
+        for per_read_pair in raw {
+            for (bucket_offset, bucket) in per_read_pair.into_iter().enumerate() {
+                bucket_groups[bucket_offset].push(bucket);
+            }
+        }
+
+        let cycle_uniq: Vec<KmerCount> = bucket_groups
             .into_par_iter()
-            .map(|bucket_offset| {
-                let mut merged = KmerCount::new(kmer_len);
-                let total: usize = raw.iter().map(|p| p[bucket_offset].size()).sum();
-                merged.reserve(total);
-                for partial in &raw {
-                    merged.push_back_elements_from(&partial[bucket_offset]);
+            .map(|mut group| {
+                let mut merged = group.pop().unwrap_or_else(|| KmerCount::new(kmer_len));
+                if !group.is_empty() {
+                    let total = merged.size() + group.iter().map(KmerCount::size).sum::<usize>();
+                    merged.reserve(total.saturating_sub(merged.size()));
+                    for partial in group {
+                        merged.append_elements_from(partial);
+                    }
                 }
                 merged.sort_and_uniq(min_count as u32);
                 merged.shrink_to_fit();
                 merged
             })
             .collect();
-
-        // raw drops here, freeing the cycle's raw-kmer memory before the next
-        // cycle allocates its own batch.
-        drop(raw);
 
         all_sorted_buckets.extend(cycle_uniq);
     }

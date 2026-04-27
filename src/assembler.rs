@@ -34,6 +34,8 @@ pub struct AssemblerParams {
     pub allow_snps: bool,
     pub ncores: usize,
     pub memory_gb: usize,
+    pub retain_all_iterations: bool,
+    pub retain_all_graphs: bool,
 }
 
 impl Clone for AssemblerParams {
@@ -52,6 +54,8 @@ impl Clone for AssemblerParams {
             allow_snps: self.allow_snps,
             ncores: self.ncores,
             memory_gb: self.memory_gb,
+            retain_all_iterations: self.retain_all_iterations,
+            retain_all_graphs: self.retain_all_graphs,
         }
     }
 }
@@ -72,6 +76,8 @@ impl Default for AssemblerParams {
             allow_snps: false,
             ncores: 1,
             memory_gb: 32,
+            retain_all_iterations: true,
+            retain_all_graphs: true,
         }
     }
 }
@@ -205,7 +211,13 @@ pub fn run_assembly_with_output(
         if params.allow_snps {
             graph_digger::check_repeats(&mut contigs, &kmers, params.min_kmer, &digger_params);
         }
-        connect_and_extend_contigs(&mut contigs, &kmers, params.min_kmer, &digger_params, output);
+        connect_and_extend_contigs(
+            &mut contigs,
+            &kmers,
+            params.min_kmer,
+            &digger_params,
+            output,
+        );
         contigs.sort();
 
         eprintln!(
@@ -224,7 +236,9 @@ pub fn run_assembly_with_output(
 
         eprintln!("Seeds: {}", contigs.len());
 
-        all_iterations.push(contigs.clone());
+        if params.retain_all_iterations {
+            all_iterations.push(contigs.clone());
+        }
 
         if params.allow_snps {
             graph_digger::check_repeats(&mut contigs, &kmers, params.min_kmer, &digger_params);
@@ -251,13 +265,21 @@ pub fn run_assembly_with_output(
             new_seeds.len()
         );
         contigs.extend(new_seeds);
-        connect_and_extend_contigs(&mut contigs, &kmers, params.min_kmer, &digger_params, output);
+        connect_and_extend_contigs(
+            &mut contigs,
+            &kmers,
+            params.min_kmer,
+            &digger_params,
+            output,
+        );
         contigs.sort();
         contigs
     };
 
     if seeds.is_empty() {
-        all_iterations.push(contigs.clone());
+        if params.retain_all_iterations {
+            all_iterations.push(contigs.clone());
+        }
     }
 
     let mut current_contigs = contigs;
@@ -494,7 +516,9 @@ pub fn run_assembly_with_output(
             );
             current_contigs.sort();
 
-            all_iterations.push(current_contigs.clone());
+            if params.retain_all_iterations {
+                all_iterations.push(current_contigs.clone());
+            }
             graphs.push((kmer_len, iter_kmers));
             let iter_cleanup_graph = Some(crate::clean_reads::CleanupGraphParams {
                 kmers: &graphs.last().expect("current graph exists").1,
@@ -606,6 +630,7 @@ Connecting mate pairs using kmer length: {}",
                     let read = iter.get();
                     if read.len() > max_kmer {
                         combined_connected_reads.push_back_str(&read);
+                        connected_reads.push_back_str(&read);
                         added += 1;
                     }
                     iter.advance();
@@ -703,8 +728,12 @@ Connecting mate pairs using kmer length: {}",
                     output,
                 );
                 current_contigs.sort();
-                all_iterations.push(current_contigs.clone());
-                graphs.push((kmer_len, paired_kmers));
+                if params.retain_all_iterations {
+                    all_iterations.push(current_contigs.clone());
+                }
+                if params.retain_all_graphs || params.allow_snps {
+                    graphs.push((kmer_len, paired_kmers));
+                }
             }
         }
     }
@@ -795,11 +824,11 @@ Connecting mate pairs using kmer length: {}",
     current_contigs.sort();
 
     let contigs_above_min: Vec<_> = current_contigs;
-    if seeds.is_empty() {
+    if params.retain_all_iterations && seeds.is_empty() {
         if let Some(last_iteration) = all_iterations.last_mut() {
             *last_iteration = contigs_above_min.clone();
         }
-    } else {
+    } else if params.retain_all_iterations {
         all_iterations.push(contigs_above_min.clone());
     }
     let total_genome: usize = contigs_above_min.iter().map(|c| c.len_min()).sum();

@@ -438,7 +438,7 @@ fn find_successors_direct(
     current: &Kmer,
     kmer_len: usize,
     max_kmer: &Kmer,
-    low_count: usize,
+    _low_count: usize,
 ) -> Vec<SuccessorCandidate> {
     // Mirror C++ `DBGraph::GetNodeSuccessors` (DBGraph.hpp:249-267) which
     // consults the precomputed branch bitmask in the kmer count's high byte.
@@ -480,14 +480,12 @@ fn find_successors_direct(
         if idx < kmers.size() {
             let count = kmers.get_count(idx);
             let total_count = (count & 0xFFFF_FFFF) as u32;
-            if total_count >= low_count as u32 {
-                successors.push(SuccessorCandidate {
-                    kmer: next,
-                    index: idx,
-                    nt,
-                    abundance: total_count,
-                });
-            }
+            successors.push(SuccessorCandidate {
+                kmer: next,
+                index: idx,
+                nt,
+                abundance: total_count,
+            });
         }
     }
 
@@ -605,7 +603,7 @@ fn filter_illumina_acc(
             if nexts.is_empty() {
                 break;
             }
-            nexts.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+            nexts.sort_by(|a, b| b.abundance.cmp(&a.abundance));
             out.push(BIN2NT[nexts[0].nt as usize]);
             cur = nexts[0].kmer;
         }
@@ -689,6 +687,7 @@ fn is_extendable(
     min_len: usize,
     fraction: f64,
     low_count: usize,
+    is_stranded: bool,
 ) -> bool {
     use std::collections::HashMap;
 
@@ -707,6 +706,9 @@ fn is_extendable(
                 low_count,
             );
             filter_by_abundance(&mut step_back, fraction, low_count);
+            if is_stranded {
+                filter_illumina_ggt(&mut step_back, kmers, kmer_len, fraction);
+            }
             if !step_back.iter().any(|back| back.nt == complement_nt) {
                 continue;
             }
@@ -727,6 +729,9 @@ fn is_extendable(
 
         let mut successors = find_all_successors(kmers, &node, kmer_len, max_kmer, low_count);
         filter_by_abundance(&mut successors, fraction, low_count);
+        if is_stranded {
+            filter_illumina_ggt(&mut successors, kmers, kmer_len, fraction);
+        }
         for suc in successors.into_iter().rev() {
             active_nodes.push((suc.kmer, len + 1));
         }
@@ -777,6 +782,7 @@ pub(crate) fn find_and_filter_successors(
                 check_len,
                 fraction,
                 low_count,
+                is_stranded,
             ) {
                 i += 1;
             } else {
@@ -832,7 +838,15 @@ fn has_backward_reachability(
         let check_len = kmer_len.max(100);
         predecessors.retain(|p| {
             is_extendable(
-                kmers, &p.kmer, p.nt, kmer_len, max_kmer, check_len, fraction, low_count,
+                kmers,
+                &p.kmer,
+                p.nt,
+                kmer_len,
+                max_kmer,
+                check_len,
+                fraction,
+                low_count,
+                is_stranded,
             )
         });
     }
@@ -949,6 +963,10 @@ fn extend_right(
         let suc = &successors[0];
 
         if successors.len() > 1 && !params.allow_snps {
+            break;
+        }
+
+        if successors.len() == 1 && suc.abundance < params.low_count as u32 {
             break;
         }
 
@@ -1079,6 +1097,22 @@ pub fn extend_right_with_endpoint(
         }
 
         if successors.len() == 1 {
+            if suc.abundance < params.low_count as u32 {
+                if trace_enabled {
+                    eprintln!(
+                        "EXT_TRACE stop id={} reason=low_count denied={} count={} ext_len={}",
+                        trace_id,
+                        suc.kmer.to_kmer_string(kmer_len),
+                        suc.abundance,
+                        extension.len()
+                    );
+                }
+                return ExtensionResult {
+                    sequence: extension,
+                    last_kmer: None,
+                    forks,
+                };
+            }
             let backward_ok = has_backward_reachability(
                 kmers,
                 &suc.kmer,
@@ -1382,6 +1416,9 @@ pub fn extend_right_for_connect(
             break;
         } else if successors.len() == 1 {
             let suc = &successors[0];
+            if suc.abundance < params.low_count as u32 {
+                break;
+            }
             if trace_enabled {
                 let rc = suc.kmer.revcomp(kmer_len);
                 let mut preds =
@@ -1424,6 +1461,7 @@ pub fn extend_right_for_connect(
                             check_len,
                             params.fraction,
                             params.low_count,
+                            params.is_stranded,
                         )
                     });
                 }

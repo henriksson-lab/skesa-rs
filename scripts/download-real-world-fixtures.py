@@ -99,8 +99,12 @@ def write_fastq_subset(src: Path, dest: Path, records: int, force: bool) -> None
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     print(f"subset {src} -> {dest} ({records} records)")
-    opener = gzip.open if src.suffix == ".gz" else open
-    with opener(src, "rt", encoding="utf-8") as reader, dest.open("wt", encoding="utf-8") as writer:
+    read_opener = gzip.open if src.suffix == ".gz" else open
+    write_opener = gzip.open if dest.suffix == ".gz" else open
+    with (
+        read_opener(src, "rt", encoding="utf-8") as reader,
+        write_opener(dest, "wt", encoding="utf-8") as writer,
+    ):
         for _ in range(records):
             lines = [reader.readline() for _ in range(4)]
             if not lines[0]:
@@ -108,6 +112,19 @@ def write_fastq_subset(src: Path, dest: Path, records: int, force: bool) -> None
             if any(line == "" for line in lines[1:]):
                 raise SystemExit(f"truncated FASTQ record while subsetting {src}")
             writer.writelines(lines)
+
+
+def fixture_subsets(fixture: dict) -> list[dict]:
+    subsets = list(fixture.get("subsets", []))
+    subset_records = fixture.get("subset_records_per_file")
+    if subset_records is not None:
+        subsets.append(
+            {
+                "records_per_file": subset_records,
+                "filename_template": "subset_{index}.fastq",
+            }
+        )
+    return subsets
 
 
 def ena_fastq_files(accession: str) -> list[dict[str, str]]:
@@ -170,12 +187,13 @@ def main() -> int:
                 file_info.get("md5"),
                 args.force,
             )
-        subset_records = fixture.get("subset_records_per_file")
-        if subset_records is not None:
+        for subset in fixture_subsets(fixture):
+            subset_records = subset["records_per_file"]
+            template = subset.get("filename_template", "subset_{index}.fastq")
             for index, file_info in enumerate(file_infos, start=1):
                 write_fastq_subset(
                     fixture_dir / file_info["name"],
-                    fixture_dir / f"subset_{index}.fastq",
+                    fixture_dir / template.format(index=index, name=file_info["name"]),
                     subset_records,
                     args.force,
                 )

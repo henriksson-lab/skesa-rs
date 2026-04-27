@@ -450,6 +450,535 @@ fn cpp_kmercounter_real_world_mgenitalium_hist_matches_rust() {
 
 #[test]
 #[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+fn cpp_kmercounter_real_world_readme_example_paired_hist_matches_rust() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cpp = manifest.join("SKESA/kmercounter");
+    assert!(
+        cpp.exists(),
+        "missing bundled C++ kmercounter at {}",
+        cpp.display()
+    );
+
+    let (_fixture_dir, read1) =
+        external_fixture_file("srr1703350_skesa_readme_example", "subset_1.fastq");
+    let (_fixture_dir, read2) =
+        external_fixture_file("srr1703350_skesa_readme_example", "subset_2.fastq");
+    let reads = format!("{read1},{read2}");
+    let rust_bin = cargo_bin();
+    let rust_hist = unique_temp_path("rust_real_world_srr1703350_paired_hist", "txt");
+    let cpp_hist = unique_temp_path("cpp_real_world_srr1703350_paired_hist", "txt");
+
+    let rust_output = Command::new(&rust_bin)
+        .args([
+            "kmercounter",
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "10",
+            "--cores",
+            "1",
+            "--hist",
+            rust_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run Rust kmercounter on SRR1703350 paired subset");
+    assert!(
+        rust_output.status.success(),
+        "Rust kmercounter failed: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let cpp_output = Command::new(&cpp)
+        .args([
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "10",
+            "--cores",
+            "1",
+            "--hist",
+            cpp_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run bundled C++ kmercounter on SRR1703350 paired subset");
+    assert!(
+        cpp_output.status.success(),
+        "C++ kmercounter failed: {}",
+        String::from_utf8_lossy(&cpp_output.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&rust_hist).expect("failed to read Rust hist"),
+        std::fs::read_to_string(&cpp_hist).expect("failed to read C++ hist"),
+        "real-world paired histogram mismatch for SRR1703350 subset"
+    );
+
+    let _ = std::fs::remove_file(&rust_hist);
+    let _ = std::fs::remove_file(&cpp_hist);
+}
+
+#[test]
+#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+fn cpp_kmercounter_real_world_mgenitalium_gzip_paired_hist_matches_rust() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cpp = manifest.join("SKESA/kmercounter");
+    assert!(
+        cpp.exists(),
+        "missing bundled C++ kmercounter at {}",
+        cpp.display()
+    );
+
+    let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq.gz");
+    let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq.gz");
+    let reads = format!("{read1},{read2}");
+    let rust_bin = cargo_bin();
+    let rust_hist = unique_temp_path("rust_real_world_mgenitalium_gzip_hist", "txt");
+    let cpp_hist = unique_temp_path("cpp_real_world_mgenitalium_gzip_hist", "txt");
+
+    let rust_output = Command::new(&rust_bin)
+        .args([
+            "kmercounter",
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "1",
+            "--cores",
+            "1",
+            "--hist",
+            rust_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run Rust kmercounter on gzipped ERR486835 paired subset");
+    assert!(
+        rust_output.status.success(),
+        "Rust kmercounter failed: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let cpp_output = Command::new(&cpp)
+        .args([
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "1",
+            "--cores",
+            "1",
+            "--hist",
+            cpp_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run bundled C++ kmercounter on gzipped ERR486835 paired subset");
+    assert!(
+        cpp_output.status.success(),
+        "C++ kmercounter failed: {}",
+        String::from_utf8_lossy(&cpp_output.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&rust_hist).expect("failed to read Rust hist"),
+        std::fs::read_to_string(&cpp_hist).expect("failed to read C++ hist"),
+        "real-world gzipped paired histogram mismatch for ERR486835 subset"
+    );
+
+    let _ = std::fs::remove_file(&rust_hist);
+    let _ = std::fs::remove_file(&cpp_hist);
+}
+
+#[test]
+#[ignore = "requires downloaded external 10x SRR1703350 fixture; Rust-only smoke test"]
+fn skesa_real_world_srr1703350_10x_cores4_smoke() {
+    let fixture_dir = external_data_dir().join("srr1703350_10x");
+    let read1 = fixture_dir.join("SRR1703350_10x_1.fastq.gz");
+    let read2 = fixture_dir.join("SRR1703350_10x_2.fastq.gz");
+    assert!(
+        read1.exists() && read2.exists(),
+        "missing external 10x fixture under {}; download it with scripts/download-real-world-fixtures.py --fixture srr1703350_10x --dest {}",
+        fixture_dir.display(),
+        external_data_dir().display()
+    );
+
+    let rust_bin = cargo_bin();
+    let rust_contigs = unique_temp_path("rust_srr1703350_10x_cores4_contigs", "fasta");
+    let rust_hist = unique_temp_path("rust_srr1703350_10x_cores4_hist", "txt");
+    let reads = format!("{},{}", read1.display(), read2.display());
+
+    let rust_output = Command::new(&rust_bin)
+        .args([
+            "skesa",
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min-count",
+            "2",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "100",
+            "--cores",
+            "4",
+            "--min-contig",
+            "200",
+            "--contigs-out",
+            rust_contigs.to_str().unwrap(),
+            "--hist",
+            rust_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run Rust skesa on SRR1703350 10x fixture");
+    assert!(
+        rust_output.status.success(),
+        "Rust skesa failed: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let contigs = std::fs::read_to_string(&rust_contigs).expect("failed to read Rust contigs");
+    let hist = std::fs::read_to_string(&rust_hist).expect("failed to read Rust hist");
+    assert!(contigs.contains(">Contig_"), "10x run produced no contigs");
+    assert!(
+        contigs.len() > 1_000_000,
+        "10x run assembled unexpectedly little sequence: {} bytes",
+        contigs.len()
+    );
+    assert!(hist.contains("21\t"), "10x histogram missing k=21 rows");
+    assert!(
+        String::from_utf8_lossy(&rust_output.stderr).contains("DONE"),
+        "10x run did not report DONE: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let _ = std::fs::remove_file(&rust_contigs);
+    let _ = std::fs::remove_file(&rust_hist);
+}
+
+#[test]
+#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary; documents known multi-iteration divergence"]
+fn cpp_skesa_real_world_mgenitalium_multi_iteration_documents_divergence() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cpp = manifest.join("SKESA/skesa");
+    assert!(
+        cpp.exists(),
+        "missing bundled C++ skesa at {}",
+        cpp.display()
+    );
+
+    let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq");
+    let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq");
+    let reads = format!("{read1},{read2}");
+    let rust_bin = cargo_bin();
+    let rust_contigs = unique_temp_path("rust_mgenitalium_multi_iter_contigs", "fasta");
+    let rust_hist = unique_temp_path("rust_mgenitalium_multi_iter_hist", "txt");
+    let cpp_contigs = unique_temp_path("cpp_mgenitalium_multi_iter_contigs", "fasta");
+    let cpp_hist = unique_temp_path("cpp_mgenitalium_multi_iter_hist", "txt");
+
+    let rust_output = Command::new(&rust_bin)
+        .args([
+            "skesa",
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min-count",
+            "2",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "100",
+            "--cores",
+            "1",
+            "--min-contig",
+            "200",
+            "--contigs-out",
+            rust_contigs.to_str().unwrap(),
+            "--hist",
+            rust_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run Rust skesa on ERR486835 paired subset");
+    assert!(
+        rust_output.status.success(),
+        "Rust skesa failed: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let cpp_output = Command::new(&cpp)
+        .args([
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "100",
+            "--cores",
+            "1",
+            "--min_contig",
+            "200",
+            "--contigs_out",
+            cpp_contigs.to_str().unwrap(),
+            "--hist",
+            cpp_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run bundled C++ skesa on ERR486835 paired subset");
+    assert!(
+        cpp_output.status.success(),
+        "C++ skesa failed: {}",
+        String::from_utf8_lossy(&cpp_output.stderr)
+    );
+
+    let rust_hist_text = std::fs::read_to_string(&rust_hist).expect("failed to read Rust hist");
+    let cpp_hist_text = std::fs::read_to_string(&cpp_hist).expect("failed to read C++ hist");
+    assert_ne!(
+        rust_hist_text, cpp_hist_text,
+        "ERR486835 multi-iteration hist unexpectedly reached C++ parity; promote this to an equality test"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&rust_contigs).expect("failed to read Rust contigs"),
+        std::fs::read_to_string(&cpp_contigs).expect("failed to read C++ contigs"),
+        "ERR486835 multi-iteration contigs should remain equal while histogram divergence is tracked"
+    );
+
+    let _ = std::fs::remove_file(&rust_contigs);
+    let _ = std::fs::remove_file(&rust_hist);
+    let _ = std::fs::remove_file(&cpp_contigs);
+    let _ = std::fs::remove_file(&cpp_hist);
+}
+
+#[test]
+#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+fn cpp_skesa_real_world_mgenitalium_connected_reads_match_rust_single_iteration() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cpp = manifest.join("SKESA/skesa");
+    assert!(
+        cpp.exists(),
+        "missing bundled C++ skesa at {}",
+        cpp.display()
+    );
+
+    let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq");
+    let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq");
+    let reads = format!("{read1},{read2}");
+    let rust_bin = cargo_bin();
+    let rust_contigs = unique_temp_path("rust_mgenitalium_connected_contigs", "fasta");
+    let rust_connected = unique_temp_path("rust_mgenitalium_connected_reads", "fasta");
+    let cpp_contigs = unique_temp_path("cpp_mgenitalium_connected_contigs", "fasta");
+    let cpp_connected = unique_temp_path("cpp_mgenitalium_connected_reads", "fasta");
+
+    let rust_output = Command::new(&rust_bin)
+        .args([
+            "skesa",
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--max-kmer",
+            "21",
+            "--steps",
+            "1",
+            "--min-count",
+            "2",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "100",
+            "--cores",
+            "1",
+            "--min-contig",
+            "200",
+            "--contigs-out",
+            rust_contigs.to_str().unwrap(),
+            "--connected-reads",
+            rust_connected.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run Rust skesa connected-read output on ERR486835 paired subset");
+    assert!(
+        rust_output.status.success(),
+        "Rust skesa failed: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let cpp_output = Command::new(&cpp)
+        .args([
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--max_kmer",
+            "21",
+            "--steps",
+            "1",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "100",
+            "--cores",
+            "1",
+            "--min_contig",
+            "200",
+            "--contigs_out",
+            cpp_contigs.to_str().unwrap(),
+            "--connected_reads",
+            cpp_connected.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run bundled C++ skesa connected-read output on ERR486835 paired subset");
+    assert!(
+        cpp_output.status.success(),
+        "C++ skesa failed: {}",
+        String::from_utf8_lossy(&cpp_output.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&rust_connected).expect("failed to read Rust connected reads"),
+        std::fs::read_to_string(&cpp_connected).expect("failed to read C++ connected reads"),
+        "real-world connected-read output mismatch for ERR486835 single-iteration subset"
+    );
+
+    let _ = std::fs::remove_file(&rust_contigs);
+    let _ = std::fs::remove_file(&rust_connected);
+    let _ = std::fs::remove_file(&cpp_contigs);
+    let _ = std::fs::remove_file(&cpp_connected);
+}
+
+#[test]
+#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+fn cpp_skesa_real_world_mgenitalium_single_iteration_subset_matches_rust() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cpp = manifest.join("SKESA/skesa");
+    assert!(
+        cpp.exists(),
+        "missing bundled C++ skesa at {}",
+        cpp.display()
+    );
+
+    let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq");
+    let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq");
+    let reads = format!("{read1},{read2}");
+    let rust_bin = cargo_bin();
+
+    let rust_contigs = unique_temp_path("rust_mgenitalium_subset_contigs", "fasta");
+    let rust_hist = unique_temp_path("rust_mgenitalium_subset_hist", "txt");
+    let cpp_contigs = unique_temp_path("cpp_mgenitalium_subset_contigs", "fasta");
+    let cpp_hist = unique_temp_path("cpp_mgenitalium_subset_hist", "txt");
+
+    let rust_output = Command::new(&rust_bin)
+        .args([
+            "skesa",
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--max-kmer",
+            "21",
+            "--steps",
+            "1",
+            "--min-count",
+            "2",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "100",
+            "--cores",
+            "1",
+            "--min-contig",
+            "200",
+            "--contigs-out",
+            rust_contigs.to_str().unwrap(),
+            "--hist",
+            rust_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run Rust skesa on ERR486835 paired subset");
+    assert!(
+        rust_output.status.success(),
+        "Rust skesa failed: {}",
+        String::from_utf8_lossy(&rust_output.stderr)
+    );
+
+    let cpp_output = Command::new(&cpp)
+        .args([
+            "--reads",
+            &reads,
+            "--kmer",
+            "21",
+            "--max_kmer",
+            "21",
+            "--steps",
+            "1",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "100",
+            "--cores",
+            "1",
+            "--min_contig",
+            "200",
+            "--contigs_out",
+            cpp_contigs.to_str().unwrap(),
+            "--hist",
+            cpp_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run bundled C++ skesa on ERR486835 paired subset");
+    assert!(
+        cpp_output.status.success(),
+        "C++ skesa failed: {}",
+        String::from_utf8_lossy(&cpp_output.stderr)
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&rust_contigs).expect("failed to read Rust contigs"),
+        std::fs::read_to_string(&cpp_contigs).expect("failed to read C++ contigs"),
+        "real-world paired contigs mismatch for ERR486835 subset"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&rust_hist).expect("failed to read Rust hist"),
+        std::fs::read_to_string(&cpp_hist).expect("failed to read C++ hist"),
+        "real-world paired histogram mismatch for ERR486835 subset"
+    );
+
+    let _ = std::fs::remove_file(&rust_contigs);
+    let _ = std::fs::remove_file(&rust_hist);
+    let _ = std::fs::remove_file(&cpp_contigs);
+    let _ = std::fs::remove_file(&cpp_hist);
+}
+
+#[test]
+#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
 fn cpp_skesa_real_world_readme_example_multi_iteration_matches_rust_subset() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");

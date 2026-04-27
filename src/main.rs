@@ -608,6 +608,11 @@ fn run_skesa(args: &SkesaArgs) -> i32 {
         allow_snps: args.allow_snps,
         ncores,
         memory_gb: args.memory as usize,
+        retain_all_iterations: args.all.is_some(),
+        retain_all_graphs: args.hist.is_some()
+            || args.dbg_out.is_some()
+            || args.all.is_some()
+            || args.allow_snps,
     };
 
     let seeds = match load_seed_fasta(args.seeds.as_deref()) {

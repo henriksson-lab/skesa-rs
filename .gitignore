@@ -3,6 +3,7 @@
 
 # Downloaded/generated benchmark and parity fixtures.
 /tests/external-data/
+/SKESA/
 
 # Local agent/editor state.
 /.claude/

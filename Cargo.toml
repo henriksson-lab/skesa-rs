@@ -10,17 +10,15 @@ repository = "https://github.com/henriksson-lab/skesa-rs"
 keywords = ["bioinformatics", "assembly", "genome", "kmer", "debruijn"]
 categories = ["science", "command-line-utilities"]
 include = [
-    "benches/kmer_bench.rs",
-    "build.rs",
-    "examples/streaming_noodles.rs",
-    "src/**/*.rs",
-    "tests/*.rs",
-    "tests/data/**",
-    "Cargo.toml",
-    "Cargo.lock",
-    "README.md",
-    "SKESA/LICENSE",
-    "SKESA/README.md",
+    "/benches/kmer_bench.rs",
+    "/build.rs",
+    "/examples/streaming_noodles.rs",
+    "/src/**/*.rs",
+    "/tests/*.rs",
+    "/tests/data/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
 ]
 
 [features]

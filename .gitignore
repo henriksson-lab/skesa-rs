@@ -8,6 +8,10 @@
 # Local agent/editor state.
 /.claude/
 /.codex
+/.cargo/
+/CLAUDE.md
+/Cargo.lock
+/Makefile
 *.swp
 *.swo
 
@@ -15,3 +19,9 @@
 perf.data
 perf.data.old
 *.perf.data
+
+# ccc-rs analysis artifacts (regenerated via ccc-rs / port tooling).
+/analysis/
+
+# Python bytecode caches.
+__pycache__/

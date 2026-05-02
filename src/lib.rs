@@ -52,6 +52,8 @@ pub mod read_holder;
 // I/O
 pub mod assembly_stats;
 pub mod clean_reads;
+#[cfg(feature = "cli")]
+pub mod cli;
 pub mod contig_output;
 pub mod genetic_code;
 pub mod gfa;

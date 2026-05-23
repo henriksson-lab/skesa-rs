@@ -138,6 +138,28 @@ fn sort_inline<const N: usize>(v: &mut Vec<([u64; N], u64)>) {
     }
 }
 
+fn sort_inline_serial<const N: usize>(v: &mut Vec<([u64; N], u64)>) {
+    v.sort_unstable_by_key(|e| e.0);
+}
+
+fn merge_inline_owned<const N: usize>(a: &mut Vec<([u64; N], u64)>, b: Vec<([u64; N], u64)>) {
+    let a_old = std::mem::take(a);
+    let mut merged = Vec::with_capacity(a_old.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a_old.len() && j < b.len() {
+        if a_old[i].0 <= b[j].0 {
+            merged.push(a_old[i]);
+            i += 1;
+        } else {
+            merged.push(b[j]);
+            j += 1;
+        }
+    }
+    merged.extend_from_slice(&a_old[i..]);
+    merged.extend_from_slice(&b[j..]);
+    *a = merged;
+}
+
 fn load_inline<R: Read, const N: usize>(
     reader: &mut R,
     num: usize,
@@ -510,9 +532,40 @@ impl KmerCount {
         }
     }
 
+    /// Sort by kmer without entering Rayon. Use inside already-parallel jobs.
+    pub fn sort_serial(&mut self) {
+        match &mut self.storage {
+            Storage::Flat(v) => v.sort_unstable_by_key(|e| e.0),
+            Storage::Words2(v) => sort_inline_serial(v),
+            Storage::Words3(v) => sort_inline_serial(v),
+            Storage::Words4(v) => sort_inline_serial(v),
+            Storage::Words5(v) => sort_inline_serial(v),
+            Storage::Words6(v) => sort_inline_serial(v),
+            Storage::Words7(v) => sort_inline_serial(v),
+            Storage::Words8(v) => sort_inline_serial(v),
+            Storage::General(v) => v.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
+        }
+    }
+
     /// Sort, aggregate duplicate kmers, keep only those with count >= min_count
     pub fn sort_and_uniq(&mut self, min_count: u32) {
         self.sort();
+        match &mut self.storage {
+            Storage::Flat(v) => sort_and_uniq_flat(v, min_count),
+            Storage::Words2(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words3(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words4(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words5(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words6(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words7(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words8(v) => sort_and_uniq_inline(v, min_count),
+            Storage::General(v) => sort_and_uniq_general(v, min_count),
+        }
+    }
+
+    /// Serial sort/uniq for callers that are already inside a Rayon task.
+    pub fn sort_and_uniq_serial(&mut self, min_count: u32) {
+        self.sort_serial();
         match &mut self.storage {
             Storage::Flat(v) => sort_and_uniq_flat(v, min_count),
             Storage::Words2(v) => sort_and_uniq_inline(v, min_count),
@@ -581,6 +634,54 @@ impl KmerCount {
                 }
                 merged.extend_from_slice(&a[i..]);
                 merged.extend_from_slice(&b[j..]);
+                *a = merged;
+            }
+            _ => panic!("Cannot merge different storage types"),
+        }
+    }
+
+    /// Merge with another sorted KmerCount, consuming the other vector.
+    pub fn merge_sorted_from(&mut self, other: KmerCount) {
+        match (&mut self.storage, other.storage) {
+            (Storage::Flat(a), Storage::Flat(b)) => {
+                let a_old = std::mem::take(a);
+                let mut merged = Vec::with_capacity(a_old.len() + b.len());
+                let (mut i, mut j) = (0, 0);
+                while i < a_old.len() && j < b.len() {
+                    if a_old[i].0 <= b[j].0 {
+                        merged.push(a_old[i]);
+                        i += 1;
+                    } else {
+                        merged.push(b[j]);
+                        j += 1;
+                    }
+                }
+                merged.extend_from_slice(&a_old[i..]);
+                merged.extend_from_slice(&b[j..]);
+                *a = merged;
+            }
+            (Storage::Words2(a), Storage::Words2(b)) => merge_inline_owned(a, b),
+            (Storage::Words3(a), Storage::Words3(b)) => merge_inline_owned(a, b),
+            (Storage::Words4(a), Storage::Words4(b)) => merge_inline_owned(a, b),
+            (Storage::Words5(a), Storage::Words5(b)) => merge_inline_owned(a, b),
+            (Storage::Words6(a), Storage::Words6(b)) => merge_inline_owned(a, b),
+            (Storage::Words7(a), Storage::Words7(b)) => merge_inline_owned(a, b),
+            (Storage::Words8(a), Storage::Words8(b)) => merge_inline_owned(a, b),
+            (Storage::General(a), Storage::General(b)) => {
+                let a_old = std::mem::take(a);
+                let mut a_iter = a_old.into_iter().peekable();
+                let mut b_iter = b.into_iter().peekable();
+                let mut merged = Vec::with_capacity(a_iter.len() + b_iter.len());
+
+                while let (Some(a_entry), Some(b_entry)) = (a_iter.peek(), b_iter.peek()) {
+                    if a_entry.0 <= b_entry.0 {
+                        merged.push(a_iter.next().unwrap());
+                    } else {
+                        merged.push(b_iter.next().unwrap());
+                    }
+                }
+                merged.extend(a_iter);
+                merged.extend(b_iter);
                 *a = merged;
             }
             _ => panic!("Cannot merge different storage types"),

@@ -297,29 +297,106 @@ fn read_fastq_record_raw(
     Ok(Some((seq_id, seq)))
 }
 
-fn read_paired_fastq_files(file1: &str, file2: &str) -> Result<ReadPair, String> {
-    let reader1: Box<dyn BufRead> = if is_gzipped(file1) {
-        let file = File::open(file1).map_err(|e| format!("Can't open file {}: {}", file1, e))?;
-        Box::new(BufReader::new(GzDecoder::new(file)))
+fn open_read_file(path: &str) -> Result<Box<dyn BufRead>, String> {
+    if is_gzipped(path) {
+        let file = File::open(path).map_err(|e| format!("Can't open file {}: {}", path, e))?;
+        Ok(Box::new(BufReader::new(GzDecoder::new(file))))
     } else {
-        let file = File::open(file1).map_err(|e| format!("Can't open file {}: {}", file1, e))?;
-        Box::new(BufReader::new(file))
-    };
-    let reader2: Box<dyn BufRead> = if is_gzipped(file2) {
-        let file = File::open(file2).map_err(|e| format!("Can't open file {}: {}", file2, e))?;
-        Box::new(BufReader::new(GzDecoder::new(file)))
-    } else {
-        let file = File::open(file2).map_err(|e| format!("Can't open file {}: {}", file2, e))?;
-        Box::new(BufReader::new(file))
-    };
+        let file = File::open(path).map_err(|e| format!("Can't open file {}: {}", path, e))?;
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
 
-    let mut lines1 = reader1.lines();
-    let mut lines2 = reader2.lines();
+struct FastaRecordReader {
+    lines: Box<dyn Iterator<Item = std::io::Result<String>>>,
+    pending_header: Option<String>,
+}
+
+impl FastaRecordReader {
+    fn new(reader: Box<dyn BufRead>) -> Self {
+        Self {
+            lines: Box::new(reader.lines()),
+            pending_header: None,
+        }
+    }
+
+    fn next_record(&mut self) -> Result<Option<(String, String)>, String> {
+        let header = match self.pending_header.take() {
+            Some(header) => header,
+            None => loop {
+                match self.lines.next() {
+                    Some(Ok(line)) if line.starts_with('>') => break line,
+                    Some(Ok(_)) => return Err("Unrecognized format in FASTA".to_string()),
+                    Some(Err(e)) => return Err(format!("Error reading: {}", e)),
+                    None => return Ok(None),
+                }
+            },
+        };
+
+        let seq_id = header[1..].split([' ', '\t']).next().unwrap_or("");
+        if seq_id.is_empty() {
+            return Err("fasta record must have seq ID".to_string());
+        }
+
+        let mut seq = String::new();
+        let mut saw_sequence_line = false;
+        loop {
+            match self.lines.next() {
+                Some(Ok(line)) if line.starts_with('>') => {
+                    self.pending_header = Some(line);
+                    break;
+                }
+                Some(Ok(line)) => {
+                    validate_read_symbols(&line).map_err(|e| format!("{} in FASTA", e))?;
+                    saw_sequence_line = true;
+                    seq.push_str(&line);
+                }
+                Some(Err(e)) => return Err(format!("Error reading: {}", e)),
+                None => break,
+            }
+        }
+
+        if !saw_sequence_line {
+            return Err("fasta record must have sequence line".to_string());
+        }
+        Ok(Some((seq_id.to_string(), seq)))
+    }
+}
+
+enum RawRecordReader {
+    Fasta(FastaRecordReader),
+    Fastq(Box<dyn Iterator<Item = std::io::Result<String>>>),
+}
+
+impl RawRecordReader {
+    fn new(path: &str) -> Result<Self, String> {
+        let mut reader = open_read_file(path)?;
+        let first_char =
+            detect_format(&mut reader).map_err(|e| format!("Error reading {}: {}", path, e))?;
+        match first_char {
+            '>' => Ok(Self::Fasta(FastaRecordReader::new(reader))),
+            '@' => Ok(Self::Fastq(Box::new(reader.lines()))),
+            _ => Err(format!("Unrecognized format in {}", path)),
+        }
+    }
+
+    fn next_record(&mut self) -> Result<Option<(String, String)>, String> {
+        match self {
+            Self::Fasta(reader) => reader.next_record(),
+            Self::Fastq(lines) => read_fastq_record_raw(lines),
+        }
+    }
+}
+
+fn read_paired_files_by_order(file1: &str, file2: &str) -> Result<ReadPair, String> {
+    let mut reader1 = RawRecordReader::new(file1)?;
+    let mut reader2 = RawRecordReader::new(file2)?;
+
     let mut paired = ReadHolder::new(true);
     let mut unpaired = ReadHolder::new(false);
 
-    while let Some((_id1, seq1)) = read_fastq_record_raw(&mut lines1)? {
-        if let Some((_id2, seq2)) = read_fastq_record_raw(&mut lines2)? {
+    while let Some((_id1, seq1)) = reader1.next_record()? {
+        if let Some((_id2, seq2)) = reader2.next_record()? {
             add_read_pair(&seq1, &seq2, &mut paired, &mut unpaired);
         } else {
             return Err(format!(
@@ -327,6 +404,12 @@ fn read_paired_fastq_files(file1: &str, file2: &str) -> Result<ReadPair, String>
                 file1, file2
             ));
         }
+    }
+    if reader2.next_record()?.is_some() {
+        return Err(format!(
+            "Files {},{} contain different number of mates",
+            file1, file2
+        ));
     }
 
     Ok([paired, unpaired])
@@ -626,7 +709,7 @@ impl ReadsGetter {
                 }
                 append_read_pair(
                     &mut all_reads,
-                    read_paired_fastq_files(parts[0].trim(), parts[1].trim())?,
+                    read_paired_files_by_order(parts[0].trim(), parts[1].trim())?,
                 );
             } else {
                 let read_pair = read_one_file(file_spec, use_paired_ends)?;

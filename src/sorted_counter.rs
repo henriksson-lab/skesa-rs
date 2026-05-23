@@ -5,7 +5,7 @@
 /// This counter is used by the default (non-hash) mode of skesa.
 /// It processes reads into sorted k-mer vectors, merges them, and produces
 /// a single sorted array of unique k-mers with counts and branch information.
-use crate::counter::KmerCount;
+use crate::counter::{find_val_in, KmerCount};
 use crate::flat_counter::FlatKmerCount;
 use crate::histogram::Bins;
 use crate::kmer::Kmer;
@@ -260,7 +260,7 @@ fn count_chunked(
             let cycle_uniq: Vec<KmerCount> = buckets
                 .into_par_iter()
                 .map(|mut bucket| {
-                    bucket.sort_and_uniq(min_count as u32);
+                    bucket.sort_and_uniq_serial(min_count as u32);
                     bucket.shrink_to_fit();
                     bucket
                 })
@@ -291,7 +291,7 @@ fn count_chunked(
                         merged.append_elements_from(partial);
                     }
                 }
-                merged.sort_and_uniq(min_count as u32);
+                merged.sort_and_uniq_serial(min_count as u32);
                 merged.shrink_to_fit();
                 merged
             })
@@ -305,17 +305,29 @@ fn count_chunked(
         all_sorted_buckets.iter().map(|b| b.size()).sum::<usize>()
     );
 
-    // Final merge: kmers from different hash buckets are disjoint, so we can
-    // concatenate (in any order) and sort. Peak memory ≈ total_unique + sort
-    // scratch — same order as a hierarchical pairwise merge.
-    let mut final_count = all_sorted_buckets
-        .pop()
-        .unwrap_or_else(|| KmerCount::new(kmer_len));
-    for bucket in all_sorted_buckets.drain(..) {
-        final_count.append_elements_from(bucket);
+    pairwise_merge_sorted_buckets(all_sorted_buckets, kmer_len)
+}
+
+fn pairwise_merge_sorted_buckets(mut buckets: Vec<KmerCount>, kmer_len: usize) -> KmerCount {
+    if buckets.is_empty() {
+        return KmerCount::new(kmer_len);
     }
-    final_count.sort();
-    final_count
+
+    while buckets.len() > 1 {
+        buckets = buckets
+            .into_par_iter()
+            .chunks(2)
+            .map(|mut pair| {
+                let mut merged = pair.remove(0);
+                if let Some(other) = pair.pop() {
+                    merged.merge_sorted_from(other);
+                }
+                merged
+            })
+            .collect();
+    }
+
+    buckets.pop().unwrap()
 }
 
 /// Extract k-mers from a ReadHolder into the counter.
@@ -451,6 +463,11 @@ fn revcomp_val_p1(mut val: u64, kmer_len: usize) -> u64 {
     val >> (2 * (32 - kmer_len))
 }
 
+#[inline(always)]
+fn shifted_successor_revcomp_p1(node_rc: u64, nt: u64, kmer_len: usize) -> u64 {
+    (node_rc >> 2) | ((nt ^ 2) << (2 * (kmer_len - 1)))
+}
+
 /// Generic k-mer extraction for any precision.
 fn spawn_kmers_generic(holder: &ReadHolder, kmer_len: usize, output: &mut KmerCount) {
     let mut ki = holder.kmer_iter(kmer_len);
@@ -571,32 +588,31 @@ pub fn get_branches_with_output(kmers: &mut KmerCount, kmer_len: usize, output: 
             (1u64 << (2 * kmer_len)) - 1
         };
 
-        let kmers_ref = &*kmers;
+        let entries = kmers.flat_entries();
         branches
             .par_iter_mut()
             .enumerate()
             .for_each(|(index, branch_byte)| {
-                let (kmer, _) = kmers_ref.get_kmer_count(index);
-                let val = kmer.get_val();
+                let val = entries[index].0;
+                let rval = revcomp_val_p1(val, kmer_len);
 
                 let shifted = (val << 2) & max_val;
                 for nt in 0..4u64 {
                     let k = shifted | nt;
-                    let rk = LargeInt::<1>::new(k).revcomp(kmer_len).get_val();
+                    let rk = shifted_successor_revcomp_p1(rval, nt, kmer_len);
                     let canonical = k.min(rk);
-                    let new_index = kmers_ref.find_val(canonical);
+                    let new_index = find_val_in(entries, canonical);
                     if new_index != size && new_index != index {
                         *branch_byte |= 1 << nt;
                     }
                 }
 
-                let rval = LargeInt::<1>::new(val).revcomp(kmer_len).get_val();
                 let rshifted = (rval << 2) & max_val;
                 for nt in 0..4u64 {
                     let k = rshifted | nt;
-                    let rk = LargeInt::<1>::new(k).revcomp(kmer_len).get_val();
+                    let rk = shifted_successor_revcomp_p1(val, nt, kmer_len);
                     let canonical = k.min(rk);
-                    let new_index = kmers_ref.find_val(canonical);
+                    let new_index = find_val_in(entries, canonical);
                     if new_index != size && new_index != index {
                         *branch_byte |= 1 << (nt + 4);
                     }

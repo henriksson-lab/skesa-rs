@@ -1,7 +1,7 @@
 use crate::assembler::{build_same_k_node_state, NODE_STATE_MULTI_CONTIG};
 use crate::contig::ContigSequence;
 use crate::counter::KmerCount;
-use crate::read_holder::ReadHolder;
+use crate::read_holder::{ReadHolder, StringIterator};
 use crate::reads_getter::ReadPair;
 /// Read cleaning: remove reads that fully map inside assembled contigs.
 ///
@@ -46,14 +46,15 @@ fn canonical_kmer_key(kmer: crate::kmer::Kmer, kmer_len: usize) -> CleanupKmerKe
     let precision = kmer_len.div_ceil(32);
     let rkmer = kmer.revcomp(kmer_len);
     let canonical = if kmer < rkmer { kmer } else { rkmer };
+    cleanup_key_from_canonical(canonical, precision)
+}
+
+fn cleanup_key_from_canonical(canonical: crate::kmer::Kmer, precision: usize) -> CleanupKmerKey {
+    let words = canonical.as_words();
     if precision == 1 {
         CleanupKmerKey::Flat(canonical.get_val())
     } else {
-        CleanupKmerKey::Words(
-            canonical.as_words()[..precision]
-                .to_vec()
-                .into_boxed_slice(),
-        )
+        CleanupKmerKey::Words(words[..precision].to_vec().into_boxed_slice())
     }
 }
 
@@ -225,15 +226,7 @@ fn build_kmer_to_contig_map(
                 let rkmer = kmer.revcomp(kmer_len);
                 let is_direct = kmer <= rkmer;
                 let canonical = if is_direct { kmer } else { rkmer };
-                let key = if precision == 1 {
-                    CleanupKmerKey::Flat(canonical.get_val())
-                } else {
-                    CleanupKmerKey::Words(
-                        canonical.as_words()[..precision]
-                            .to_vec()
-                            .into_boxed_slice(),
-                    )
-                };
+                let key = cleanup_key_from_canonical(canonical, precision);
 
                 if let Some(graph_params) = graph {
                     let idx = graph_params.kmers.find(&canonical);
@@ -313,6 +306,7 @@ fn build_kmer_to_contig_map(
 
 /// Find where a read maps in the contig map.
 /// Returns (position_on_contig, strand, contig_index) or None.
+#[cfg(test)]
 fn find_read_position(
     read_seq: &str,
     kmer_len: usize,
@@ -323,30 +317,38 @@ fn find_read_position(
         return None;
     }
 
-    let precision = kmer_len.div_ceil(32);
     let mut rh = ReadHolder::new(false);
     rh.push_back_str(read_seq);
-    let mut ki = rh.kmer_iter(kmer_len);
-    let num_kmers = read_seq.len() - kmer_len + 1;
+    let si = rh.string_iter();
+    find_read_position_iter(&si, kmer_len, map, contigs)
+}
+
+/// Find where a read maps in the contig map without materializing the read.
+fn find_read_position_iter(
+    read: &StringIterator<'_>,
+    kmer_len: usize,
+    map: &HashMap<CleanupKmerKey, KmerPosition>,
+    contigs: &[ContigSequence],
+) -> Option<(i32, i32, usize)> {
+    let read_len = read.read_len();
+    if read_len < kmer_len {
+        return None;
+    }
+
+    let precision = kmer_len.div_ceil(32);
+    let mut ki = read.kmers_for_read(kmer_len);
+    let num_kmers = read_len - kmer_len + 1;
     // Mirrors C++'s for-loop post-decrement at assembler.hpp:498-537: at the
     // point pos is computed, knum equals num_kmers - N (N = iteration count).
     let mut knum = num_kmers as i32;
 
-    while !ki.at_end() {
+    for _ in 0..num_kmers {
         knum -= 1;
         let kmer = ki.get();
         let rkmer = kmer.revcomp(kmer_len);
         let is_direct = kmer <= rkmer;
         let canonical = if is_direct { kmer } else { rkmer };
-        let key = if precision == 1 {
-            CleanupKmerKey::Flat(canonical.get_val())
-        } else {
-            CleanupKmerKey::Words(
-                canonical.as_words()[..precision]
-                    .to_vec()
-                    .into_boxed_slice(),
-            )
-        };
+        let key = cleanup_key_from_canonical(canonical, precision);
 
         if let Some(pos_info) = map.get(&key) {
             if pos_info.position < 0 {
@@ -593,29 +595,67 @@ pub fn clean_reads(
         .map(|rp| {
             let mut cleaned_paired = ReadHolder::new(true);
             let mut cleaned_unpaired = ReadHolder::new(false);
+            cleaned_paired.reserve(rp[0].total_seq(), rp[0].read_num());
+            cleaned_unpaired.reserve(rp[1].total_seq(), rp[1].read_num());
 
             // Process paired reads
             if rp[0].read_num() > 0 {
                 let mut si = rp[0].string_iter();
                 while !si.at_end() {
-                    let read1 = si.get();
+                    let read1 = si.clone();
+                    let read1_len = read1.read_len();
                     si.advance();
                     if si.at_end() {
                         break;
                     }
-                    let read2 = si.get();
+                    let read2 = si.clone();
+                    let read2_len = read2.read_len();
                     si.advance();
 
-                    // C++ pushes short-mate pairs into raw_reads[1] hoping they'd
-                    // be reused as unpaired (assembler.hpp:564-566), but the
-                    // unpaired loop's `if(rlen < kmer_len) continue;` immediately
-                    // drops them on the way out. Effective behavior: dropped.
-                    if read1.len() < kmer_len || read2.len() < kmer_len {
+                    if read1_len < kmer_len || read2_len < kmer_len {
+                        if read1_len >= kmer_len {
+                            let pos = find_read_position_iter(&read1, kmer_len, &map, contigs);
+                            let should_remove = match pos {
+                                Some((p, plus, ci)) => read_is_deep_values(
+                                    p,
+                                    plus,
+                                    contig_circular[ci],
+                                    contig_lens[ci] as i32,
+                                    contig_left_reps[ci],
+                                    contig_right_reps[ci],
+                                    margin as i32,
+                                    read1_len as i32,
+                                ),
+                                None => false,
+                            };
+                            if !should_remove {
+                                cleaned_unpaired.push_back_iter(&read1);
+                            }
+                        }
+                        if read2_len >= kmer_len {
+                            let pos = find_read_position_iter(&read2, kmer_len, &map, contigs);
+                            let should_remove = match pos {
+                                Some((p, plus, ci)) => read_is_deep_values(
+                                    p,
+                                    plus,
+                                    contig_circular[ci],
+                                    contig_lens[ci] as i32,
+                                    contig_left_reps[ci],
+                                    contig_right_reps[ci],
+                                    margin as i32,
+                                    read2_len as i32,
+                                ),
+                                None => false,
+                            };
+                            if !should_remove {
+                                cleaned_unpaired.push_back_iter(&read2);
+                            }
+                        }
                         continue;
                     }
 
-                    let pos1 = find_read_position(&read1, kmer_len, &map, contigs);
-                    let pos2 = find_read_position(&read2, kmer_len, &map, contigs);
+                    let pos1 = find_read_position_iter(&read1, kmer_len, &map, contigs);
+                    let pos2 = find_read_position_iter(&read2, kmer_len, &map, contigs);
                     let m = margin as i32;
                     // C++ `RemoveUsedReadsJob` (assembler.hpp:581-595) uses
                     // `insert_size` directly in the deep-pair check.
@@ -673,8 +713,8 @@ pub fn clean_reads(
                     };
 
                     if !should_remove {
-                        cleaned_paired.push_back_str(&read1);
-                        cleaned_paired.push_back_str(&read2);
+                        cleaned_paired.push_back_iter(&read1);
+                        cleaned_paired.push_back_iter(&read2);
                     }
                 }
             }
@@ -683,14 +723,15 @@ pub fn clean_reads(
             if rp[1].read_num() > 0 {
                 let mut si = rp[1].string_iter();
                 while !si.at_end() {
-                    let read = si.get();
+                    let read = si.clone();
+                    let read_len = read.read_len();
                     si.advance();
 
-                    if read.len() < kmer_len {
+                    if read_len < kmer_len {
                         continue;
                     }
 
-                    let pos = find_read_position(&read, kmer_len, &map, contigs);
+                    let pos = find_read_position_iter(&read, kmer_len, &map, contigs);
                     let should_remove = match pos {
                         Some((p, plus, ci)) => read_is_deep_values(
                             p,
@@ -700,13 +741,13 @@ pub fn clean_reads(
                             contig_left_reps[ci],
                             contig_right_reps[ci],
                             margin as i32,
-                            read.len() as i32,
+                            read_len as i32,
                         ),
                         None => false,
                     };
 
                     if !should_remove {
-                        cleaned_unpaired.push_back_str(&read);
+                        cleaned_unpaired.push_back_iter(&read);
                     }
                 }
             }
@@ -758,27 +799,36 @@ pub fn clean_pair_connection_reads(
             let rp = work.read_pair;
             let mut cleaned_paired = ReadHolder::new(true);
             let mut internal_reads = ReadHolder::new(false);
+            let read_start = work.start_pair * 2;
+            let read_count = work.pair_count * 2;
+            let seq_reserve = rp[0].read_lengths()[read_start..read_start + read_count]
+                .iter()
+                .map(|&len| len as usize)
+                .sum();
+            cleaned_paired.reserve(seq_reserve, read_count);
             if rp[0].read_num() > 0 {
                 let mut si = rp[0].string_iter_at(work.start_pair * 2);
                 let mut processed = 0usize;
                 while !si.at_end() && processed < work.pair_count {
-                    let read1 = si.get();
+                    let read1 = si.clone();
+                    let read1_len = read1.read_len();
                     si.advance();
                     if si.at_end() {
                         break;
                     }
-                    let read2 = si.get();
+                    let read2 = si.clone();
+                    let read2_len = read2.read_len();
                     si.advance();
                     processed += 1;
 
-                    if read1.len() < kmer_len || read2.len() < kmer_len {
-                        cleaned_paired.push_back_str(&read1);
-                        cleaned_paired.push_back_str(&read2);
+                    if read1_len < kmer_len || read2_len < kmer_len {
+                        cleaned_paired.push_back_iter(&read1);
+                        cleaned_paired.push_back_iter(&read2);
                         continue;
                     }
 
-                    let pos1 = find_read_position(&read1, kmer_len, &map, contigs);
-                    let pos2 = find_read_position(&read2, kmer_len, &map, contigs);
+                    let pos1 = find_read_position_iter(&read1, kmer_len, &map, contigs);
+                    let pos2 = find_read_position_iter(&read2, kmer_len, &map, contigs);
                     let mut classified = false;
                     if let Some((p1, plus1, ci1)) = pos1 {
                         if pair_span_is_deep_values(
@@ -838,8 +888,8 @@ pub fn clean_pair_connection_reads(
                     }
 
                     let _ = classified;
-                    cleaned_paired.push_back_str(&read1);
-                    cleaned_paired.push_back_str(&read2);
+                    cleaned_paired.push_back_iter(&read1);
+                    cleaned_paired.push_back_iter(&read2);
                 }
             }
             ([cleaned_paired, ReadHolder::new(false)], internal_reads)
@@ -917,22 +967,24 @@ pub fn clean_internal_reads(
         graph,
     );
     let mut cleaned = ReadHolder::new(false);
+    cleaned.reserve(reads.total_seq(), reads.read_num());
     let mut si = reads.string_iter();
     while !si.at_end() {
-        let read = si.get();
+        let read = si.clone();
+        let read_len = read.read_len();
         si.advance();
-        if read.len() < kmer_len {
+        if read_len < kmer_len {
             continue;
         }
-        let pos = find_read_position(&read, kmer_len, &map, contigs);
+        let pos = find_read_position_iter(&read, kmer_len, &map, contigs);
         let should_remove = match pos {
             Some((p, plus, ci)) => {
-                read_is_deep(p, plus, &contigs[ci], margin as i32, read.len() as i32)
+                read_is_deep(p, plus, &contigs[ci], margin as i32, read_len as i32)
             }
             None => false,
         };
         if !should_remove {
-            cleaned.push_back_str(&read);
+            cleaned.push_back_iter(&read);
         }
     }
     cleaned

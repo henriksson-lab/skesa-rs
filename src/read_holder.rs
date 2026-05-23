@@ -93,6 +93,8 @@ impl ReadHolder {
     /// Insert a read from another holder iterator by copying packed bits.
     pub fn push_back_iter(&mut self, iter: &StringIterator<'_>) {
         let read_len = iter.read_len();
+        self.read_length.reserve(1);
+        self.storage.reserve((2 * read_len).div_ceil(64) + 1);
         self.read_length.push(read_len as u32);
         let destination_first_bit = 2 * self.total_seq;
         self.total_seq += read_len;

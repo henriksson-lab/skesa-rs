@@ -63,9 +63,39 @@ struct PairSuccessor {
 #[derive(Clone, Copy)]
 struct FlatSuccessor {
     kmer: u64,
+    index: usize,
     nt: char,
     abundance: u32,
     plus_fraction: f64,
+}
+
+#[derive(Clone, Copy)]
+struct FlatConnectionLink {
+    prev: Option<usize>,
+    suc: FlatSuccessor,
+}
+
+#[derive(Clone, Copy)]
+struct FlatFrontierEntry {
+    link: Option<usize>,
+    index: usize,
+}
+
+#[derive(Default)]
+struct FlatConnectionScratch {
+    storage: Vec<FlatConnectionLink>,
+    current: FlatPairNodeMap<FlatFrontierEntry>,
+    next_current: FlatPairNodeMap<FlatFrontierEntry>,
+    successors: Vec<FlatSuccessor>,
+}
+
+impl FlatConnectionScratch {
+    fn clear(&mut self) {
+        self.storage.clear();
+        self.current.clear();
+        self.next_current.clear();
+        self.successors.clear();
+    }
 }
 
 /// Result of paired-end connection
@@ -295,6 +325,11 @@ fn revcomp_val(mut val: u64, kmer_len: usize) -> u64 {
     val >> (2 * (32 - kmer_len))
 }
 
+#[inline(always)]
+fn shifted_successor_revcomp(node_rc: u64, nt: u64, kmer_len: usize) -> u64 {
+    (node_rc >> 2) | ((nt ^ 2) << (2 * (kmer_len - 1)))
+}
+
 #[inline]
 fn fill_graph_successors_flat(
     node: u64,
@@ -332,7 +367,7 @@ fn fill_graph_successors_flat(
             continue;
         }
         let next_kmer = shifted + nt;
-        let next_rc = revcomp_val(next_kmer, kmer_len);
+        let next_rc = shifted_successor_revcomp(node_rc, nt, kmer_len);
         let next_canonical = if next_rc < next_kmer {
             next_rc
         } else {
@@ -377,6 +412,30 @@ fn fill_flat_successors(
     if node_idx >= kmers.len() {
         return;
     }
+    fill_flat_successors_from_index(
+        node,
+        node_idx,
+        node_rc,
+        is_minus,
+        kmers,
+        kmer_len,
+        is_stranded,
+        out,
+    );
+}
+
+#[inline]
+fn fill_flat_successors_from_index(
+    node: u64,
+    node_idx: usize,
+    node_rc: u64,
+    is_minus: bool,
+    kmers: &[(u64, u64)],
+    kmer_len: usize,
+    is_stranded: bool,
+    out: &mut Vec<FlatSuccessor>,
+) {
+    out.clear();
     let count_word = kmers[node_idx].1;
     let branch_info = (count_word >> 32) as u8;
     let bits = if is_minus {
@@ -399,7 +458,7 @@ fn fill_flat_successors(
             continue;
         }
         let next_kmer = shifted + nt;
-        let next_rc = revcomp_val(next_kmer, kmer_len);
+        let next_rc = shifted_successor_revcomp(node_rc, nt, kmer_len);
         let next_canonical = if next_rc < next_kmer {
             next_rc
         } else {
@@ -421,6 +480,7 @@ fn fill_flat_successors(
         }
         out.push(FlatSuccessor {
             kmer: next_kmer,
+            index: next_idx,
             nt: BIN2NT[nt as usize],
             abundance: total_count,
             plus_fraction,
@@ -512,6 +572,41 @@ fn most_likely_extension_matches_flat(
             return false;
         }
         node = successor.kmer;
+    }
+    true
+}
+
+fn most_likely_extension_matches_flat_from_index(
+    mut node: u64,
+    mut node_idx: usize,
+    kmers: &[(u64, u64)],
+    kmer_len: usize,
+    pattern: &[char],
+    is_stranded: bool,
+) -> bool {
+    let mut successors = Vec::with_capacity(4);
+    for &expected in pattern {
+        let node_rc = revcomp_val(node, kmer_len);
+        fill_flat_successors_from_index(
+            node,
+            node_idx,
+            node_rc,
+            node_rc < node,
+            kmers,
+            kmer_len,
+            is_stranded,
+            &mut successors,
+        );
+        if successors.is_empty() {
+            return false;
+        }
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
+        let successor = successors[0];
+        if successor.nt != expected {
+            return false;
+        }
+        node = successor.kmer;
+        node_idx = successor.index;
     }
     true
 }
@@ -636,7 +731,14 @@ fn filter_flat_successors_connect_two_nodes(
 
     let target = successors.iter().position(|s| {
         s.nt == 'A'
-            && most_likely_extension_matches_flat(s.kmer, kmers, kmer_len, &['C', 'C'], is_stranded)
+            && most_likely_extension_matches_flat_from_index(
+                s.kmer,
+                s.index,
+                kmers,
+                kmer_len,
+                &['C', 'C'],
+                is_stranded,
+            )
     });
     if let Some(target) = target {
         let abundance = successors[target].abundance;
@@ -691,7 +793,8 @@ fn has_filtered_edge(
         .any(|successor| successor.kmer == to)
 }
 
-fn has_filtered_edge_flat(
+#[allow(clippy::too_many_arguments)]
+fn has_filtered_edge_flat_reusing(
     from: u64,
     to: u64,
     kmers: &[(u64, u64)],
@@ -699,11 +802,11 @@ fn has_filtered_edge_flat(
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
+    successors: &mut Vec<FlatSuccessor>,
 ) -> bool {
-    let mut successors = Vec::with_capacity(4);
-    fill_flat_successors(from, kmers, kmer_len, is_stranded, &mut successors);
+    fill_flat_successors(from, kmers, kmer_len, is_stranded, successors);
     filter_flat_successors_connect_two_nodes(
-        &mut successors,
+        successors,
         kmers,
         kmer_len,
         fraction,
@@ -833,6 +936,7 @@ fn clip_read_for_connection(
     };
 
     let mut bases = vec![false; read.len()];
+    let mut flat_edge_successors = Vec::with_capacity(4);
     let left_len = left.len();
     let mut kk = 0usize;
     let mut read_pos = kmer_len.saturating_sub(left_len);
@@ -844,7 +948,7 @@ fn clip_read_for_connection(
                 && graph.abundance(graph_node) >= low_count as i32
             {
                 let forward_edge = if kmer_len <= 32 {
-                    has_filtered_edge_flat(
+                    has_filtered_edge_flat_reusing(
                         graph.get_node_kmer(left_graph_node).get_val(),
                         graph.get_node_kmer(graph_node).get_val(),
                         kmers.flat_entries(),
@@ -852,6 +956,7 @@ fn clip_read_for_connection(
                         fraction,
                         low_count,
                         is_stranded,
+                        &mut flat_edge_successors,
                     )
                 } else {
                     let left_node = graph.get_node_kmer(left_graph_node);
@@ -875,7 +980,7 @@ fn clip_read_for_connection(
                         && graph.abundance(reverse_graph_node) >= low_count as i32
                     {
                         let reverse_edge = if kmer_len <= 32 {
-                            has_filtered_edge_flat(
+                            has_filtered_edge_flat_reusing(
                                 revcomp_val(
                                     graph.get_node_kmer(right_graph_node).get_val(),
                                     kmer_len,
@@ -889,6 +994,7 @@ fn clip_read_for_connection(
                                 fraction,
                                 low_count,
                                 is_stranded,
+                                &mut flat_edge_successors,
                             )
                         } else {
                             let right_node =
@@ -1047,6 +1153,7 @@ fn connect_two_nodes_cpp(
     }
 
     let mut connection: Option<usize> = None;
+    let mut next_current: PairNodeMap<Option<usize>> = PairNodeMap::default();
     for step in 1..steps {
         if current.is_empty() {
             break;
@@ -1065,9 +1172,9 @@ fn connect_two_nodes_cpp(
             cur.sort();
             eprintln!("RUST_C2N step={} current={}", step, cur.join(","));
         }
-        let mut next_current: PairNodeMap<Option<usize>> = PairNodeMap::default();
+        next_current.clear();
         next_current.reserve(current.len().saturating_mul(2));
-        for (node, link) in current {
+        for (node, link) in current.drain() {
             fill_graph_successors(node, kmers, kmer_len, is_stranded, &mut successors);
             filter_successors_connect_two_nodes(
                 &mut successors,
@@ -1138,7 +1245,7 @@ fn connect_two_nodes_cpp(
                 }
             }
         }
-        current = next_current;
+        std::mem::swap(&mut current, &mut next_current);
         if current.len() > MAX_PAIR_BRANCH {
             if debug_target {
                 eprintln!("RUST_C2N result=none reason=max_branch");
@@ -1172,6 +1279,44 @@ fn connect_two_nodes_cpp(
     CppConnection::Success(path)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn connect_two_nodes_cpp_reusing_flat_scratch(
+    first_node: crate::kmer::Kmer,
+    last_node: crate::kmer::Kmer,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    steps: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+    flat_scratch: &mut Option<FlatConnectionScratch>,
+) -> CppConnection {
+    if kmer_len <= 32 {
+        let scratch = flat_scratch.get_or_insert_with(FlatConnectionScratch::default);
+        return connect_two_nodes_cpp_flat_with_scratch(
+            first_node.get_val(),
+            last_node.get_val(),
+            kmers.flat_entries(),
+            kmer_len,
+            steps,
+            fraction,
+            low_count,
+            is_stranded,
+            scratch,
+        );
+    }
+    connect_two_nodes_cpp(
+        first_node,
+        last_node,
+        kmers,
+        kmer_len,
+        steps,
+        fraction,
+        low_count,
+        is_stranded,
+    )
+}
+
 fn connect_two_nodes_cpp_flat(
     first_node: u64,
     last_node: u64,
@@ -1182,57 +1327,103 @@ fn connect_two_nodes_cpp_flat(
     low_count: usize,
     is_stranded: bool,
 ) -> CppConnection {
-    #[derive(Clone, Copy)]
-    struct Link {
-        prev: Option<usize>,
-        suc: FlatSuccessor,
-    }
+    let mut scratch = FlatConnectionScratch::default();
+    connect_two_nodes_cpp_flat_with_scratch(
+        first_node,
+        last_node,
+        kmers,
+        kmer_len,
+        steps,
+        fraction,
+        low_count,
+        is_stranded,
+        &mut scratch,
+    )
+}
 
-    let mut storage: Vec<Link> = Vec::new();
-    let mut current: FlatPairNodeMap<Option<usize>> = FlatPairNodeMap::default();
-    let mut successors: Vec<FlatSuccessor> = Vec::with_capacity(4);
-    fill_flat_successors(first_node, kmers, kmer_len, is_stranded, &mut successors);
+#[allow(clippy::too_many_arguments)]
+fn connect_two_nodes_cpp_flat_with_scratch(
+    first_node: u64,
+    last_node: u64,
+    kmers: &[(u64, u64)],
+    kmer_len: usize,
+    steps: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+    scratch: &mut FlatConnectionScratch,
+) -> CppConnection {
+    scratch.clear();
+    fill_flat_successors(
+        first_node,
+        kmers,
+        kmer_len,
+        is_stranded,
+        &mut scratch.successors,
+    );
     filter_flat_successors_connect_two_nodes(
-        &mut successors,
+        &mut scratch.successors,
         kmers,
         kmer_len,
         fraction,
         low_count,
         is_stranded,
     );
-    current.reserve(successors.len());
-    for suc in &successors {
-        storage.push(Link {
+    scratch.current.reserve(scratch.successors.len());
+    scratch.storage.reserve(scratch.successors.len());
+    for suc in &scratch.successors {
+        scratch.storage.push(FlatConnectionLink {
             prev: None,
             suc: *suc,
         });
-        current.insert(suc.kmer, Some(storage.len() - 1));
+        scratch.current.insert(
+            suc.kmer,
+            FlatFrontierEntry {
+                link: Some(scratch.storage.len() - 1),
+                index: suc.index,
+            },
+        );
     }
 
     let mut connection: Option<usize> = None;
     for _step in 1..steps {
-        if current.is_empty() {
+        if scratch.current.is_empty() {
             break;
         }
-        let mut next_current: FlatPairNodeMap<Option<usize>> = FlatPairNodeMap::default();
-        next_current.reserve(current.len().saturating_mul(2));
-        for (node, link) in current {
-            fill_flat_successors(node, kmers, kmer_len, is_stranded, &mut successors);
+        scratch.next_current.clear();
+        scratch
+            .next_current
+            .reserve(scratch.current.len().saturating_mul(2));
+        scratch
+            .storage
+            .reserve(scratch.current.len().saturating_mul(4));
+        for (node, entry) in scratch.current.drain() {
+            let node_rc = revcomp_val(node, kmer_len);
+            fill_flat_successors_from_index(
+                node,
+                entry.index,
+                node_rc,
+                node_rc < node,
+                kmers,
+                kmer_len,
+                is_stranded,
+                &mut scratch.successors,
+            );
             filter_flat_successors_connect_two_nodes(
-                &mut successors,
+                &mut scratch.successors,
                 kmers,
                 kmer_len,
                 fraction,
                 low_count,
                 is_stranded,
             );
-            if let Some(prev) = link {
-                for suc in &successors {
-                    storage.push(Link {
+            if let Some(prev) = entry.link {
+                for suc in &scratch.successors {
+                    scratch.storage.push(FlatConnectionLink {
                         prev: Some(prev),
                         suc: *suc,
                     });
-                    let idx = storage.len() - 1;
+                    let idx = scratch.storage.len() - 1;
                     if suc.kmer == last_node {
                         if connection.is_some() {
                             return CppConnection::Ambiguous;
@@ -1240,26 +1431,38 @@ fn connect_two_nodes_cpp_flat(
                         connection = Some(idx);
                     }
                     let good_node = suc.abundance >= low_count as u32;
-                    match next_current.entry(suc.kmer) {
+                    match scratch.next_current.entry(suc.kmer) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(if good_node { Some(idx) } else { None });
+                            entry.insert(FlatFrontierEntry {
+                                link: if good_node { Some(idx) } else { None },
+                                index: suc.index,
+                            });
                         }
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            entry.insert(None);
+                            entry.insert(FlatFrontierEntry {
+                                link: None,
+                                index: suc.index,
+                            });
                         }
                     }
                 }
             } else {
-                for suc in &successors {
-                    next_current.insert(suc.kmer, None);
+                for suc in &scratch.successors {
+                    scratch.next_current.insert(
+                        suc.kmer,
+                        FlatFrontierEntry {
+                            link: None,
+                            index: suc.index,
+                        },
+                    );
                     if suc.kmer == last_node {
                         return CppConnection::Ambiguous;
                     }
                 }
             }
         }
-        current = next_current;
-        if current.len() > MAX_PAIR_BRANCH {
+        std::mem::swap(&mut scratch.current, &mut scratch.next_current);
+        if scratch.current.len() > MAX_PAIR_BRANCH {
             return CppConnection::NoConnection;
         }
     }
@@ -1269,7 +1472,7 @@ fn connect_two_nodes_cpp_flat(
     };
     let mut path = Vec::new();
     loop {
-        let link = storage[idx];
+        let link = scratch.storage[idx];
         path.push(link.suc.nt);
         let Some(prev) = link.prev else {
             break;
@@ -1794,6 +1997,7 @@ fn connect_pairs_one_group(
         }
 
         let mut si = holder.string_iter_at(start_pair * 2);
+        let mut flat_connection_scratch = None;
         while !si.at_end() && total_pairs < pair_limit {
             let read1 = si.get();
             si.advance();
@@ -1859,7 +2063,7 @@ fn connect_pairs_one_group(
                         .all(|(a, b)| a == b)
             });
             if let Some(hit) = hit.filter(|_| overlap) {
-                match connect_two_nodes_cpp(
+                match connect_two_nodes_cpp_reusing_flat_scratch(
                     last_kmer,
                     last_kmer,
                     kmers,
@@ -1868,6 +2072,7 @@ fn connect_pairs_one_group(
                     fraction,
                     low_count,
                     is_stranded,
+                    &mut flat_connection_scratch,
                 ) {
                     CppConnection::NoConnection => {
                         merged = format!("{}{}", read1, &read2_rc[hit + kmer_len..]);
@@ -1877,7 +2082,7 @@ fn connect_pairs_one_group(
                     }
                 }
             } else {
-                match connect_two_nodes_cpp(
+                match connect_two_nodes_cpp_reusing_flat_scratch(
                     last_kmer,
                     first_kmer2,
                     kmers,
@@ -1886,6 +2091,7 @@ fn connect_pairs_one_group(
                     fraction,
                     low_count,
                     is_stranded,
+                    &mut flat_connection_scratch,
                 ) {
                     CppConnection::Ambiguous => {
                         ambiguous = true;

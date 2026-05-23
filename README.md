@@ -6,6 +6,7 @@ Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi
 
 **(SAUTE is not yet covered by this translation)**
 
+* 2026-05-23: New audit, speed and RSS now on par
 * 2026-05-02: Exposed internals better for library use
 * 2026-04-27: This crate has only passed a bare minimum of testing. Current local `--cores 4` SKESA benchmarks are roughly on par with the original. Use at your own risk
 
@@ -138,12 +139,12 @@ path is writable in the current environment.
 
 Current local diagnostic snapshot (`SRR1703350_10x`, paired FASTQ.gz, `--cores 4`,
 `--kmer 21 --min-count 2 --vector-percent 1.0 --estimated-kmers 100
---min-contig 200`, contigs-only output):
+--min-contig 200`, contigs-only output, measured 2026-05-23):
 
-| implementation | wall time | CPU time | max RSS | output SHA-256 |
-| --- | ---: | ---: | ---: | --- |
-| Rust `target/release/skesa-rs` | `1:23.80` | `211.13s` | `785,596 KB` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
-| bundled C++ `SKESA/skesa` | `1:41.16` | `225.57s` | `781,940 KB` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
+| implementation | wall time | wall ratio | CPU time | CPU ratio | max RSS | RSS ratio | output SHA-256 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Rust `target/release/skesa-rs` | `49.04s` | `0.991x` | `145.21s` | `0.836x` | `783,728 KB` | `1.002x` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
+| bundled C++ `SKESA/skesa` | `49.49s` | `1.000x` | `173.72s` | `1.000x` | `781,996 KB` | `1.000x` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
 
 Treat this as a local diagnostic run, not a portable performance claim. The Rust
 and C++ output files were compared byte-for-byte for this snapshot.

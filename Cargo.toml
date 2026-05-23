@@ -1,6 +1,6 @@
 [package]
 name = "skesa-rs"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Rust port of NCBI's SKESA genome assembler"
 license = "Unlicense"
@@ -25,6 +25,7 @@ include = [
 [features]
 default = []
 cli = ["dep:clap"]
+phase-timing = []
 
 [dependencies]
 clap = { version = "4", features = ["derive"], optional = true }

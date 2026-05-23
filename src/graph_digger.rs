@@ -587,29 +587,30 @@ fn filter_illumina_acc(
     if check_extension && successors[0].abundance > 5 {
         return;
     }
-    const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
     let plus_count = |s: &SuccessorCandidate| -> f64 {
         let plus_frac = successor_plus_fraction(s, kmers, kmer_len);
         s.abundance as f64 * plus_frac
     };
     // `MostLikelySeq(suc, 3)` = `suc.nt + MostLikelyExtension(suc.node, 2)`.
     // We walk 2 more highest-abundance steps from the successor's kmer.
-    let most_likely_3 = |s: &SuccessorCandidate| -> String {
-        let mut out = String::with_capacity(3);
-        out.push(BIN2NT[s.nt as usize]);
+    let most_likely_3_bits = |s: &SuccessorCandidate| -> Option<u8> {
+        let mut bits = s.nt as u8;
         let mut cur = s.kmer;
         for _ in 0..2 {
             let mut nexts = find_all_successors(kmers, &cur, kmer_len, max_kmer, low_count);
             if nexts.is_empty() {
-                break;
+                return None;
             }
             nexts.sort_by(|a, b| b.abundance.cmp(&a.abundance));
-            out.push(BIN2NT[nexts[0].nt as usize]);
+            bits = (bits << 2) | nexts[0].nt as u8;
             cur = nexts[0].kmer;
         }
-        out
+        Some(bits)
     };
-    let target_idx = successors.iter().position(|s| most_likely_3(s) == "ACC");
+    const ACC_BITS: u8 = (0b00 << 4) | (0b01 << 2) | 0b01;
+    let target_idx = successors
+        .iter()
+        .position(|s| most_likely_3_bits(s) == Some(ACC_BITS));
     let Some(target_idx) = target_idx else { return };
     if successors[target_idx].abundance <= 5 {
         return;

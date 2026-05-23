@@ -15,6 +15,19 @@ use crate::read_holder::ReadHolder;
 use crate::reads_getter::ReadPair;
 use crate::sorted_counter;
 
+#[cfg(feature = "phase-timing")]
+fn phase_start() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[cfg(feature = "phase-timing")]
+fn phase_elapsed(output: &dyn RunOutput, label: &str, start: std::time::Instant) {
+    crate::output::err(
+        output,
+        format_args!("{} in {:.6}s wall\n", label, start.elapsed().as_secs_f64()),
+    );
+}
+
 fn debug_connect_extend_enabled() -> bool {
     std::env::var_os("SKESA_DEBUG_CONNECT_EXTEND").is_some()
 }
@@ -217,6 +230,7 @@ pub fn run_assembly_with_output(
             params.min_kmer,
             &digger_params,
             output,
+            None,
         );
         contigs.sort();
 
@@ -249,7 +263,13 @@ pub fn run_assembly_with_output(
             merge_overlapping_contigs_seeded(&mut contigs, &kmers, params.min_kmer, &digger_params);
         }
 
+        #[cfg(feature = "phase-timing")]
+        let phase = phase_start();
         let pre_visited = mark_previous_contigs(&contigs, &kmers, params.min_kmer);
+        #[cfg(feature = "phase-timing")]
+        phase_elapsed(output, "Mark used kmers", phase);
+        #[cfg(feature = "phase-timing")]
+        let phase = phase_start();
         let new_seeds = graph_digger::assemble_contigs_with_visited(
             &mut kmers,
             params.min_kmer,
@@ -257,6 +277,8 @@ pub fn run_assembly_with_output(
             pre_visited,
             None,
         );
+        #[cfg(feature = "phase-timing")]
+        phase_elapsed(output, "New seeds", phase);
         eprintln!(
             "Kmer: {} Graph size: {} Contigs in: {} New seeds: {}",
             params.min_kmer,
@@ -265,13 +287,18 @@ pub fn run_assembly_with_output(
             new_seeds.len()
         );
         contigs.extend(new_seeds);
+        #[cfg(feature = "phase-timing")]
+        let phase = phase_start();
         connect_and_extend_contigs(
             &mut contigs,
             &kmers,
             params.min_kmer,
             &digger_params,
             output,
+            None,
         );
+        #[cfg(feature = "phase-timing")]
+        phase_elapsed(output, "Connections and extensions", phase);
         contigs.sort();
         contigs
     };
@@ -313,6 +340,8 @@ pub fn run_assembly_with_output(
     let mut use_long_paired_iterations = false;
     if has_paired {
         paired_insert_n50 = if params.insert_size == 0 {
+            #[cfg(feature = "phase-timing")]
+            let phase = phase_start();
             let insert_n50 = crate::paired_reads::estimate_insert_size_full_with_output(
                 reads,
                 &kmers,
@@ -324,6 +353,8 @@ pub fn run_assembly_with_output(
                 true,
                 output,
             );
+            #[cfg(feature = "phase-timing")]
+            phase_elapsed(output, "Estimate insert size", phase);
             // C++ assembler.hpp:255 clamps to TKmer::MaxKmer().
             let insert_n50 = insert_n50.min(crate::kmer::MAX_KMER);
             if insert_n50 > 0 {
@@ -337,6 +368,8 @@ pub fn run_assembly_with_output(
         use_long_paired_iterations =
             paired_insert_n50 > 0 && paired_insert_n50 as f64 > 1.5 * max_kmer as f64;
         if !use_long_paired_iterations {
+            #[cfg(feature = "phase-timing")]
+            let phase = phase_start();
             connected_reads = crate::paired_reads::connect_pairs_full_with_output(
                 reads,
                 &kmers,
@@ -348,6 +381,8 @@ pub fn run_assembly_with_output(
                 output,
             )
             .connected;
+            #[cfg(feature = "phase-timing")]
+            phase_elapsed(output, "Connect pairs", phase);
         }
     }
 
@@ -376,6 +411,8 @@ pub fn run_assembly_with_output(
         fraction: params.fraction,
         average_count,
     });
+    #[cfg(feature = "phase-timing")]
+    let phase = phase_start();
     let mut iter_reads = crate::clean_reads::clean_reads(
         reads,
         &current_contigs,
@@ -386,7 +423,11 @@ pub fn run_assembly_with_output(
         paired_insert_limit,
         cleanup_graph,
     );
+    #[cfg(feature = "phase-timing")]
+    phase_elapsed(output, "Reads cleaned", phase);
     if use_long_paired_iterations {
+        #[cfg(feature = "phase-timing")]
+        let phase = phase_start();
         let cleanup = crate::clean_reads::clean_pair_connection_reads(
             reads,
             &current_contigs,
@@ -399,6 +440,8 @@ pub fn run_assembly_with_output(
         );
         connection_reads = cleanup.remaining_pairs;
         internal_connected_reads = cleanup.internal_reads;
+        #[cfg(feature = "phase-timing")]
+        phase_elapsed(output, "Connection reads cleaned", phase);
     }
     let mut total_cleaned: usize = 0;
     for rp in &iter_reads {
@@ -466,8 +509,13 @@ pub fn run_assembly_with_output(
             }
 
             // Mark k-mers from previous contigs as visited in the new graph
+            #[cfg(feature = "phase-timing")]
+            let phase = phase_start();
             let pre_visited = mark_previous_contigs(&current_contigs, &iter_kmers, kmer_len);
+            #[cfg(feature = "phase-timing")]
+            phase_elapsed(output, "Mark used kmers", phase);
             let prev_count = current_contigs.len();
+            let pre_visited_for_connect = pre_visited.clone();
 
             // C++ ImproveContigs (assembler.hpp:759) constructs a separate
             // `graph_digger_no_jump` (jump=0) for `GenerateNewSeeds`. The
@@ -480,6 +528,8 @@ pub fn run_assembly_with_output(
                 ..iter_digger_params
             };
             // Assemble only from unvisited k-mers (new seeds)
+            #[cfg(feature = "phase-timing")]
+            let phase = phase_start();
             let iter_contigs = graph_digger::assemble_contigs_with_visited(
                 &mut iter_kmers,
                 kmer_len,
@@ -491,6 +541,8 @@ pub fn run_assembly_with_output(
                     hist_min: digger_params.hist_min,
                 }),
             );
+            #[cfg(feature = "phase-timing")]
+            phase_elapsed(output, "New seeds", phase);
 
             eprintln!(
                 "Kmer: {} Graph size: {} Contigs in: {} New seeds: {}",
@@ -504,16 +556,22 @@ pub fn run_assembly_with_output(
             // working SContig set before ConnectAndExtendContigs, so same-k
             // connection/extension can operate across both the previous
             // contigs and the newly discovered seeds in one pass.
+            let connect_node_state = iter_contigs.is_empty().then_some(pre_visited_for_connect);
             current_contigs.extend(iter_contigs);
 
             // Extend and connect contigs in the new graph using link-chain approach
+            #[cfg(feature = "phase-timing")]
+            let phase = phase_start();
             connect_and_extend_contigs(
                 &mut current_contigs,
                 &iter_kmers,
                 kmer_len,
                 &iter_digger_params,
                 output,
+                connect_node_state,
             );
+            #[cfg(feature = "phase-timing")]
+            phase_elapsed(output, "Connections and extensions", phase);
             current_contigs.sort();
 
             if params.retain_all_iterations {
@@ -527,6 +585,8 @@ pub fn run_assembly_with_output(
             });
 
             if use_long_paired_iterations {
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 iter_reads = crate::clean_reads::clean_reads(
                     &iter_reads,
                     &current_contigs,
@@ -537,6 +597,10 @@ pub fn run_assembly_with_output(
                     paired_insert_limit,
                     iter_cleanup_graph,
                 );
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Reads cleaned", phase);
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 internal_connected_reads = crate::clean_reads::clean_internal_reads(
                     &internal_connected_reads,
                     &current_contigs,
@@ -546,6 +610,10 @@ pub fn run_assembly_with_output(
                     50,
                     iter_cleanup_graph,
                 );
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Internal reads cleaned", phase);
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 let cleanup = crate::clean_reads::clean_pair_connection_reads(
                     &connection_reads,
                     &current_contigs,
@@ -557,12 +625,16 @@ pub fn run_assembly_with_output(
                     iter_cleanup_graph,
                 );
                 connection_reads = cleanup.remaining_pairs;
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Connection reads cleaned", phase);
                 let mut iter = cleanup.internal_reads.string_iter();
                 while !iter.at_end() {
                     internal_connected_reads.push_back_iter(&iter);
                     iter.advance();
                 }
             } else {
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 iter_reads = crate::clean_reads::clean_reads(
                     &iter_reads,
                     &current_contigs,
@@ -573,6 +645,8 @@ pub fn run_assembly_with_output(
                     paired_insert_limit,
                     iter_cleanup_graph,
                 );
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Reads cleaned", phase);
             }
             let mut total_cleaned: usize = 0;
             for rp in &iter_reads {
@@ -592,6 +666,8 @@ pub fn run_assembly_with_output(
 Connecting mate pairs using kmer length: {}",
                 kmer_len
             );
+            #[cfg(feature = "phase-timing")]
+            let phase = phase_start();
             let pair_result = crate::paired_reads::connect_pairs_extending_full_with_output(
                 &remaining_pairs,
                 graph_kmers,
@@ -602,6 +678,8 @@ Connecting mate pairs using kmer length: {}",
                 true,
                 output,
             );
+            #[cfg(feature = "phase-timing")]
+            phase_elapsed(output, "Connect pairs", phase);
             let mut iter = pair_result.connected.string_iter();
             while !iter.at_end() {
                 connected_reads.push_back_iter(&iter);
@@ -643,6 +721,8 @@ Connecting mate pairs using kmer length: {}",
 
             for mut kmer_len in long_kmers {
                 kmer_len -= 1 - kmer_len % 2;
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 let (mut paired_kmers, _paired_avg) = build_graph_with_output(
                     &connected_read_pairs,
                     kmer_len,
@@ -650,6 +730,8 @@ Connecting mate pairs using kmer length: {}",
                     params.memory_gb,
                     output,
                 );
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Paired graph", phase);
                 if paired_kmers.size() == 0 {
                     eprintln!(
                         "Empty graph for kmer length: {} skipping this and longer kmers",
@@ -692,7 +774,12 @@ Connecting mate pairs using kmer length: {}",
                     );
                 }
 
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 let pre_visited = mark_previous_contigs(&current_contigs, &paired_kmers, kmer_len);
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Mark used kmers", phase);
+                let pre_visited_for_connect = pre_visited.clone();
                 // C++ uses graph_digger_no_jump (jump=0) for GenerateNewSeeds
                 // even in the paired-iteration phase (assembler.hpp:759 in
                 // ImproveContigs, which is the per-kmer entry point).
@@ -700,6 +787,8 @@ Connecting mate pairs using kmer length: {}",
                     jump: 0,
                     ..paired_digger_params
                 };
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 let paired_contigs = graph_digger::assemble_contigs_with_visited(
                     &mut paired_kmers,
                     kmer_len,
@@ -711,7 +800,11 @@ Connecting mate pairs using kmer length: {}",
                         hist_min: digger_params.hist_min,
                     }),
                 );
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "New seeds", phase);
                 let prev_count = current_contigs.len();
+                let connect_node_state =
+                    paired_contigs.is_empty().then_some(pre_visited_for_connect);
                 eprintln!(
                     "Kmer: {} Graph size: {} Contigs in: {} New seeds: {}",
                     kmer_len,
@@ -720,13 +813,18 @@ Connecting mate pairs using kmer length: {}",
                     paired_contigs.len()
                 );
                 current_contigs.extend(paired_contigs);
+                #[cfg(feature = "phase-timing")]
+                let phase = phase_start();
                 connect_and_extend_contigs(
                     &mut current_contigs,
                     &paired_kmers,
                     kmer_len,
                     &paired_digger_params,
                     output,
+                    connect_node_state,
                 );
+                #[cfg(feature = "phase-timing")]
+                phase_elapsed(output, "Connections and extensions", phase);
                 current_contigs.sort();
                 if params.retain_all_iterations {
                     all_iterations.push(current_contigs.clone());
@@ -802,6 +900,7 @@ Connecting mate pairs using kmer length: {}",
                 kmer_len,
                 &snp_digger_params,
                 output,
+                None,
             );
             current_contigs.sort();
             all_iterations.push(current_contigs.clone());
@@ -1083,6 +1182,39 @@ fn kmer_index_in_graph(
     (idx < kmers.size()).then_some(idx)
 }
 
+#[inline]
+fn contig_nt_to_bin(nt: char) -> u64 {
+    match nt {
+        'A' | 'a' => 0,
+        'C' | 'c' => 1,
+        'T' | 't' => 2,
+        'G' | 'g' => 3,
+        _ => 0,
+    }
+}
+
+fn for_each_sequence_kmer(
+    seq: &[char],
+    kmer_len: usize,
+    mut visit: impl FnMut(crate::kmer::Kmer) -> bool,
+) -> bool {
+    if seq.len() < kmer_len {
+        return true;
+    }
+    let max_kmer = crate::kmer::Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
+    let mut kmer = crate::kmer::Kmer::from_chars(kmer_len, seq[..kmer_len].iter().copied());
+    if !visit(kmer) {
+        return false;
+    }
+    for &nt in &seq[kmer_len..] {
+        kmer = ((kmer << 2) & max_kmer) + contig_nt_to_bin(nt);
+        if !visit(kmer) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) const NODE_STATE_UNSET: u8 = 0;
 const NODE_STATE_VISITED: u8 = 1;
 pub(crate) const NODE_STATE_MULTI_CONTIG: u8 = 3;
@@ -1096,11 +1228,7 @@ fn mark_sequence_multicontig(
     if seq.len() < kmer_len {
         return;
     }
-    let mut rh = crate::read_holder::ReadHolder::new(false);
-    rh.push_back_chars(seq);
-    let mut ki = rh.kmer_iter(kmer_len);
-    while !ki.at_end() {
-        let kmer = ki.get();
+    for_each_sequence_kmer(seq, kmer_len, |kmer| {
         if let Some(idx) = kmer_index_in_graph(kmer, kmers, kmer_len) {
             if node_state[idx] == NODE_STATE_UNSET {
                 node_state[idx] = NODE_STATE_VISITED;
@@ -1108,8 +1236,8 @@ fn mark_sequence_multicontig(
                 node_state[idx] = NODE_STATE_MULTI_CONTIG;
             }
         }
-        ki.advance();
-    }
+        true
+    });
 }
 
 fn collect_sequence_kmer_indices_partial(
@@ -1120,19 +1248,15 @@ fn collect_sequence_kmer_indices_partial(
     if seq.len() < kmer_len {
         return (Vec::new(), true);
     }
-    let mut rh = crate::read_holder::ReadHolder::new(false);
-    rh.push_back_chars(seq);
-    let mut ki = rh.kmer_iter(kmer_len);
     let mut indices = Vec::new();
-    while !ki.at_end() {
-        let kmer = ki.get();
+    let all_valid = for_each_sequence_kmer(seq, kmer_len, |kmer| {
         let Some(idx) = kmer_index_in_graph(kmer, kmers, kmer_len) else {
-            return (indices, false);
+            return false;
         };
         indices.push(idx);
-        ki.advance();
-    }
-    (indices, true)
+        true
+    });
+    (indices, all_valid)
 }
 
 fn circular_first_last_extension(
@@ -1625,11 +1749,27 @@ pub(crate) fn build_same_k_node_state(
     kmers: &KmerCount,
     kmer_len: usize,
 ) -> Vec<u8> {
-    let mut node_state = vec![NODE_STATE_UNSET; kmers.size()];
+    fn merge_node_states(global: &mut [u8], local: &[u8]) {
+        for (dst, &src) in global.iter_mut().zip(local) {
+            if src == NODE_STATE_UNSET {
+                continue;
+            }
+            if *dst == NODE_STATE_UNSET {
+                *dst = src;
+            } else {
+                *dst = NODE_STATE_MULTI_CONTIG;
+            }
+        }
+    }
 
-    for contig in contigs {
+    fn mark_one_contig(
+        contig: &ContigSequence,
+        kmers: &KmerCount,
+        kmer_len: usize,
+        node_state: &mut [u8],
+    ) {
         let Some(contig) = normalize_same_k_contig_for_marking(contig, kmers, kmer_len) else {
-            continue;
+            return;
         };
         let circular_ext = circular_first_last_extension(&contig, kmer_len);
 
@@ -1639,7 +1779,7 @@ pub(crate) fn build_same_k_node_state(
                 .as_ref()
                 .map(|(_, last, _)| last.as_slice())
                 .unwrap_or(&contig.chunk(last_chunk)[0]);
-            mark_sequence_multicontig(last_seq, kmers, kmer_len, &mut node_state);
+            mark_sequence_multicontig(last_seq, kmers, kmer_len, node_state);
         }
 
         let mut i = last_chunk as i32 - 1;
@@ -1649,7 +1789,7 @@ pub(crate) fn build_same_k_node_state(
             let next = (i + 1) as usize;
 
             if contig.chunk_len_max(prev) >= kmer_len {
-                mark_sequence_multicontig(&contig.chunk(prev)[0], kmers, kmer_len, &mut node_state);
+                mark_sequence_multicontig(&contig.chunk(prev)[0], kmers, kmer_len, node_state);
             }
 
             let left = (kmer_len - 1).min(contig.chunk_len_max(prev));
@@ -1710,6 +1850,32 @@ pub(crate) fn build_same_k_node_state(
         }
     }
 
+    if contigs.len() <= 1 {
+        let mut node_state = vec![NODE_STATE_UNSET; kmers.size()];
+        for contig in contigs {
+            mark_one_contig(contig, kmers, kmer_len, &mut node_state);
+        }
+        return node_state;
+    }
+
+    use rayon::prelude::*;
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_size = contigs.len().div_ceil(threads).max(1);
+    let partials: Vec<Vec<u8>> = contigs
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut local = vec![NODE_STATE_UNSET; kmers.size()];
+            for contig in chunk {
+                mark_one_contig(contig, kmers, kmer_len, &mut local);
+            }
+            local
+        })
+        .collect();
+
+    let mut node_state = vec![NODE_STATE_UNSET; kmers.size()];
+    for local in partials {
+        merge_node_states(&mut node_state, &local);
+    }
     node_state
 }
 
@@ -1749,6 +1915,7 @@ fn connect_and_extend_contigs(
     kmer_len: usize,
     params: &graph_digger::DiggerParams,
     output: &dyn RunOutput,
+    precomputed_node_state: Option<Vec<u8>>,
 ) {
     macro_rules! eprintln {
         ($($arg:tt)*) => {
@@ -1777,7 +1944,8 @@ fn connect_and_extend_contigs(
                 .unwrap_or_else(|| contig.clone())
         })
         .collect();
-    let node_state = build_same_k_node_state(&normalized_contigs, kmers, kmer_len);
+    let node_state = precomputed_node_state
+        .unwrap_or_else(|| build_same_k_node_state(&normalized_contigs, kmers, kmer_len));
     let mult_contig: Vec<bool> = node_state
         .iter()
         .map(|&state| state == NODE_STATE_MULTI_CONTIG)
@@ -2816,9 +2984,13 @@ fn build_graph_with_output(
     memory_gb: usize,
     output: &dyn RunOutput,
 ) -> (KmerCount, f64) {
+    #[cfg(feature = "phase-timing")]
+    let phase = phase_start();
     let mut kmers = sorted_counter::count_kmers_sorted_with_output(
         reads, kmer_len, min_count, memory_gb, output,
     );
+    #[cfg(feature = "phase-timing")]
+    phase_elapsed(output, "Kmer count", phase);
 
     if kmers.size() == 0 {
         return (kmers, 0.0);
@@ -2829,7 +3001,11 @@ fn build_graph_with_output(
     let average_count = histogram::get_average_count(&bins);
 
     // Compute branch information
+    #[cfg(feature = "phase-timing")]
+    let phase = phase_start();
     sorted_counter::get_branches_with_output(&mut kmers, kmer_len, output);
+    #[cfg(feature = "phase-timing")]
+    phase_elapsed(output, "Kmers branching", phase);
 
     (kmers, average_count)
 }

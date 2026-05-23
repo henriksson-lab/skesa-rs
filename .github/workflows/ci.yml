@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check formatting
+        continue-on-error: true
+        run: cargo fmt --check
+      - name: Clippy
+        continue-on-error: true
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Test
+        run: cargo test
+
+  cpp-parity:
+    runs-on: ubuntu-latest
+    if: ${{ vars.SKESA_CPP_BIN != '' }}
+    env:
+      SKESA_CPP_BIN: ${{ vars.SKESA_CPP_BIN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Optional C++ parity tests
+        run: cargo test cpp_env_

@@ -200,11 +200,17 @@ fn nt_byte_to_bin(c: u8) -> u64 {
     }
 }
 
-fn flat_graph_nodes_from_seq(
+#[derive(Clone, Copy)]
+struct FlatGraphNode {
+    node: crate::db_graph::SortedNode,
+    val: u64,
+}
+
+fn flat_graph_node_values_from_seq(
     seq: &str,
     graph: &SortedDbGraph<'_>,
     kmer_len: usize,
-) -> Vec<crate::db_graph::SortedNode> {
+) -> Vec<FlatGraphNode> {
     if seq.len() < kmer_len {
         return Vec::new();
     }
@@ -219,10 +225,12 @@ fn flat_graph_nodes_from_seq(
         val = (val << 2) | nt_byte_to_bin(b);
     }
     let mut nodes = Vec::with_capacity(bytes.len() - kmer_len + 1);
-    nodes.push(graph.get_node_val(val));
+    let node = graph.get_node_val(val);
+    nodes.push(FlatGraphNode { node, val });
     for &b in &bytes[kmer_len..] {
         val = ((val << 2) & mask) | nt_byte_to_bin(b);
-        nodes.push(graph.get_node_val(val));
+        let node = graph.get_node_val(val);
+        nodes.push(FlatGraphNode { node, val });
     }
     nodes
 }
@@ -242,7 +250,7 @@ fn fill_graph_successors(
     node: crate::kmer::Kmer,
     kmers: &KmerCount,
     kmer_len: usize,
-    _is_stranded: bool,
+    is_stranded: bool,
     out: &mut Vec<PairSuccessor>,
 ) {
     // Specialized hot-path version of `db_graph::SortedDbGraph::get_node_successors`
@@ -255,7 +263,7 @@ fn fill_graph_successors(
             node.get_val(),
             kmers.flat_entries(),
             kmer_len,
-            _is_stranded,
+            is_stranded,
             out,
         );
         return;
@@ -297,7 +305,7 @@ fn fill_graph_successors(
         }
         let next_count = kmers.get_count(next_idx);
         let total_count = (next_count & 0xFFFF_FFFF) as u32;
-        let mut plus_fraction = if _is_stranded {
+        let mut plus_fraction = if is_stranded {
             ((next_count >> 48) as u16) as f64 / u16::MAX as f64
         } else {
             0.5
@@ -435,6 +443,8 @@ fn fill_flat_successors_from_index(
     is_stranded: bool,
     out: &mut Vec<FlatSuccessor>,
 ) {
+    const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
+
     out.clear();
     let count_word = kmers[node_idx].1;
     let branch_info = (count_word >> 32) as u8;
@@ -452,7 +462,6 @@ fn fill_flat_successors_from_index(
         (1u64 << (2 * kmer_len)) - 1
     };
     let shifted = (node << 2) & mask;
-    const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
     for nt in 0..4u64 {
         if bits & (1 << nt) == 0 {
             continue;
@@ -921,8 +930,13 @@ fn clip_read_for_connection(
     let last = crate::kmer::Kmer::from_kmer_str(&read[read.len() - kmer_len..]);
     let right = most_likely_extension_from(last, kmers, kmer_len, kmer_len, is_stranded);
     let extended = format!("{left}{read}{right}");
+    let extended_flat_nodes: Vec<_> = if kmer_len <= 32 {
+        flat_graph_node_values_from_seq(&extended, &graph, kmer_len)
+    } else {
+        Vec::new()
+    };
     let extended_nodes: Vec<_> = if kmer_len <= 32 {
-        flat_graph_nodes_from_seq(&extended, &graph, kmer_len)
+        Vec::new()
     } else if extended.len() < kmer_len {
         Vec::new()
     } else {
@@ -940,37 +954,73 @@ fn clip_read_for_connection(
     let left_len = left.len();
     let mut kk = 0usize;
     let mut read_pos = kmer_len.saturating_sub(left_len);
-    while left_len + read_pos + 1 < extended_nodes.len() && read_pos < read.len() {
-        let left_graph_node = &extended_nodes[kk];
-        let graph_node = &extended_nodes[kk + 1];
-        if left_graph_node.is_valid() && graph_node.is_valid() {
-            if graph.abundance(left_graph_node) >= low_count as i32
+    let node_count = if kmer_len <= 32 {
+        extended_flat_nodes.len()
+    } else {
+        extended_nodes.len()
+    };
+    while left_len + read_pos + 1 < node_count && read_pos < read.len() {
+        if kmer_len <= 32 {
+            let left_graph_node = extended_flat_nodes[kk];
+            let graph_node = extended_flat_nodes[kk + 1];
+            if left_graph_node.node.is_valid()
+                && graph_node.node.is_valid()
+                && graph.abundance(&left_graph_node.node) >= low_count as i32
+                && graph.abundance(&graph_node.node) >= low_count as i32
+            {
+                let forward_edge = has_filtered_edge_flat_reusing(
+                    left_graph_node.val,
+                    graph_node.val,
+                    kmers.flat_entries(),
+                    kmer_len,
+                    fraction,
+                    low_count,
+                    is_stranded,
+                    &mut flat_edge_successors,
+                );
+                if forward_edge {
+                    let right_graph_node = extended_flat_nodes[left_len + read_pos + 1];
+                    let reverse_graph_node = extended_flat_nodes[left_len + read_pos];
+                    if right_graph_node.node.is_valid()
+                        && reverse_graph_node.node.is_valid()
+                        && graph.abundance(&right_graph_node.node) >= low_count as i32
+                        && graph.abundance(&reverse_graph_node.node) >= low_count as i32
+                    {
+                        let reverse_edge = has_filtered_edge_flat_reusing(
+                            revcomp_val(right_graph_node.val, kmer_len),
+                            revcomp_val(reverse_graph_node.val, kmer_len),
+                            kmers.flat_entries(),
+                            kmer_len,
+                            fraction,
+                            low_count,
+                            is_stranded,
+                            &mut flat_edge_successors,
+                        );
+                        if reverse_edge {
+                            bases[read_pos] = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            let left_graph_node = &extended_nodes[kk];
+            let graph_node = &extended_nodes[kk + 1];
+            if left_graph_node.is_valid()
+                && graph_node.is_valid()
+                && graph.abundance(left_graph_node) >= low_count as i32
                 && graph.abundance(graph_node) >= low_count as i32
             {
-                let forward_edge = if kmer_len <= 32 {
-                    has_filtered_edge_flat_reusing(
-                        graph.get_node_kmer(left_graph_node).get_val(),
-                        graph.get_node_kmer(graph_node).get_val(),
-                        kmers.flat_entries(),
-                        kmer_len,
-                        fraction,
-                        low_count,
-                        is_stranded,
-                        &mut flat_edge_successors,
-                    )
-                } else {
-                    let left_node = graph.get_node_kmer(left_graph_node);
-                    let node = graph.get_node_kmer(graph_node);
-                    has_filtered_edge(
-                        left_node,
-                        node,
-                        kmers,
-                        kmer_len,
-                        fraction,
-                        low_count,
-                        is_stranded,
-                    )
-                };
+                let left_node = graph.get_node_kmer(left_graph_node);
+                let node = graph.get_node_kmer(graph_node);
+                let forward_edge = has_filtered_edge(
+                    left_node,
+                    node,
+                    kmers,
+                    kmer_len,
+                    fraction,
+                    low_count,
+                    is_stranded,
+                );
                 if forward_edge {
                     let right_graph_node = &extended_nodes[left_len + read_pos + 1];
                     let reverse_graph_node = &extended_nodes[left_len + read_pos];
@@ -979,38 +1029,18 @@ fn clip_read_for_connection(
                         && graph.abundance(right_graph_node) >= low_count as i32
                         && graph.abundance(reverse_graph_node) >= low_count as i32
                     {
-                        let reverse_edge = if kmer_len <= 32 {
-                            has_filtered_edge_flat_reusing(
-                                revcomp_val(
-                                    graph.get_node_kmer(right_graph_node).get_val(),
-                                    kmer_len,
-                                ),
-                                revcomp_val(
-                                    graph.get_node_kmer(reverse_graph_node).get_val(),
-                                    kmer_len,
-                                ),
-                                kmers.flat_entries(),
-                                kmer_len,
-                                fraction,
-                                low_count,
-                                is_stranded,
-                                &mut flat_edge_successors,
-                            )
-                        } else {
-                            let right_node =
-                                graph.get_node_kmer(right_graph_node).revcomp(kmer_len);
-                            let reverse_node =
-                                graph.get_node_kmer(reverse_graph_node).revcomp(kmer_len);
-                            has_filtered_edge(
-                                right_node,
-                                reverse_node,
-                                kmers,
-                                kmer_len,
-                                fraction,
-                                low_count,
-                                is_stranded,
-                            )
-                        };
+                        let right_node = graph.get_node_kmer(right_graph_node).revcomp(kmer_len);
+                        let reverse_node =
+                            graph.get_node_kmer(reverse_graph_node).revcomp(kmer_len);
+                        let reverse_edge = has_filtered_edge(
+                            right_node,
+                            reverse_node,
+                            kmers,
+                            kmer_len,
+                            fraction,
+                            low_count,
+                            is_stranded,
+                        );
                         if reverse_edge {
                             bases[read_pos] = true;
                         }
@@ -1051,10 +1081,17 @@ fn clip_read_for_connection(
         // deque (graphdigger.hpp:3376-3377). Every node in this range is also
         // provably valid+good — the bases[read_pos]=true loop only fires after
         // checking these slots — so no filter is needed.
-        let nodes = extended_nodes[start..stop]
-            .iter()
-            .map(|node| graph.get_node_kmer(node))
-            .collect();
+        let nodes = if kmer_len <= 32 {
+            extended_flat_nodes[start..stop]
+                .iter()
+                .map(|node| crate::kmer::Kmer::from_u64(kmer_len, node.val))
+                .collect()
+        } else {
+            extended_nodes[start..stop]
+                .iter()
+                .map(|node| graph.get_node_kmer(node))
+                .collect()
+        };
         Some((clipped, nodes))
     }
 }
@@ -1866,7 +1903,6 @@ fn connect_pairs_impl(
             crate::output::err(output, format_args!($($arg)*))
         };
     }
-
     use rayon::prelude::*;
     let max_steps = insert_size;
     let debug_pair_job = debug_pair_job_enabled();

@@ -18,18 +18,27 @@ use crate::model::BIN2NT;
 pub struct SortedNode(usize);
 
 impl SortedNode {
+    #[inline(always)]
     pub fn invalid() -> Self {
         SortedNode(0)
     }
+    #[inline(always)]
+    pub fn from_index(index: usize, is_minus: bool) -> Self {
+        SortedNode(2 * (index + 1) + usize::from(is_minus))
+    }
+    #[inline(always)]
     pub fn is_valid(&self) -> bool {
         self.0 > 0
     }
+    #[inline(always)]
     pub fn is_plus(&self) -> bool {
         self.0 > 0 && self.0.is_multiple_of(2)
     }
+    #[inline(always)]
     pub fn is_minus(&self) -> bool {
         self.0 > 0 && !self.0.is_multiple_of(2)
     }
+    #[inline(always)]
     pub fn reverse_complement(&self) -> Self {
         if self.0 == 0 {
             SortedNode(0)
@@ -39,12 +48,18 @@ impl SortedNode {
             SortedNode(self.0 - 1)
         }
     }
+    #[inline(always)]
     pub fn drop_strand(&self) -> Self {
         SortedNode(2 * (self.0 / 2))
     }
     /// Get the internal index (used by CDBGraph for array lookups)
+    #[inline(always)]
     pub fn index(&self) -> usize {
         self.0 / 2 - 1
+    }
+    #[inline(always)]
+    pub fn raw(&self) -> usize {
+        self.0
     }
 }
 
@@ -346,6 +361,11 @@ mod tests {
     fn test_sorted_node() {
         let n = SortedNode(0);
         assert!(!n.is_valid());
+
+        assert_eq!(SortedNode::from_index(0, false).raw(), 2);
+        assert_eq!(SortedNode::from_index(0, true).raw(), 3);
+        assert_eq!(SortedNode::from_index(4, false).index(), 4);
+        assert_eq!(SortedNode::from_index(4, true).index(), 4);
 
         let n = SortedNode(2); // plus
         assert!(n.is_valid());

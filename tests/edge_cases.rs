@@ -725,6 +725,9 @@ fn skesa_gfa_output() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let input = data_dir.join("small_test.fasta");
     let gfa = std::env::temp_dir().join("test_output.gfa");
+    // A throwaway file rather than the platform null device: `/dev/null` does
+    // not exist on Windows, and the contigs themselves are not under test here.
+    let contigs = std::env::temp_dir().join("gfa_output_contigs.fasta");
 
     let output = Command::new(cargo_bin())
         .args([
@@ -734,7 +737,7 @@ fn skesa_gfa_output() {
             "--cores",
             "1",
             "--contigs-out",
-            "/dev/null",
+            contigs.to_str().unwrap(),
             "--gfa-out",
             gfa.to_str().unwrap(),
         ])
@@ -754,6 +757,7 @@ fn skesa_gfa_output() {
     );
 
     let _ = std::fs::remove_file(&gfa);
+    let _ = std::fs::remove_file(&contigs);
 }
 
 #[test]

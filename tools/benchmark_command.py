@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a command repeatedly and record timing/resource metadata as JSON.
 
-This is intentionally command-agnostic so it can benchmark Rust and bundled C++
+This is intentionally command-agnostic so it can benchmark Rust and built C++
 SKESA commands with the same wrapper. Use /husky/henriksson/for_claude/skesa for
 large temporary inputs/outputs.
 """

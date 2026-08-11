@@ -236,6 +236,131 @@ fn advanced_tools_are_rejected_until_parity_supported() {
 }
 
 #[test]
+fn advanced_tool_version_flags_match_cpp() {
+    let cases = [
+        ("saute", "saute 1.3.0\n"),
+        ("saute-prot", "saute_prot 1.3.0\n"),
+        ("gfa-connector", "gfa_connector 1.1.1\n"),
+        ("saute_prot", "saute_prot 1.3.0\n"),
+        ("gfa_connector", "gfa_connector 1.1.1\n"),
+    ];
+
+    for (command, expected) in cases {
+        let output = Command::new(cargo_bin())
+            .args([command, "--version"])
+            .output()
+            .expect("failed to run");
+
+        assert!(output.status.success(), "{command} failed");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
+#[test]
+fn advanced_tools_without_options_print_rust_cli_help_smoke() {
+    for (command, usage) in [
+        ("saute", "Usage: saute [OPTIONS]"),
+        ("saute-prot", "Usage: saute-prot [OPTIONS]"),
+        ("gfa-connector", "Usage: gfa-connector [OPTIONS]"),
+    ] {
+        let output = Command::new(cargo_bin())
+            .arg(command)
+            .output()
+            .expect("failed to run");
+
+        assert!(output.status.success(), "{command} failed");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(usage),
+            "{command} stdout was: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+#[test]
+fn advanced_tool_upstream_options_reach_unsupported_stub() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+    let targets = data_dir.join("seed_small.fasta");
+    let contigs = data_dir.join("expected_contigs_min1.fasta");
+
+    let cases: Vec<(Vec<String>, &str)> = vec![
+        (
+            vec![
+                "saute".to_string(),
+                "--reads".to_string(),
+                reads.to_str().unwrap().to_string(),
+                "--targets".to_string(),
+                targets.to_str().unwrap().to_string(),
+                "--gfa".to_string(),
+                "/tmp/skesa_rs_saute_stub.gfa".to_string(),
+                "--secondary_kmer".to_string(),
+                "21".to_string(),
+                "--all_variants".to_string(),
+                "/tmp/skesa_rs_saute_stub_all.fa".to_string(),
+                "--fraction".to_string(),
+                "0.05".to_string(),
+                "--use_ambiguous_na".to_string(),
+            ],
+            "saute is not yet parity-supported",
+        ),
+        (
+            vec![
+                "saute-prot".to_string(),
+                "--reads".to_string(),
+                reads.to_str().unwrap().to_string(),
+                "--targets".to_string(),
+                targets.to_str().unwrap().to_string(),
+                "--gfa".to_string(),
+                "/tmp/skesa_rs_saute_prot_stub.gfa".to_string(),
+                "--genetic_code".to_string(),
+                "1".to_string(),
+                "--allow_frameshifts".to_string(),
+                "--fs_open".to_string(),
+                "25".to_string(),
+                "--na_targets".to_string(),
+                "--selected_variants".to_string(),
+                "/tmp/skesa_rs_saute_prot_stub_selected.fa".to_string(),
+            ],
+            "saute_prot is not yet parity-supported",
+        ),
+        (
+            vec![
+                "gfa-connector".to_string(),
+                "--reads".to_string(),
+                reads.to_str().unwrap().to_string(),
+                "--contigs".to_string(),
+                contigs.to_str().unwrap().to_string(),
+                "--gfa".to_string(),
+                "/tmp/skesa_rs_gfa_connector_stub.gfa".to_string(),
+                "--csv".to_string(),
+                "/tmp/skesa_rs_gfa_connector_stub.csv".to_string(),
+                "--dbg".to_string(),
+                "/tmp/skesa_rs_gfa_connector_stub.dbg".to_string(),
+                "--connector_color".to_string(),
+                "Green".to_string(),
+                "--no_filter_by_pairs".to_string(),
+            ],
+            "gfa_connector is not yet parity-supported",
+        ),
+    ];
+
+    for (args, expected) in cases {
+        let output = Command::new(cargo_bin())
+            .args(args)
+            .output()
+            .expect("failed to run");
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "stderr was: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn sra_run_is_rejected_explicitly() {
     for command in ["skesa", "kmercounter"] {
         let output = Command::new(cargo_bin())
@@ -302,6 +427,7 @@ fn skesa_rejects_invalid_numeric_arguments_with_exit_code_one() {
         (vec!["--kmer", "0"], "Value of --kmer must be > 0"),
         (vec!["--kmer", "20"], "Kmer must be an odd number >= 21"),
         (vec!["--max-kmer=-1"], "Value of --max_kmer must be > 0"),
+        (vec!["--max-kmer", "0"], "Value of --max_kmer must be > 0"),
         (vec!["--min-count", "0"], "Value of --min_count must be > 0"),
         (
             vec!["--max-kmer-count", "0"],
@@ -319,10 +445,6 @@ fn skesa_rejects_invalid_numeric_arguments_with_exit_code_one() {
             vec!["--vector-percent", "0"],
             "Value of --vector_percent  must be > 0",
         ),
-        (
-            vec!["--estimated-kmers", "0"],
-            "Value of --estimated_kmers must be > 0",
-        ),
         (vec!["--memory", "0"], "Value of --memory must be > 0"),
         (
             vec!["--min-contig", "0"],
@@ -337,15 +459,36 @@ fn skesa_rejects_invalid_numeric_arguments_with_exit_code_one() {
             .output()
             .expect("failed to run skesa");
         assert_eq!(output.status.code(), Some(1), "case {extra:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!(
-                "{expected}
-"
-            ),
-            "case {extra:?}"
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "case {extra:?} stderr was: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn skesa_version_flags_match_cpp() {
+    for flag in ["--version", "-v"] {
+        let output = Command::new(cargo_bin())
+            .args(["skesa", flag])
+            .output()
+            .expect("failed to run skesa version");
+
+        assert!(output.status.success(), "flag {flag}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "SKESA 2.5.1\n");
+    }
+}
+
+#[test]
+fn skesa_subcommand_without_options_prints_rust_cli_help_smoke() {
+    let output = Command::new(cargo_bin())
+        .arg("skesa")
+        .output()
+        .expect("failed to run skesa");
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Usage: skesa [OPTIONS]"));
 }
 
 #[test]
@@ -379,12 +522,13 @@ fn kmercounter_rejects_invalid_numeric_arguments_with_exit_code_one() {
             .output()
             .expect("failed to run kmercounter");
         assert_eq!(output.status.code(), Some(1), "case {extra:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            format!(
-                "{expected}
-"
-            ),
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "case {extra:?} stderr was: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("kmercounter --reads"),
             "case {extra:?}"
         );
     }
@@ -698,7 +842,7 @@ fn skesa_very_short_reads() {
     let tmp = std::env::temp_dir().join("short.fasta");
     std::fs::write(&tmp, ">r1\nACGTACGT\n>r2\nTTGGCCAA\n").unwrap();
 
-    let _output = Command::new(cargo_bin())
+    let output = Command::new(cargo_bin())
         .args([
             "skesa",
             "--reads",
@@ -716,8 +860,16 @@ fn skesa_very_short_reads() {
         .output()
         .expect("failed to run");
 
-    // Should handle gracefully — reads too short for k=21
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Reads are too short for selected minimal kmer length"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(std::env::temp_dir().join("short_contigs.fasta"));
 }
 
 #[test]
@@ -928,7 +1080,8 @@ fn kmercounter_rejects_wrapped_fastq_sequences() {
 
     assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Expected '+'"),
+        String::from_utf8_lossy(&output.stderr)
+            .contains("fastq record must have + in the third line"),
         "stderr was: {}",
         String::from_utf8_lossy(&output.stderr)
     );

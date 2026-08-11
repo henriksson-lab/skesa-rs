@@ -283,7 +283,7 @@ impl Ord for ContigSequence {
     }
 }
 
-/// A list of contigs (matches C++ TContigSequenceList = list<CContigSequence>)
+/// A list of contigs (matches C++ `TContigSequenceList = list<CContigSequence>`)
 pub type ContigSequenceList = Vec<ContigSequence>;
 
 #[cfg(test)]

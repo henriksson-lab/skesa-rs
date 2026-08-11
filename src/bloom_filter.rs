@@ -81,7 +81,7 @@ impl ConcurrentBlockedBloomFilter {
             count_table,
             counter_bit_size,
             hash_num,
-            min_count,
+            min_count: min_count.min(max_element as usize),
             max_element,
             elements_in_block,
             blocks,
@@ -92,10 +92,13 @@ impl ConcurrentBlockedBloomFilter {
     /// Insert a k-mer (by its two hash values).
     /// Returns the insertion result status.
     pub fn insert(&self, mut hashp: u64, hashm: u64) -> InsertResult {
+        let count = self.test(hashp, hashm);
+        if count >= self.min_count as u64 {
+            return InsertResult::Existing;
+        }
+
         let block_idx = (hashp as usize) % self.blocks;
         let block = &self.count_table[block_idx];
-
-        let mut min_count = self.max_element;
 
         // Mirror C++ `for(int h = 1; h < m_hash_num; ++h)` at
         // concurrenthash.hpp:77: probe `hash_num - 1` positions, not
@@ -110,28 +113,26 @@ impl ConcurrentBlockedBloomFilter {
 
             loop {
                 let val = block.data[cell_idx].load(Ordering::Relaxed);
-                let count = (val >> bit_offset) & self.max_element;
+                let cell_count = (val >> bit_offset) & self.max_element;
 
-                if count < self.max_element {
-                    let new_val = (val & !mask) | ((count + 1) << bit_offset);
+                if cell_count <= count && cell_count < self.max_element {
+                    let new_val = (val & !mask) | ((cell_count + 1) << bit_offset);
                     if block.data[cell_idx]
                         .compare_exchange_weak(val, new_val, Ordering::Relaxed, Ordering::Relaxed)
                         .is_ok()
                     {
-                        min_count = min_count.min(count + 1);
                         break;
                     }
                     // CAS failed, retry
                 } else {
-                    min_count = min_count.min(count);
                     break;
                 }
             }
         }
 
-        if min_count < self.min_count as u64 {
+        if count == 0 {
             InsertResult::NewKmer
-        } else if min_count == self.min_count as u64 {
+        } else if count == self.min_count as u64 - 1 {
             InsertResult::AboveThreshold
         } else {
             InsertResult::Existing
@@ -235,6 +236,35 @@ mod tests {
         }
         // Should saturate at max_element = 3
         assert!(bf.test(hashp, hashm) <= 3);
+    }
+
+    #[test]
+    fn test_existing_kmer_does_not_increment_after_threshold() {
+        let bf = ConcurrentBlockedBloomFilter::new(1024, 4, 6, 2);
+        let hashp = oahash64(42);
+        let hashm = oahash64(43);
+
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::NewKmer);
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::AboveThreshold);
+        assert_eq!(bf.test(hashp, hashm), 2);
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::Existing);
+        assert_eq!(bf.test(hashp, hashm), 2);
+    }
+
+    #[test]
+    fn test_min_count_clamped_to_counter_max() {
+        let bf = ConcurrentBlockedBloomFilter::new(1024, 2, 6, 10);
+        let hashp = oahash64(123);
+        let hashm = oahash64(456);
+
+        assert_eq!(bf.min_count(), 3);
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::NewKmer);
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::Existing);
+        assert_eq!(bf.test(hashp, hashm), 2);
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::AboveThreshold);
+        assert_eq!(bf.test(hashp, hashm), 3);
+        assert_eq!(bf.insert(hashp, hashm), InsertResult::Existing);
+        assert_eq!(bf.test(hashp, hashm), 3);
     }
 
     #[test]

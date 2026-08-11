@@ -1,40 +1,9 @@
 //! SNP discovery at fork points during graph traversal.
 //!
-//! TODO (parity): The bundled `adjacent_snp_reads --allow-snps --max-kmer 21
-//! --steps 1` fixture still produces 2 split contigs in Rust where C++
-//! produces 1 contig with variants. Root cause identified:
-//!
-//! `discover_snp_cluster_full`'s post-walk loop (lines mirroring
-//! graphdigger.hpp:2456-2470) extends the converged path forward by up to
-//! `2*kmer_len - kmer_len = kmer_len` bases looking for the next adjacent
-//! SNP. When no second fork is found (the common case), `convergence_kmer`
-//! is updated to the post-walk position — `kmer_len` bases past the actual
-//! bubble convergence. The variants are then trimmed back, but the
-//! convergence_kmer is NOT.
-//!
-//! Caller `extend_right_with_endpoint` at graph_digger.rs:983-1071 uses
-//! `convergence_kmer` for the backward validation: it takes RC(conv), looks
-//! for forward successors, expects ≥ 2 (the fork seen from the reverse
-//! direction). For our adjacent_snp_reads at the post-walk position, there
-//! is only 1 forward-strand successor of RC(conv) (the unique pre-bubble
-//! kmer); the fork at position 130 of the read is `kmer_len` bases earlier.
-//! Backward validation rejects (`back_snp_succs.len() < 2`).
-//!
-//! C++ has the same post-walk update of `node` (graphdigger.hpp:2461-2465),
-//! so this same code path also rejects in C++. C++ likely accepts this SNP
-//! during a DIFFERENT extension direction (e.g., extending leftward from
-//! past the bubble) where the backward validation sees the fork from the
-//! right side. Rust's assembly seed/walk-direction choices produce a
-//! different traversal order on this fixture.
-//!
-//! Fix options (any of):
-//!   1. Update `convergence_kmer` to point at the actual bubble convergence
-//!      (position ~kmer_len bases LEFT of post-walk node) to align with
-//!      what backward validation expects.
-//!   2. In the caller, walk RC(conv) backward by `kmer_len` bases before
-//!      looking for forward successors.
-//!   3. Match C++'s assembly seed/walk-direction strategy so the SNP gets
-//!      detected from the side that exposes the fork to backward validation.
+//! The adjacent-SNP and short-indel assembly fixtures are covered by
+//! integration tests against C++ golden outputs. The lower-level C++ SContig
+//! cleanup helpers remain intentionally separate from this bubble-discovery
+//! routine; see DEV-016 in `TRANSLATION_AUDIT_PLAN.md`.
 //!
 //! Faithful port of `CDBGraphDigger::DiscoverOneSNP`
 //! (`SKESA/graphdigger.hpp:2252-2382`) and the supporting
@@ -76,8 +45,8 @@
 //!   4. Strand-balance filter: gated on `is_stranded`.
 use crate::contig::Variation;
 use crate::counter::KmerCount;
-use crate::kmer::Kmer;
-use std::collections::{BTreeSet, HashMap};
+use crate::kmer::{Kmer, KmerHashMap};
+use std::collections::BTreeSet;
 
 /// Maximum number of live branches before giving up. Mirrors C++ `m_max_branch`
 /// (graphdigger.hpp:1768).
@@ -183,7 +152,7 @@ fn extendable_successor(
     low_count: usize,
 ) -> bool {
     let total_len = kmer_len.max(100);
-    let mut node_len: HashMap<Kmer, usize> = HashMap::new();
+    let mut node_len: KmerHashMap<usize> = KmerHashMap::default();
     node_len.insert(initial.kmer, 0);
     let mut stack: Vec<(Kmer, usize)> = vec![(initial.kmer, 0)];
 
@@ -312,7 +281,7 @@ fn good_node(kmers: &KmerCount, kmer: &Kmer, kmer_len: usize, low_count: usize) 
 }
 
 fn register_links(
-    links: &mut HashMap<Kmer, Vec<(usize, usize)>>,
+    links: &mut KmerHashMap<Vec<(usize, usize)>>,
     sequences: &[Vec<PathBase>],
     seq_idx: usize,
     range_start: usize,
@@ -336,9 +305,9 @@ fn register_links(
 /// caller-visible state to mirror C++ which clears `branch` and `sequences`
 /// before returning).
 fn one_step_branch_extend(
-    branch: &mut HashMap<Kmer, Vec<usize>>,
+    branch: &mut KmerHashMap<Vec<usize>>,
     sequences: &mut Vec<Vec<PathBase>>,
-    links: &mut HashMap<Kmer, Vec<(usize, usize)>>,
+    links: &mut KmerHashMap<Vec<(usize, usize)>>,
     kmers: &KmerCount,
     kmer_len: usize,
     max_kmer: &Kmer,
@@ -346,7 +315,7 @@ fn one_step_branch_extend(
     low_count: usize,
     is_stranded: bool,
 ) -> bool {
-    let mut new_branch: HashMap<Kmer, Vec<usize>> = HashMap::new();
+    let mut new_branch: KmerHashMap<Vec<usize>> = KmerHashMap::default();
     let leaves: Vec<(Kmer, Vec<usize>)> = branch.drain().collect();
 
     // Stage 1: extend each leaf by one base.
@@ -505,8 +474,8 @@ pub fn discover_snp_full(
     let max_kmer = Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
 
     let mut sequences: Vec<Vec<PathBase>> = Vec::with_capacity(successors.len());
-    let mut branch: HashMap<Kmer, Vec<usize>> = HashMap::new();
-    let mut links: HashMap<Kmer, Vec<(usize, usize)>> = HashMap::new();
+    let mut branch: KmerHashMap<Vec<usize>> = KmerHashMap::default();
+    let mut links: KmerHashMap<Vec<(usize, usize)>> = KmerHashMap::default();
     for (suc_kmer, _, suc_nt) in successors {
         sequences.push(vec![PathBase {
             nt: *suc_nt,

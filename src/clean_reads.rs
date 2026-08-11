@@ -393,7 +393,7 @@ fn find_read_position_iter(
 /// the longest run of consecutive good positions. Returns `None` if no run
 /// of length ≥ kmer_len exists.
 ///
-/// Lighter than [`super::clip_read_for_connection`] (the heavy
+/// Lighter than `clip_read_for_connection` (the heavy
 /// `CheckAndClipRead`): no left/right `MostLikelyExtension` of the read,
 /// no forward/backward edge verification — just direct kmer-coverage
 /// marking.

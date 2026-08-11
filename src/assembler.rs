@@ -8,7 +8,7 @@ use crate::contig::{ContigSequence, ContigSequenceList};
 use crate::counter::KmerCount;
 use crate::graph_digger::{self, DiggerParams};
 use crate::histogram::{self};
-use crate::kmer;
+use crate::kmer::{self, KmerHashMap};
 use crate::linked_contig::LinkedContig;
 use crate::output::{RunOutput, StdioOutput};
 use crate::read_holder::ReadHolder;
@@ -998,7 +998,7 @@ fn combine_similar_contigs(contigs: &mut ContigSequenceList) {
     let mut all_variants: Vec<String> = contigs.iter().flat_map(expand_contig_variants).collect();
     all_variants.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
-    let delta = crate::glb_align::SMatrix::new_dna(1, -2);
+    let delta = crate::glb_align::SMatrix::new_dna(1, 2);
     let mut all_groups: Vec<Vec<Vec<char>>> = Vec::new();
 
     while !all_variants.is_empty() {
@@ -2950,8 +2950,7 @@ fn stabilize_contig_directions(contigs: &mut ContigSequenceList, kmer_len: usize
             return;
         }
 
-        let mut kmers: std::collections::HashMap<crate::kmer::Kmer, (u32, bool)> =
-            std::collections::HashMap::new();
+        let mut kmers: KmerHashMap<(u32, bool)> = KmerHashMap::default();
         for (canonical, is_reverse) in collect_contig_orientation_kmers(contig, kmer_len) {
             kmers
                 .entry(canonical)
@@ -3244,8 +3243,7 @@ mod tests {
         stabilize_contig_directions(&mut contigs, 3);
 
         let orientation_kmers = collect_contig_orientation_kmers(&contigs[0], 3);
-        let mut counts: std::collections::HashMap<Kmer, (u32, bool)> =
-            std::collections::HashMap::new();
+        let mut counts: KmerHashMap<(u32, bool)> = KmerHashMap::default();
         for (kmer, is_reverse) in orientation_kmers {
             counts
                 .entry(kmer)

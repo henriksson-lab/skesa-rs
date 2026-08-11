@@ -1,7 +1,10 @@
-/// Nucleotide-protein alignment utilities.
-///
-/// Port of SKESA's nuc_prot_align.hpp.
-/// Used by SAUTE_PROT for protein-guided assembly.
+//! Nucleotide-protein alignment utilities.
+//!
+//! Simplified scaffold for SKESA's `nuc_prot_align.hpp`.
+//!
+//! This does not implement the C++ frameshift-aware NA-to-AA traceback used by
+//! full `saute_prot` parity; see DEV-004 in `TRANSLATION_AUDIT_PLAN.md`.
+
 use crate::genetic_code::GeneticCode;
 use crate::glb_align::{self, Cigar, SMatrix};
 

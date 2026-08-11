@@ -1,10 +1,10 @@
-/// Target-guided path extension for SAUTE assembly.
-///
-/// Partial Rust implementation of SKESA's CGuidedPath concepts from guidedpath_naa.hpp.
-///
-/// Extends through the de Bruijn graph while maintaining alignment
-/// against a target sequence. At each step, the extension chooses
-/// the successor that best matches the target using dynamic programming.
+//! Simplified target-guided path extension helpers.
+//!
+//! The routines extend through a de Bruijn graph while scoring against a target,
+//! but they are not a 1-to-1 port of SKESA's `CGuidedPath` branch rewind/delete
+//! semantics or full SAUTE/SAUTE-prot path states; see DEV-017 in
+//! `TRANSLATION_AUDIT_PLAN.md`.
+
 use crate::counter::KmerCount;
 use crate::kmer::Kmer;
 
@@ -56,8 +56,10 @@ pub struct GuidedExtensionResult {
 }
 
 /// DP state for a branch in guided extension.
-/// Port of C++ SBranch from guidedpath_naa.hpp.
-/// Maintains a banded Smith-Waterman alignment against the target.
+///
+/// This simplified state is inspired by C++ `SBranch` from
+/// `guidedpath_naa.hpp`, but does not implement full branch rewind/delete or
+/// AA/frameshift path semantics.
 #[derive(Clone)]
 struct BranchState {
     /// Best scores in previous a-row

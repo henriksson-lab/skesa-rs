@@ -25,14 +25,14 @@
 /// Stubs ported from `SKESA/DBGraph.hpp`.
 pub mod db_graph_hpp {
     // CDBGraph ctors (DBGraph.hpp:51/59/68) — C++'s concrete sorted-counter
-    // graph class. The Rust port exposes `db_graph::DBGraph` as a trait with
-    // default methods; concrete graph state lives in sorted_counter / counter
-    // directly. There is no standalone `CDBGraph` Rust struct — the trait is
-    // implemented (or will be) against the existing KmerCount-based graph.
+    // graph class. Rust splits this into `db_graph::DBGraph` as a trait plus
+    // `db_graph::SortedDbGraph`, which borrows the existing `KmerCount` and
+    // histogram state instead of owning a separate copied graph container.
 
     // PlusFraction / MinusFraction from DBGraph.hpp:181/185/433/437 ported to
-    // db_graph::DBGraph::{plus_fraction, minus_fraction} (default methods
-    // returning the unstranded 0.5 until concrete impls are wired up).
+    // db_graph::DBGraph::{plus_fraction, minus_fraction}; SortedDbGraph
+    // overrides plus_fraction to read packed strand counts while the trait
+    // default covers unstranded/incomplete graph implementations.
     // HistogramMinimum from DBGraph.hpp:281/526 ported to
     // db_graph::DBGraph::histogram_minimum (shared default method).
 
@@ -42,10 +42,10 @@ pub mod db_graph_hpp {
 
     // SetVisited / ClearHoldings / SetColor / GetColor (DBGraph.hpp:457-487) —
     // C++ stores per-node atomic visited/color bits inside the kmer count
-    // slot. Rust tracks visited state externally via `Vec<bool>` passed to
-    // `assemble_contigs_with_visited` (src/graph_digger.rs:63). Color/holdings
-    // have no current Rust consumer. Revisit when a concrete DBGraph impl
-    // needs them.
+    // slot. Rust graph traversal tracks visited/temporary/multicontig state
+    // externally via `Vec<AtomicU8>` inside `assemble_contigs_with_visited`.
+    // Color bits have no current Rust consumer. Revisit when a concrete graph
+    // consumer needs them.
 }
 
 /// Stubs ported from `SKESA/LargeInt.hpp`.
@@ -69,37 +69,38 @@ pub mod assembler_hpp {
     // internals, rather than explicit per-thread jobs.
 
     // RemoveUsedReads / RemoveUsedPairs (assembler.hpp:658/673) are thin
-    // parallel-dispatch wrappers around RemoveUsedReadsJob in C++. TODO.md
-    // defers the faithful port until the 528 bp paired initial-contig parity
-    // fix lands. Rust-side read cleaning currently happens inside
-    // `clean_reads::clean_reads` without a separate per-fn port.
+    // parallel-dispatch wrappers around RemoveUsedReadsJob in C++. Rust-side
+    // read cleaning happens inside `clean_reads::clean_reads` and parallelizes
+    // over read-pair groups rather than keeping separate wrapper functions.
 
     // ImproveContigs from assembler.hpp:713 runs the per-iteration
     // improvement pass (connect overlapping, extend, clip, filter) between
     // graph iterations. Rust performs these steps inline inside run_assembly:
     // clip_new_seed_flanks → connect_and_extend_contigs →
     // merge_overlapping_contigs → filter_poorly_anchored →
-    // stabilize_contig_directions. TODO.md's multi-iteration parity audit
-    // covers the remaining timing and behavior gaps.
+    // stabilize_contig_directions. TRANSLATION_AUDIT_PLAN.md tracks the
+    // remaining multi-iteration timing and behavior gaps.
 
     // ConverToSContigAndMarkVisited / …Job (assembler.hpp:806/845) convert a
     // contig list into SContig form while marking the consumed graph kmers
-    // as visited. Rust instead tracks visited as an external `Vec<bool>`
-    // passed to `assemble_contigs_with_visited` (src/graph_digger.rs:63);
-    // LinkedContig/ContigSequence are already the Rust SContig equivalents,
-    // so the conversion step collapses into the assembly loop directly.
+    // as visited. Rust splits that boundary: `mark_previous_contigs`
+    // builds the prior-contig node-state vector, then
+    // `assemble_contigs_with_visited` (src/graph_digger.rs:154) converts it
+    // to `Vec<AtomicU8>` for seed assembly and skips already-covered graph
+    // nodes. LinkedContig/ContigSequence are already the Rust SContig
+    // equivalents, so there is no separate conversion job object.
 
     // AvailableMemory from assembler.hpp:859 inspects C++'s CDBGAssembler
     // member state (m_raw_reads, m_graphs, m_contigs, …) to compute remaining
     // memory for the next graph iteration. The Rust port's run_assembly is a
     // top-level function without persistent member state; it passes a flat
     // `memory_gb` down to `sorted_counter_plan` (src/sorted_counter.rs:90).
-    // A faithful port requires an AssemblerState struct first, which TODO.md
-    // defers until multi-iteration parity lands.
+    // A faithful port requires an AssemblerState struct first; DEV-018 tracks
+    // the current flat-budget behavior until multi-iteration parity lands.
 
     // CDBGAssembler<CDBHashGraph>::EstimateMaxKmer (assembler.hpp:937) is the
-    // hash-graph specialization. TODO.md marks --hash_count as rejected until
-    // the C++ hash-count assembly path is ported; this specialization is
+    // hash-graph specialization. DEV-010 tracks --hash_count being rejected
+    // until the C++ hash-count assembly path is ported; this specialization is
     // deferred with the rest of hash_count mode.
     //
     // CDBGAssembler<CDBGraph>::GetGraph (assembler.hpp:956) has a Rust
@@ -109,9 +110,10 @@ pub mod assembler_hpp {
 
 /// Stubs ported from `SKESA/common_util.hpp`.
 pub mod common_util_hpp {
-    // RunThreads from common_util.hpp:71 is replaced by rayon
-    // (`par_iter` / `par_iter_mut`) across the Rust port — no standalone
-    // thread-pool wrapper.
+    // RunThreads from common_util.hpp:71 has no single Rust boundary. Sorted
+    // counter, read-cleaning, and assembly paths use rayon/scoped parallelism,
+    // while the hash-counter path is currently serial and tracked in DEV-013.
+    // There is intentionally no standalone thread-pool wrapper.
 
     // BSeq and TrueBSeq from common_util.hpp:303/311 ported to
     // read_holder::StringIterator::{b_seq, true_b_seq}.
@@ -119,9 +121,9 @@ pub mod common_util_hpp {
     // CommomSeqLen from common_util.hpp:345 ported to
     // read_holder::common_seq_len (free function).
 
-    // CKmerMap<V> from common_util.hpp:580 is replaced by plain
-    // `std::collections::HashMap<Kmer, V>` — no variant-typed wrapper needed
-    // because Rust's const-generic LargeInt<N> is monomorphised at call sites.
+    // CKmerMap<V> from common_util.hpp:580 is replaced by
+    // `kmer::KmerHashMap<V>`, which uses the SKESA-compatible `oahash`
+    // hasher over the runtime-polymorphic `Kmer` enum.
 }
 
 /// Stubs ported from `SKESA/concurrenthash.hpp`.
@@ -133,24 +135,25 @@ pub mod concurrenthash_hpp {
     // next_available / …) is a hand-rolled lock-free concurrent hash map.
     //
     // The Rust port replaces this machinery wholesale with:
-    //   - `dashmap::DashMap` for the sharded concurrent hash table, and
+    //   - sharded `Mutex<HashMap<...>>` storage for the concurrent hash table, and
     //   - `concurrent_hash::KmerHashCount` / `KmerHashCounter` wrappers
     //     (src/concurrent_hash.rs) that provide the same public API
     //     (update_count, find_count, get_bins, is_stranded, kmer_len,
-    //     for_each, for_each_raw) against DashMap shards.
+    //     for_each, for_each_raw) against those shards.
     //
     // The C++ internal primitives have no direct Rust equivalents because
-    // DashMap/standard-library collections own the locking, node allocation,
-    // spill-list handling, and resizing. Concrete architectural divergence,
-    // not a missing port.
+    // the Rust hash table and standard-library collections own the locking,
+    // node allocation, spill-list handling, and resizing. Concrete
+    // architectural divergence, not a missing port.
 }
 
 /// Stubs ported from `SKESA/counter.hpp`.
 pub mod counter_hpp {
     // MergeSortedKmers from counter.hpp:487 is absorbed into
-    // `sorted_counter::count_kmers_sorted`, which collects partial KmerCounts
-    // via rayon and runs a single final sort_and_uniq instead of C++'s
-    // iterative pairwise merge reduction.
+    // `sorted_counter::count_kmers_sorted`, which collects per-bucket
+    // sorted/unique KmerCounts via rayon and merges those buckets with
+    // `merge_sorted_from`. This preserves the pairwise sorted-merge shape of
+    // C++'s iterative reduction while adapting storage ownership to Rust.
 }
 
 /// Stubs ported from `SKESA/gfa.hpp`.
@@ -659,10 +662,10 @@ pub mod gfa_hpp {
 /// Stubs ported from `SKESA/gfa_connector.cpp`.
 pub mod gfa_connector_cpp {
     // ConnectContigsJob (gfa_connector.cpp:41) is the per-thread connector
-    // worker for the gfa_connector binary. TODO.md marks gfa_connector as
-    // "rejected explicitly until full spider/graph-cleaner parity is proven";
-    // the Rust stub `spider_graph::find_contig_connections` covers the
-    // simplified Rust connector but the per-thread C++ job is unported.
+    // worker for the gfa_connector binary. DEV-008 tracks gfa_connector as
+    // unsupported until full spider/graph-cleaner parity is proven; Rust
+    // `spider_graph::find_contig_connections` is a simplified library helper
+    // that is not wired to the CLI and is not a 1-to-1 port of this job.
 }
 
 /// Stubs ported from `SKESA/glb_align.cpp`.
@@ -689,12 +692,11 @@ pub mod graphdigger_hpp {
     //   GenerateKmersAndCleanSNPs         (:516)
     //
     // Rust's SNP pipeline (src/snp_discovery.rs + src/linked_contig.rs)
-    // takes a simpler shape: `discover_snp` finds bubbles, `connect_fragments`
-    // merges. TODO.md's "SNP And Variant Handling" tracks the remaining
-    // parity work against C++ fixtures (simple bubble, adjacent cluster,
-    // short indels, homopolymer, repeat-adjacent). These C++ helpers stay
-    // unported until SNP contig parity lands; porting them prematurely would
-    // mislocate later divergences.
+    // takes a different shape: `discover_snp` finds bubbles and
+    // `connect_fragments` merges. The current SNP/indel fixtures cover simple
+    // bubbles, adjacent SNPs, short indels, homopolymer indels, and
+    // repeat-adjacent SNPs against C++ golden output. These C++ helper symbols
+    // stay unmapped until there is a direct low-level port boundary for them.
 
     // MinKmerPosition and SelectMinDirection (graphdigger.hpp:858/940) are
     // combined into `assembler::stabilize_contig_directions`
@@ -705,15 +707,14 @@ pub mod graphdigger_hpp {
 
     // RotateCircularToMinKmer (graphdigger.hpp:947) finds a stable origin for
     // circular contigs by rotating so the minimum canonical kmer sits at
-    // position 0. TODO.md's "Verify behavior on circular contigs and
-    // rotation-to-min-kmer logic" defers this until the circular-assembly
-    // fixture lands; Rust currently emits circular markers but does not
-    // rotate.
+    // position 0. Rust implements this as
+    // `assembler::rotate_circular_contig_to_min_kmer`; the FASTA writer emits
+    // the already-rotated sequence and circular marker.
 
     // ConnectContigsJob (graphdigger.hpp:1510) is the per-thread worker for
-    // ConnectAndExtendContigs. TODO.md's high-priority paired-fixture gap
-    // flags this as load-bearing for the 528 bp parity fix; revisit with that
-    // task. Rust currently runs connect_and_extend_contigs sequentially.
+    // ConnectAndExtendContigs. Rust implements the phase inside
+    // `assembler::connect_and_extend_contigs` with rayon-parallel per-contig
+    // extension jobs and atomic visited state instead of explicit job objects.
 
     // MostLikelySeq from graphdigger.hpp:1636 is a trivial two-line helper
     // (`base.nt + MostLikelyExtension(node, len-1)`). Rust callers of
@@ -728,8 +729,8 @@ pub mod graphdigger_hpp {
 
     // NewSeedsJob (graphdigger.hpp:3208) / ExtendContigsJob (graphdigger.hpp:3226)
     // are per-thread workers for GenerateNewSeeds and ConnectAndExtendContigs.
-    // TODO.md's 528 bp paired-fixture gap flags both as part of the C++
-    // extension-distance bookkeeping that the Rust port currently truncates.
+    // Rust maps them to rayon-parallel seed generation and per-contig extension
+    // phases rather than keeping separate worker classes.
 }
 
 /// Stubs ported from `SKESA/guidedassembler.hpp`.
@@ -949,8 +950,7 @@ pub mod nuc_prot_align_hpp {
     // each, returning the best frame. This sidesteps both the dedicated
     // CCigar subclass and the frameshift-aware DP; callers that need
     // frameshift scoring will want the full C++ port when `saute_prot`
-    // parity is added (TODO.md: advanced tool parity remains intentionally
-    // unported).
+    // parity is added (see DEV-004 / DEV-007).
 }
 
 /// Stubs ported from `SKESA/readsgetter.hpp`.
@@ -973,9 +973,8 @@ pub mod readsgetter_hpp {
     // type isn't needed.
 
     // GetFromSRA / GetFromSRAJob from readsgetter.hpp:643/682 — SRA input is
-    // explicitly unsupported in skesa-rs per TODO.md ("SRA-related behavior…
-    // intentionally unsupported, document and reject clearly"). Rust rejects
-    // `--use_paired_ends` SRA accessions at CLI parse time instead.
+    // explicitly unsupported in skesa-rs per README.md and DEV-002. Rust
+    // rejects `--use_paired_ends` SRA accessions at CLI parse time instead.
 }
 
 /// Stubs ported from `SKESA/skesa.cpp`.
@@ -985,5 +984,7 @@ pub mod skesa_cpp {
     // --dbg_out, --gfa_out, and stats sections in one pass. The Rust port
     // splits these across dedicated writers in src/contig_output.rs,
     // src/kmer_output.rs, src/hash_graph_output.rs, src/graph_io.rs, and
-    // src/gfa.rs, dispatched from the `run_skesa` flow in main.rs.
+    // src/gfa.rs, dispatched from the `run_skesa` flow in src/cli.rs.
+    // DEV-019 tracks the graph-free `write_contigs` fallback that cannot
+    // reproduce C++ abundance and variant scoring without a kmer graph.
 }

@@ -1,22 +1,24 @@
-/// Contig output formatting for SKESA-compatible `PrintRslt` fixtures.
-///
-/// Produces FASTA output with contig headers including abundance information,
-/// variant annotations, and circular topology markers.
+//! Contig output formatting for SKESA-style FASTA records.
+//!
+//! Prefer [`write_contigs_with_abundance`] when graph context is available. The
+//! graph-free [`write_contigs`] fallback deliberately omits abundance and
+//! variant scoring; see DEV-019 in `TRANSLATION_AUDIT_PLAN.md`.
+
 use std::io::Write;
 
 use crate::contig::{ContigSequence, Variation};
 use crate::counter::KmerCount;
 use crate::read_holder::ReadHolder;
 
-/// Write contigs in FASTA format matching SKESA's output.
+/// Write graph-free contigs in SKESA-style FASTA format.
 ///
 /// For each contig above min_contig length:
 /// - Header: >Contig_N_abundance [topology=circular]
-/// - Sequence: the primary (highest-scoring) variant path
-/// - Variants: >Variant_N_for_Contig_M:pos_pos:score
+/// - Sequence: the primary variant path
 ///
-/// This simplified version outputs the primary sequence without variant scoring
-/// (which requires graph abundance lookups not yet available for the Rust assembler).
+/// This graph-free fallback outputs the primary sequence with zero abundance and
+/// no variant scoring. Use `write_contigs_with_abundance` when a `KmerCount` is
+/// available; DEV-019 tracks the remaining fallback-output parity gap.
 pub fn write_contigs<W: Write>(
     out: &mut W,
     contigs: &[ContigSequence],
@@ -365,8 +367,8 @@ fn stabilize_iteration_directions(contigs: &mut crate::contig::ContigSequenceLis
             continue;
         }
 
-        let mut kmers: std::collections::HashMap<crate::kmer::Kmer, (u32, bool)> =
-            std::collections::HashMap::with_capacity(seq.len() - kmer_len + 1);
+        let mut kmers: crate::kmer::KmerHashMap<(u32, bool)> =
+            crate::kmer::kmer_hash_map_with_capacity(seq.len() - kmer_len + 1);
         for pos in 0..=seq.len() - kmer_len {
             let kmer = crate::kmer::Kmer::from_kmer_str(&seq[pos..pos + kmer_len]);
             let rkmer = kmer.revcomp(kmer_len);

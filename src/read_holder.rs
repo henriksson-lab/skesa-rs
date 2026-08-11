@@ -179,13 +179,13 @@ impl ReadHolder {
         lengths.sort();
         let mut nxx = 0usize;
         let mut len = 0usize;
-        let threshold = (xx * self.total_seq as f64) as usize;
+        let threshold = xx * self.total_seq as f64;
         for j in (0..lengths.len()).rev() {
-            nxx = lengths[j] as usize;
-            len += lengths[j] as usize;
-            if len >= threshold {
+            if (len as f64) >= threshold {
                 break;
             }
+            nxx = lengths[j] as usize;
+            len += lengths[j] as usize;
         }
         nxx
     }
@@ -801,6 +801,17 @@ mod tests {
         rh.push_back_str("ACGT"); // 1 kmer
         rh.push_back_str("AC"); // 0 kmers
         assert_eq!(rh.kmer_num(4), 6);
+    }
+
+    #[test]
+    fn test_nxx_uses_fractional_threshold_like_cpp() {
+        let mut rh = ReadHolder::new(false);
+        rh.push_back_str("AA");
+        rh.push_back_str("A");
+        rh.push_back_str("A");
+        rh.push_back_str("A");
+
+        assert_eq!(rh.n50(), 1);
     }
 
     #[test]

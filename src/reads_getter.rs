@@ -9,7 +9,7 @@
 /// - Auto-detects gzip compression
 /// - Stores reads in list<[ReadHolder; 2]> where [0]=paired, [1]=unpaired
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
 use flate2::read::GzDecoder;
 
@@ -21,6 +21,9 @@ pub type ReadPair = [ReadHolder; 2];
 
 /// Check if a file is gzip compressed by looking at magic bytes
 fn is_gzipped(path: &str) -> bool {
+    if path == "-" {
+        return false;
+    }
     if let Ok(mut f) = File::open(path) {
         let mut buf = [0u8; 2];
         if f.read_exact(&mut buf).is_ok() {
@@ -98,13 +101,7 @@ fn read_one_file(path: &str, use_paired_ends: bool) -> Result<ReadPair, String> 
     let mut paired = ReadHolder::new(true);
     let mut unpaired = ReadHolder::new(false);
 
-    let reader: Box<dyn BufRead> = if is_gzipped(path) {
-        let file = File::open(path).map_err(|e| format!("Can't open file {}: {}", path, e))?;
-        Box::new(BufReader::new(GzDecoder::new(file)))
-    } else {
-        let file = File::open(path).map_err(|e| format!("Can't open file {}: {}", path, e))?;
-        Box::new(BufReader::new(file))
-    };
+    let reader = open_read_file(path)?;
 
     let mut reader = reader;
     let first_char =
@@ -224,10 +221,7 @@ fn read_fastq(
             _ => return Err("Truncated FASTQ".to_string()),
         };
         if !sep.starts_with('+') {
-            return Err(format!(
-                "Expected '+' in FASTQ, got: {}",
-                &sep[..1.min(sep.len())]
-            ));
+            return Err("fastq record must have + in the third line".to_string());
         }
 
         // Line 4: quality
@@ -283,10 +277,7 @@ fn read_fastq_record_raw(
         _ => return Err("Truncated FASTQ".to_string()),
     };
     if !sep.starts_with('+') {
-        return Err(format!(
-            "Expected '+' in FASTQ, got: {}",
-            &sep[..1.min(sep.len())]
-        ));
+        return Err("fastq record must have + in the third line".to_string());
     }
 
     match lines.next() {
@@ -298,6 +289,9 @@ fn read_fastq_record_raw(
 }
 
 fn open_read_file(path: &str) -> Result<Box<dyn BufRead>, String> {
+    if path == "-" {
+        return Ok(Box::new(BufReader::new(io::stdin())));
+    }
     if is_gzipped(path) {
         let file = File::open(path).map_err(|e| format!("Can't open file {}: {}", path, e))?;
         Ok(Box::new(BufReader::new(GzDecoder::new(file))))
@@ -405,13 +399,6 @@ fn read_paired_files_by_order(file1: &str, file2: &str) -> Result<ReadPair, Stri
             ));
         }
     }
-    if reader2.next_record()?.is_some() {
-        return Err(format!(
-            "Files {},{} contain different number of mates",
-            file1, file2
-        ));
-    }
-
     Ok([paired, unpaired])
 }
 
@@ -477,6 +464,31 @@ fn append_read_pair(dst: &mut ReadPair, src: ReadPair) {
     }
 }
 
+fn format_elapsed(start: std::time::Instant) -> String {
+    let wall = start.elapsed().as_secs_f64();
+    format!("{wall:.6}s wall, 0.000000s user + 0.000000s system = {wall:.6}s CPU")
+}
+
+fn find_adapter_pos(
+    read: &str,
+    adapter_kmer_len: usize,
+    adapter_counts: &std::collections::HashMap<u64, u32>,
+) -> i32 {
+    let read_len = read.len();
+    if read_len < adapter_kmer_len {
+        return -1;
+    }
+
+    for pos in 0..=(read_len - adapter_kmer_len) {
+        let kmer_str = &read[pos..pos + adapter_kmer_len];
+        let kmer = crate::kmer::Kmer::from_kmer_str(kmer_str);
+        if adapter_counts.contains_key(&kmer.get_val()) {
+            return pos as i32;
+        }
+    }
+    -1
+}
+
 fn split_for_threads(all_reads: ReadPair, ncores: usize) -> Vec<ReadPair> {
     let ncores = ncores.max(1);
     let total_reads = all_reads[0].read_num() + all_reads[1].read_num();
@@ -527,6 +539,7 @@ pub fn clip_adapters_with_output(
         return;
     }
 
+    let adapter_start = std::time::Instant::now();
     let adapter_kmer_len = 19;
 
     // Count total reads
@@ -535,11 +548,6 @@ pub fn clip_adapters_with_output(
         .map(|r| r[0].read_num() + r[1].read_num())
         .sum();
     let max_count = (vector_percent * total_reads as f64) as u32;
-
-    if max_count == 0 {
-        eprintln!("Adapters clip is disabled (too few reads)");
-        return;
-    }
 
     // Count 19-mers using the flat counter
     let mut flat = crate::flat_counter::FlatKmerCount::new(adapter_kmer_len);
@@ -563,19 +571,19 @@ pub fn clip_adapters_with_output(
     flat.sort_and_uniq(min_count_for_adapters);
 
     // Find adapter k-mers (those exceeding max_count)
-    let mut adapter_set: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut adapter_counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
     for (val, count) in flat.iter() {
         if (count as u32) > max_count {
-            adapter_set.insert(val);
+            adapter_counts.insert(val, count as u32);
             // Also insert revcomp
             let rc = crate::large_int::LargeInt::<1>::new(val)
                 .revcomp(adapter_kmer_len)
                 .get_val();
-            adapter_set.insert(rc);
+            adapter_counts.insert(rc, count as u32);
         }
     }
 
-    let num_adapters = adapter_set.len() / 2;
+    let num_adapters = adapter_counts.len() / 2;
     if num_adapters == 0 {
         let total_seq: usize = reads
             .iter()
@@ -585,6 +593,7 @@ pub fn clip_adapters_with_output(
             "Adapters: 0 Reads before: {} Sequence before: {} Reads after: {} Sequence after: {} Reads clipped: 0",
             total_reads, total_seq, total_reads, total_seq
         );
+        eprintln!("Adapters clipped in {}", format_elapsed(adapter_start));
         return;
     }
 
@@ -595,45 +604,104 @@ pub fn clip_adapters_with_output(
         .map(|r| r[0].total_seq() + r[1].total_seq())
         .sum();
     let mut clipped_count = 0usize;
+    let mut clipping_points: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
 
     for read_pair in reads.iter_mut() {
-        for holder_idx in 0..2 {
-            let holder = &read_pair[holder_idx];
-            let mut new_holder = ReadHolder::new(holder_idx == 0); // paired if idx 0
-            let mut si = holder.string_iter();
-            while !si.at_end() {
-                let read = si.get();
-                let read_len = read.len();
+        let mut cleaned_paired = ReadHolder::new(true);
+        let mut cleaned_unpaired = ReadHolder::new(false);
 
-                if read_len >= adapter_kmer_len {
-                    // Find first adapter position
-                    let mut adapter_pos = -1i32;
-                    for pos in 0..=(read_len - adapter_kmer_len) {
-                        let kmer_str = &read[pos..pos + adapter_kmer_len];
-                        let kmer = crate::kmer::Kmer::from_kmer_str(kmer_str);
-                        let val = kmer.get_val();
-                        if adapter_set.contains(&val) {
-                            adapter_pos = pos as i32;
-                            break;
-                        }
-                    }
+        let mut paired_iter = read_pair[0].string_iter();
+        while !paired_iter.at_end() {
+            let read1 = paired_iter.get();
+            paired_iter.advance();
+            if paired_iter.at_end() {
+                cleaned_unpaired.push_back_str(&read1);
+                break;
+            }
+            let read2 = paired_iter.get();
+            paired_iter.advance();
 
-                    if adapter_pos < 0 {
-                        new_holder.push_back_str(&read);
-                    } else if adapter_pos > 0 {
-                        new_holder.push_back_str(&read[..adapter_pos as usize]);
+            let p1 = find_adapter_pos(&read1, adapter_kmer_len, &adapter_counts);
+            let p2 = find_adapter_pos(&read2, adapter_kmer_len, &adapter_counts);
+            if p1 >= 0 {
+                *clipping_points.entry(p1 as usize).or_insert(0) += 1;
+            }
+            if p2 >= 0 {
+                *clipping_points.entry(p2 as usize).or_insert(0) += 1;
+            }
+
+            match (p1, p2) {
+                (-1, -1) => {
+                    cleaned_paired.push_back_str(&read1);
+                    cleaned_paired.push_back_str(&read2);
+                }
+                (0, 0) => {
+                    clipped_count += 2;
+                }
+                (0, p2) => {
+                    clipped_count += 1;
+                    if p2 < 0 {
+                        cleaned_unpaired.push_back_str(&read2);
+                    } else if p2 > 0 {
+                        cleaned_unpaired.push_back_str(&read2[..p2 as usize]);
                         clipped_count += 1;
                     } else {
-                        clipped_count += 1; // entire read is adapter
+                        clipped_count += 1;
                     }
-                } else {
-                    new_holder.push_back_str(&read);
                 }
-
-                si.advance();
+                (p1, 0) => {
+                    clipped_count += 1;
+                    if p1 < 0 {
+                        cleaned_unpaired.push_back_str(&read1);
+                    } else if p1 > 0 {
+                        cleaned_unpaired.push_back_str(&read1[..p1 as usize]);
+                        clipped_count += 1;
+                    } else {
+                        clipped_count += 1;
+                    }
+                }
+                (p1, p2) => {
+                    if p1 < 0 {
+                        cleaned_paired.push_back_str(&read1);
+                    } else {
+                        cleaned_paired.push_back_str(&read1[..p1 as usize]);
+                        clipped_count += 1;
+                    }
+                    if p2 < 0 {
+                        cleaned_paired.push_back_str(&read2);
+                    } else {
+                        cleaned_paired.push_back_str(&read2[..p2 as usize]);
+                        clipped_count += 1;
+                    }
+                }
             }
-            read_pair[holder_idx] = new_holder;
         }
+
+        let mut unpaired_iter = read_pair[1].string_iter();
+        while !unpaired_iter.at_end() {
+            let read = unpaired_iter.get();
+            let p = find_adapter_pos(&read, adapter_kmer_len, &adapter_counts);
+            if p >= 0 {
+                *clipping_points.entry(p as usize).or_insert(0) += 1;
+            }
+            if p < 0 {
+                cleaned_unpaired.push_back_str(&read);
+            } else if p > 0 {
+                cleaned_unpaired.push_back_str(&read[..p as usize]);
+                clipped_count += 1;
+            } else {
+                clipped_count += 1;
+            }
+            unpaired_iter.advance();
+        }
+
+        read_pair[0] = cleaned_paired;
+        read_pair[1] = cleaned_unpaired;
+    }
+
+    for (pos, count) in &clipping_points {
+        eprintln!("Clipping point: {} {}", pos, count);
     }
 
     let reads_after: usize = reads
@@ -648,6 +716,19 @@ pub fn clip_adapters_with_output(
         "Adapters: {} Reads before: {} Sequence before: {} Reads after: {} Sequence after: {} Reads clipped: {}",
         num_adapters, reads_before, seq_before, reads_after, seq_after, clipped_count
     );
+    eprintln!("Adapters clipped in {}", format_elapsed(adapter_start));
+
+    let mut printable_adapters: std::collections::BTreeSet<(u32, String)> =
+        std::collections::BTreeSet::new();
+    for (&val, &count) in &adapter_counts {
+        let kmer = crate::large_int::LargeInt::<1>::new(val);
+        let rc = kmer.revcomp(adapter_kmer_len);
+        let canonical = if kmer < rc { kmer } else { rc };
+        printable_adapters.insert((count, canonical.to_kmer_string(adapter_kmer_len)));
+    }
+    for (count, adapter) in printable_adapters.iter().rev() {
+        eprintln!("Adapter: {} {}", adapter, count);
+    }
 }
 
 /// Main reads getter - loads reads from files
@@ -695,6 +776,7 @@ impl ReadsGetter {
             };
         }
 
+        let acquired_start = std::time::Instant::now();
         let mut all_reads = [ReadHolder::new(true), ReadHolder::new(false)];
 
         for file_spec in file_list {
@@ -712,8 +794,11 @@ impl ReadsGetter {
                     read_paired_files_by_order(parts[0].trim(), parts[1].trim())?,
                 );
             } else {
-                let read_pair = read_one_file(file_spec, use_paired_ends)?;
-                append_read_pair(&mut all_reads, read_pair);
+                append_read_pair(&mut all_reads, read_one_file(file_spec, use_paired_ends)?);
+            }
+
+            if all_reads[0].read_num() + all_reads[1].read_num() == 0 {
+                return Err(format!("File(s) {} doesn't contain valid reads", file_spec));
             }
         }
 
@@ -733,6 +818,7 @@ impl ReadsGetter {
         } else {
             eprintln!("Total reads: {}", total);
         }
+        eprintln!("Reads acquired in {}", format_elapsed(acquired_start));
 
         Ok(ReadsGetter { reads })
     }
@@ -767,6 +853,17 @@ impl ReadsGetter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::output::SharedWriterOutput;
+
+    fn temp_fasta(name: &str, contents: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "skesa_rs_reads_getter_{}_{}.fa",
+            name,
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path.to_string_lossy().into_owned()
+    }
 
     #[test]
     fn test_longest_unambiguous() {
@@ -806,5 +903,60 @@ mod tests {
         assert_eq!(rg.total_reads(), 200);
         // Each read is 100bp, so total seq should be 20000
         assert_eq!(rg.total_seq(), 20000);
+    }
+
+    #[test]
+    fn test_first_file_without_valid_reads_fails_like_cpp() {
+        let bad = temp_fasta("bad", ">bad\nNNNN\n");
+        let good = temp_fasta("good", ">good\nACGT\n");
+        let err = ReadsGetter::new(&[bad.clone(), good.clone()], false)
+            .err()
+            .unwrap();
+        assert!(err.contains("doesn't contain valid reads"));
+        let _ = std::fs::remove_file(bad);
+        let _ = std::fs::remove_file(good);
+    }
+
+    #[test]
+    fn test_later_file_without_valid_reads_is_accepted_like_cpp() {
+        let good = temp_fasta("good_first", ">good\nACGT\n");
+        let bad = temp_fasta("bad_second", ">bad\nNNNN\n");
+        let rg = ReadsGetter::new(&[good.clone(), bad.clone()], false).unwrap();
+
+        assert_eq!(rg.total_reads(), 1);
+        assert_eq!(rg.total_seq(), 4);
+
+        let _ = std::fs::remove_file(good);
+        let _ = std::fs::remove_file(bad);
+    }
+
+    #[test]
+    fn test_paired_file_extra_mate2_records_are_ignored_like_cpp() {
+        let mate1 = temp_fasta("mate1_extra", ">r1/1\nACGT\n");
+        let mate2 = temp_fasta("mate2_extra", ">r1/2\nTGCA\n>r2/2\nCCCC\n");
+        let read_pair = read_paired_files_by_order(&mate1, &mate2).unwrap();
+        assert_eq!(read_pair[0].read_num(), 2);
+        assert_eq!(read_pair[1].read_num(), 0);
+        let _ = std::fs::remove_file(mate1);
+        let _ = std::fs::remove_file(mate2);
+    }
+
+    #[test]
+    fn test_paired_adapter_clipping_demotes_surviving_mate() {
+        let mut reads = [[ReadHolder::new(true), ReadHolder::new(false)]];
+        reads[0][0].push_back_str("AAAAAAAAAAAAAAAAAAAACCCC");
+        reads[0][0].push_back_str("ACGTACGTACGTACGTAA");
+
+        let output = SharedWriterOutput::new(Vec::new());
+        clip_adapters_with_output(&mut reads, 0.5, 1, &output);
+
+        assert_eq!(reads[0][0].read_num(), 0);
+        assert_eq!(reads[0][1].read_num(), 1);
+        let iter = reads[0][1].string_iter();
+        assert_eq!(iter.get(), "ACGTACGTACGTACGTAA");
+
+        let stderr = String::from_utf8(output.into_inner().unwrap()).unwrap();
+        assert!(stderr.contains("Adapter: AAAAAAAAAAAAAAAAAAA 2"));
+        assert!(stderr.contains("Clipping point: 0 1"));
     }
 }

@@ -1,13 +1,16 @@
+//! Simplified spider-graph helper for library experiments.
+//!
+//! This is not wired to the `gfa-connector` CLI and is not a 1-to-1 port of
+//! `gfa_connector.cpp::ConnectContigsJob`; see DEV-008 in
+//! `TRANSLATION_AUDIT_PLAN.md`.
+//!
+//! The helper explores possible graph paths between contig endpoints for
+//! callers that already have contigs and k-mer counts, but it does not
+//! implement the upstream connector's read/DBG loading, graph cleaning,
+//! connector-specific GFA output, or CSV output contract.
+
 use crate::counter::KmerCount;
 use crate::kmer::Kmer;
-/// Spider graph for GFA Connector: multi-path enumeration between contigs.
-///
-/// Partial Rust implementation of SKESA's Spider graph concepts from gfa.hpp.
-///
-/// The spider graph explores paths between contig endpoints through the
-/// de Bruijn graph, enumerating possible orderings of contigs that are
-/// consistent with the graph structure. This produces a richer GFA output
-/// with links between segments.
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A connection found between two contigs through the graph

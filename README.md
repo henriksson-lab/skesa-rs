@@ -6,6 +6,7 @@ Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi
 
 **(SAUTE is not yet covered by this translation)**
 
+* 2026-08-11: Larger audit performed
 * 2026-08-11: CI added
 * 2026-05-23: New audit, speed and RSS now on par
 * 2026-05-02: Exposed internals better for library use
@@ -88,14 +89,13 @@ let rg = ReadsGetter::new(&["reads.fasta".to_string()], false).unwrap();
 
 // Count k-mers
 let mut kmers = sorted_counter::count_kmers_sorted(
-    rg.reads(), 21, 2, true, 32,
+    rg.reads(), 21, 2, 32,
 );
 sorted_counter::get_branches(&mut kmers, 21);
 
 // Assemble contigs
-let bins = sorted_counter::get_bins(&kmers);
 let contigs = graph_digger::assemble_contigs(
-    &mut kmers, &bins, 21, true, &DiggerParams::default(),
+    &mut kmers, 21, &DiggerParams::default(),
 );
 
 for contig in &contigs {
@@ -192,8 +192,8 @@ probes, not performance benchmarks.
 | `snp_discovery` | SNP/indel detection at fork points |
 | `clean_reads` | Read-to-contig mapping and filtering |
 | `paired_reads` | Paired-end connection + insert size estimation |
-| `guided_path`, `guided_graph` | Target-guided assembly (SAUTE) |
-| `spider_graph` | Multi-path enumeration for GFA Connector |
+| `guided_path`, `guided_graph` | Simplified target-guided assembly helpers; full SAUTE parity is not yet implemented |
+| `spider_graph` | Simplified connector-path helper; full `gfa-connector` parity is not yet implemented |
 | `glb_align` | Needleman-Wunsch, Smith-Waterman, BLOSUM62 |
 | `genetic_code` | 25 NCBI genetic code tables |
 | `gfa` | GFA 1.0 format output |

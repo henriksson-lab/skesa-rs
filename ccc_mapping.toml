@@ -182,6 +182,293 @@ rust = "precision_for_kmer"
 other = "CreateVariant"
 
 [[entries]]
+rust = "KmerOaHasher"
+other = "SKmerHash"
+
+[[entries]]
+rust = "KmerHashMap"
+other = "TLargeIntMap"
+
+[[entries]]
+rust = "KmerHashMap"
+other = "TKmerMapN"
+
+# IntegerTemplate in Integer.hpp is the runtime dispatch layer. Rust's `Kmer`
+# enum is the direct replacement; the method names below are the systematic
+# snake_case equivalents of the C++ wrapper methods/operators.
+[[entries]]
+rust = "zero"
+rust_class = "Kmer"
+other = "IntegerTemplate"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "from_u64"
+rust_class = "Kmer"
+other = "IntegerTemplate"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "from_kmer_str"
+rust_class = "Kmer"
+other = "IntegerTemplate"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "from_chars"
+rust_class = "Kmer"
+other = "IntegerTemplate"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "resize"
+rust_class = "Kmer"
+other = "IntegerTemplate"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "MAX_KMER"
+other = "MaxKmer"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "get_size"
+rust_class = "Kmer"
+other = "getSize"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "type_name"
+rust_class = "LargeInt"
+other = "getName"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "get_val"
+rust_class = "Kmer"
+other = "get"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "as_ptr"
+rust_class = "Kmer"
+other = "getPointer"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "oahash"
+rust_class = "Kmer"
+other = "oahash"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "to_kmer_string"
+rust_class = "Kmer"
+other = "toString"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "nucleotide_at"
+rust_class = "Kmer"
+other = "operator[]"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "codon"
+rust_class = "Kmer"
+other = "Codon"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "revcomp"
+rust_class = "Kmer"
+other = "revcomp"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "add"
+rust_class = "Kmer"
+other = "operator+"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "sub"
+rust_class = "Kmer"
+other = "operator-"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "bitor"
+rust_class = "Kmer"
+other = "operator|"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "bitxor"
+rust_class = "Kmer"
+other = "operator^"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "bitand"
+rust_class = "Kmer"
+other = "operator&"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "bitnot"
+rust_class = "Kmer"
+other = "operator~"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "eq"
+rust_class = "Kmer"
+other = "operator=="
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "eq"
+rust_class = "Kmer"
+other = "operator!="
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "cmp"
+rust_class = "Kmer"
+other = "operator<"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "cmp"
+rust_class = "Kmer"
+other = "operator<="
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "div_u32"
+rust_class = "Kmer"
+other = "operator/"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "mod_u32"
+rust_class = "Kmer"
+other = "operator%"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "shr"
+rust_class = "Kmer"
+other = "operator>>"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "shl"
+rust_class = "Kmer"
+other = "operator<<"
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "add_assign"
+rust_class = "Kmer"
+other = "operator+="
+other_path = "Integer.hpp"
+
+[[entries]]
+rust = "bitxor_assign"
+rust_class = "Kmer"
+other = "operator^="
+other_path = "Integer.hpp"
+
+# LargeInt<1> and LargeInt<2> specialization headers forward most operations to
+# the same generic Rust `LargeInt<N>` implementation. These path-qualified
+# entries keep ccc-rs from treating specialization wrappers as missing.
+[[entries]]
+rust = "new"
+rust_class = "LargeInt"
+other = "LargeInt"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "new"
+rust_class = "LargeInt"
+other = "LargeInt"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
+rust = "get_val"
+rust_class = "LargeInt"
+other = "getVal"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "get_val"
+rust_class = "LargeInt"
+other = "getVal"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
+rust = "get_size"
+rust_class = "LargeInt"
+other = "getSize"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "get_size"
+rust_class = "LargeInt"
+other = "getSize"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
+rust = "type_name"
+rust_class = "LargeInt"
+other = "getName"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "type_name"
+rust_class = "LargeInt"
+other = "getName"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
+rust = "to_kmer_string"
+rust_class = "LargeInt"
+other = "toString"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "to_kmer_string"
+rust_class = "LargeInt"
+other = "toString"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
+rust = "oahash"
+rust_class = "LargeInt"
+other = "oahash"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "oahash"
+rust_class = "LargeInt"
+other = "oahash"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
+rust = "revcomp"
+rust_class = "LargeInt"
+other = "revcomp"
+other_path = "LargeInt1.hpp"
+
+[[entries]]
+rust = "revcomp"
+rust_class = "LargeInt"
+other = "revcomp"
+other_path = "LargeInt2.hpp"
+
+[[entries]]
 rust = "new"
 rust_class = "ReadHolder"
 other = "CReadHolder"
@@ -380,6 +667,10 @@ rust = "get_bins"
 rust_class = "KmerHashCount"
 other = "GetBins"
 
+# C++ `CKmerHashCounter::KmerNum` returns the retained-kmer count tracked by
+# the counter wrapper. Rust's current hash-counter wrapper does not retain a
+# separate field; callers use the underlying `KmerHashCount::size()` after
+# low-count cleanup as the architectural equivalent.
 [[entries]]
 rust = "size"
 rust_class = "KmerHashCount"
@@ -410,10 +701,10 @@ rust = "kmer_len"
 rust_class = "KmerHashCounter"
 other = "KmerLen"
 
-# concurrenthash.hpp internal primitives — all architecturally replaced by
-# dashmap::DashMap in Rust. Rust's KmerHashCount / KmerHashCounter expose the
-# same public API; there are no direct counterparts for the hand-rolled
-# node/cell/index primitives.
+# concurrenthash.hpp internal primitives — architecturally replaced by Rust's
+# sharded `Mutex<HashMap<...>>` implementation. Rust's KmerHashCount /
+# KmerHashCounter expose the same public API; there are no direct counterparts
+# for the hand-rolled node/cell/index primitives.
 [[entries]]
 rust = "update_count"
 rust_class = "KmerHashCount"
@@ -596,9 +887,9 @@ rust = "sort_and_uniq_general"
 other = "SortAndMergeKmers"
 
 # C++ MergeSortedKmers is a multi-thread pairwise-merge reduction over a
-# list<KmerCount>. Rust's count_kmers_sorted collects partial KmerCounts via
-# rayon, concatenates them, and runs a single sort_and_uniq at the end —
-# architecturally equivalent final state, different mechanism.
+# list<KmerCount>. Rust's chunked sorted counter keeps per-bucket vectors
+# sorted/unique, then pairwise-merges them with merge_sorted_from for the same
+# globally sorted final KmerCount.
 [[entries]]
 rust = "count_kmers_sorted"
 other = "MergeSortedKmers"
@@ -875,17 +1166,29 @@ other = "ConnectAndExtendContigs"
 rust = "assemble_contigs"
 other = "CDBGraphDigger"
 
+# C++ ExtendToRight returns an SContig extension, denied node, and intrusion.
+# Rust keeps the seed path endpoint-aware in `extend_right_with_endpoint` and
+# uses `extend_right_for_connect` for the ConnectAndExtendContigs intrusion path.
 [[entries]]
-rust = "extend_right"
+rust = "extend_right_with_endpoint"
 other = "ExtendToRight"
 
 [[entries]]
-rust = "find_all_successors"
-other = "GetReversibleNodeSuccessorsF"
+rust = "extend_right_for_connect"
+other = "ExtendToRight"
+
+# C++ GetReversibleNodeSuccessorsF / GetReversibleNodeSuccessors wrap
+# GetNodeSuccessors with forward/backward filtered return checks. Rust does
+# not keep standalone helpers with these names in graph_digger.rs; the
+# equivalent checks are split across find_and_filter_successors and
+# has_backward_reachability at the ExtendToRight call sites.
+[[entries]]
+rust = "find_successors_direct"
+other = "GetNodeSuccessors"
 
 [[entries]]
-rust = "find_successors_from_branches"
-other = "GetReversibleNodeSuccessors"
+rust = "find_all_successors"
+other = "GetNodeSuccessors"
 
 [[entries]]
 rust = "filter_by_abundance"
@@ -901,17 +1204,11 @@ other = "ExtendableSuccessor"
 
 [[entries]]
 rust = "has_backward_reachability"
-other = "MostLikelyExtension"
+other = "GetReversibleNodeSuccessors"
 
-# MostLikelySeq is a 2-line helper (`base.nt + MostLikelyExtension(...)`);
-# Rust inlines this at the call site instead of wrapping it.
-[[entries]]
-rust = "most_likely_extension_from"
-other = "MostLikelySeq"
-
-[[entries]]
-rust = "most_likely_extension_from"
-other = "MostLikelyExtension"
+# MostLikelyExtension / MostLikelySeq are convenience helpers used by C++'s
+# Illumina ACC filter. Rust inlines the same highest-abundance two-step probe
+# inside filter_illumina_acc rather than keeping a standalone helper.
 
 [[entries]]
 rust = "discover_snp"
@@ -930,9 +1227,9 @@ rust = "deduplicate_contigs"
 other = "CheckRepeats"
 
 # `connect_at_denied_nodes` (graph_digger.rs:2514) is a Rust-only factor-out
-# of part of C++'s ConnectFragments / ConnectAndExtendContigs chain (see
-# TODO.md "three contig-merge passes"). No 1:1 C++ counterpart — leave
-# unmapped until those C++ functions land in Rust as named ports.
+# of part of C++'s ConnectFragments / ConnectAndExtendContigs chain. No 1:1
+# C++ counterpart — leave unmapped until those C++ functions land in Rust as
+# named ports.
 
 [[entries]]
 rust = "build_multi_chunk_contig"
@@ -947,7 +1244,8 @@ other_path = "graphdigger.hpp"
 rust = "connect_pairs"
 other = "ConnectPairs"
 
-# Per-pair worker — Rust runs serially where C++ dispatches via RunThreads.
+# Per-pair worker — Rust splits ReadHolder pair ranges into rayon work items
+# where C++ dispatches ConnectPairsJob objects via RunThreads.
 [[entries]]
 rust = "connect_pairs_impl"
 other = "ConnectPairsJob"
@@ -986,9 +1284,10 @@ other = "CDBGAssembler"
 rust = "clean_reads"
 other = "CleanReads"
 
-# CKmerMap<V> is a variant-typed kmer→V hashmap in C++. Rust uses a plain
-# std::collections::HashMap (built via build_kmer_to_contig_map where needed),
-# so the C++ class has no direct Rust port.
+# CKmerMap<V> is a variant-typed kmer→V hashmap in C++. Rust uses
+# kmer::KmerHashMap<V>, a std::collections::HashMap with the SKESA-compatible
+# oahash hasher; build_kmer_to_contig_map is one current call-site-specific
+# constructor for read-cleaning maps.
 [[entries]]
 rust = "build_kmer_to_contig_map"
 other = "CKmerMap"
@@ -1001,9 +1300,9 @@ rust = "build_kmer_to_contig_map"
 other = "GetAssembledKmers"
 
 # RemoveUsedReads / RemoveUsedPairs are thin parallel dispatch wrappers over
-# RemoveUsedReadsJob in C++. TODO.md flags these as blocked on the 528 bp
-# paired initial-contig parity fix; until then the Rust-side read cleaning
-# happens inside clean_reads without a direct per-fn port.
+# RemoveUsedReadsJob in C++. Rust-side read cleaning happens inside
+# clean_reads::clean_reads and parallelizes over read-pair groups rather than
+# keeping separate wrapper functions.
 [[entries]]
 rust = "clean_reads"
 other = "RemoveUsedReads"
@@ -1012,10 +1311,9 @@ other = "RemoveUsedReads"
 rust = "clean_reads"
 other = "RemoveUsedPairs"
 
-# RunThreads is replaced throughout the Rust port by rayon's par_iter family.
-[[entries]]
-rust = "count_kmers_sorted"
-other = "RunThreads"
+# RunThreads has no single faithful Rust symbol. Some sorted-counter and
+# assembly paths use scoped or rayon parallelism, while the hash-counter path is
+# currently serial and documented as DEV-013 in TRANSLATION_AUDIT_PLAN.md.
 
 # SRawMemory is a raw-allocator RAII wrapper for alignment DP scratch. Rust
 # uses Vec inside constrained_lcl_align — no standalone allocator type.
@@ -1060,36 +1358,17 @@ other = "MinKmerPosition"
 rust = "stabilize_contig_directions"
 other = "SelectMinDirection"
 
-# SContig SNP-manipulation helpers — deferred with SNP parity fixtures.
-[[entries]]
-rust = "discover_snp"
-other = "RemoveShortUniqIntervals"
+# SContig SNP-manipulation helpers are not faithfully mapped yet:
+# RemoveShortUniqIntervals, ContractVariableIntervals, AllSameL, AllSameR,
+# IncludeRepeatsInVariableIntervals, CombineSimilarContigs, and
+# GenerateKmersAndCleanSNPs remain unmapped because Rust's
+# discover_snp/connect_fragments path has a different function boundary.
+# Current SNP/indel fixtures cover adjacent SNPs and short indels against C++
+# golden output, but these helper names should stay unmapped until there is a
+# direct low-level Rust port boundary for them.
 
-[[entries]]
-rust = "discover_snp"
-other = "ContractVariableIntervals"
-
-[[entries]]
-rust = "discover_snp"
-other = "AllSameL"
-
-[[entries]]
-rust = "discover_snp"
-other = "AllSameR"
-
-[[entries]]
-rust = "discover_snp"
-other = "IncludeRepeatsInVariableIntervals"
-
-[[entries]]
-rust = "discover_snp"
-other = "CombineSimilarContigs"
-
-[[entries]]
-rust = "discover_snp"
-other = "GenerateKmersAndCleanSNPs"
-
-# Per-thread workers deferred with the 528 bp paired-fixture parity task.
+# C++ per-thread worker — Rust implements the same connect/extend phase inside
+# connect_and_extend_contigs with rayon-parallel per-contig extension jobs.
 [[entries]]
 rust = "connect_and_extend_contigs"
 other = "ConnectContigsJob"
@@ -1109,9 +1388,10 @@ other = "NewSeedsJob"
 rust = "connect_and_extend_contigs"
 other = "ExtendContigsJob"
 
-# Circular rotation deferred per TODO circular-contig parity.
+# Circular rotation to the minimum unique canonical kmer is implemented in the
+# assembler helper; write_contigs only emits the already-rotated sequence.
 [[entries]]
-rust = "write_contigs"
+rust = "rotate_circular_contig_to_min_kmer"
 other = "RotateCircularToMinKmer"
 
 [[entries]]
@@ -1145,15 +1425,16 @@ other = "NewSeedsJob"
 
 # ConverToSContigAndMarkVisited / Job (assembler.hpp:806-856) converts the
 # previous-iteration `m_contigs.back()` list to SContigs and marks their
-# kmers visited in the new graph. Rust folds this into the per-iteration
-# preamble inside `run_assembly` (see assembler.rs handling of `prev_contigs`
-# before each call to `assemble_contigs_with_visited`).
+# kmers visited in the new graph. Rust splits this boundary: `run_assembly`
+# calls `mark_previous_contigs` to build the node-state vector, then
+# `assemble_contigs_with_visited` converts it to `Vec<AtomicU8>` and skips
+# already-covered graph nodes during seed assembly.
 [[entries]]
-rust = "run_assembly"
+rust = "assemble_contigs_with_visited"
 other = "ConverToSContigAndMarkVisited"
 
 [[entries]]
-rust = "run_assembly"
+rust = "mark_previous_contigs"
 other = "ConverToSContigAndMarkVisitedJob"
 
 # ImproveContigs is inlined into run_assembly's per-iteration flow.
@@ -1315,6 +1596,10 @@ rust = "lcl_align"
 other = "LclAlign"
 
 [[entries]]
+rust = "lcl_align_pinned"
+other = "LclAlign"
+
+[[entries]]
 rust = "constrained_lcl_align"
 other = "LclAlign"
 
@@ -1344,44 +1629,41 @@ other = "EditDistance"
 rust = "entropy"
 other = "Entropy"
 
-[[entries]]
-rust = "nuc_prot_align"
-other = "LclAlignNAtoAA"
-
-[[entries]]
-rust = "six_frame_translation"
-other = "BackTrackNAtoAA"
-
-# CCigar_NAtoAA + SRawMemoryNAtoAA are replaced in Rust by the simpler
-# translate-then-lcl-align approach inside `nuc_prot_align`. Frameshift
-# scoring parity is deferred with the `saute_prot` port.
-[[entries]]
-rust = "nuc_prot_align"
-other = "ToAlign"
-other_path = "nuc_prot_align.hpp"
-
-[[entries]]
-rust = "nuc_prot_align"
-other = "Score"
-other_path = "nuc_prot_align.hpp"
-
-[[entries]]
-rust = "nuc_prot_align"
-other = "PrintAlign"
-other_path = "nuc_prot_align.hpp"
-
-[[entries]]
-rust = "nuc_prot_align"
-other = "SRawMemoryNAtoAA"
-
-[[entries]]
-rust = "nuc_prot_align"
-other = "Rotate"
-other_path = "nuc_prot_align.hpp"
+# CCigar_NAtoAA, SRawMemoryNAtoAA, and BackTrackNAtoAA are not faithfully
+# translated yet. The simpler Rust six-frame helper is not a 1-to-1 mapping;
+# see TRANSLATION_AUDIT_PLAN.md DEV-004.
+# LclAlignNAtoAA, ToAlign, Score, PrintAlign, SRawMemoryNAtoAA, and Rotate
+# intentionally have no Rust symbol mapping until the full frameshift-aware
+# nucleotide-to-protein alignment port is implemented.
 
 [[entries]]
 rust = "complement"
 other = "Complement"
+
+[[entries]]
+rust = "COMP_NT"
+other = "comp_NT"
+
+[[entries]]
+rust = "BIN2NT"
+other = "bin2NT"
+
+[[entries]]
+rust = "BINREV"
+other = "binrev"
+
+[[entries]]
+rust = "from_ambiguous_iupac"
+other = "FromAmbiguousIUPAC"
+
+[[entries]]
+rust = "to_ambiguous_iupac"
+other = "ToAmbiguousIUPAC"
+
+[[entries]]
+rust = "REVCOMP_4NT"
+other = "revcomp_4NT"
+other_path = "Model.hpp"
 
 [[entries]]
 rust = "reverse_complement_seq"
@@ -1392,7 +1674,7 @@ rust = "match_with_ambiguous_dna"
 other = "MatchWithAmbiguousDNA"
 
 [[entries]]
-rust = "from_ambiguous_iupac"
+rust = "ambiguous_string"
 other = "AmbiguousString"
 
 [[entries]]
@@ -1406,12 +1688,28 @@ rust_class = "GeneticCode"
 other = "Translate"
 
 [[entries]]
+rust = "translate_kmer"
+rust_class = "GeneticCode"
+other = "Translate"
+other_path = "genetic_code.hpp"
+
+[[entries]]
 rust = "translate_codon"
 rust_class = "GeneticCode"
 other = "AA"
 
 [[entries]]
+rust = "translate_skesa_codon"
+rust_class = "GeneticCode"
+other = "AA"
+
+[[entries]]
 rust = "is_start"
+rust_class = "GeneticCode"
+other = "IsStart"
+
+[[entries]]
+rust = "is_start_skesa"
 rust_class = "GeneticCode"
 other = "IsStart"
 
@@ -1454,33 +1752,27 @@ other = "Init"
 other_path = "genetic_code.hpp"
 
 [[entries]]
-rust = "write_gfa"
-other = "CGuidedGraph"
-
-[[entries]]
 rust = "new"
 rust_class = "SeqSegment"
 other = "SeqSegment"
 
-[[entries]]
-rust = "new"
-rust_class = "GuidedGraph"
-other = "CGuidedGraph"
+# GuidedGraph is only a simplified helper inspired by CGuidedGraph. Do not map
+# the constructor to CGuidedGraph as a whole until DEV-017 full parity exists.
 
 [[entries]]
 rust = "known_left_anchor"
 rust_class = "GuidedGraph"
-other = "KnownLeftNotAligned"
+other = "KnownLeftAnchor"
 
 [[entries]]
 rust = "known_right_anchor"
 rust_class = "GuidedGraph"
-other = "KnownRightNotAligned"
+other = "KnownRightAnchor"
 
 [[entries]]
 rust = "remove_not_aligned_segments"
 rust_class = "GuidedGraph"
-other = "CleanBranch"
+other = "RemoveNotAlignedSegments"
 
 [[entries]]
 rust = "run_skesa"
@@ -1507,15 +1799,37 @@ rust = "run_gfa_connector"
 other = "main"
 other_path = "gfa_connector.cpp"
 
-# gfa_connector.cpp::ConnectContigsJob — per-thread worker for the connector
-# binary, deferred with the rest of gfa_connector parity.
-[[entries]]
-rust = "find_contig_connections"
-other = "ConnectContigsJob"
-other_path = "gfa_connector.cpp"
+# gfa_connector.cpp::ConnectContigsJob is not faithfully translated yet. The
+# Rust `spider_graph::find_contig_connections` helper is a simplified
+# non-CLI-connected approximation, not a 1-to-1 mapping; see DEV-008.
 
-# skesa.cpp::PrintRslt is split across dedicated Rust writers.
+# skesa.cpp::PrintRslt is split across dedicated Rust writers dispatched from
+# `run_skesa`: graph-backed contig FASTA uses write_contigs_with_abundance,
+# the public/no-graph fallback uses write_contigs (DEV-019), all-iteration
+# FASTA uses write_all_iterations, Rust-only GFA uses write_gfa (DEV-005/GFA
+# output row), and --dbg_out uses write_sorted_graph. Histogram and
+# connected-read output are currently inline in run_skesa.
+[[entries]]
+rust = "write_contigs_with_abundance"
+other = "PrintRslt"
+other_path = "skesa.cpp"
+
 [[entries]]
 rust = "write_contigs"
+other = "PrintRslt"
+other_path = "skesa.cpp"
+
+[[entries]]
+rust = "write_all_iterations"
+other = "PrintRslt"
+other_path = "skesa.cpp"
+
+[[entries]]
+rust = "write_gfa"
+other = "PrintRslt"
+other_path = "skesa.cpp"
+
+[[entries]]
+rust = "write_sorted_graph"
 other = "PrintRslt"
 other_path = "skesa.cpp"

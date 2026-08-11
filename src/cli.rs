@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::assembler::{self, AssemblerParams};
 use crate::contig_output;
@@ -70,15 +70,22 @@ enum Commands {
     /// Target-enriched de-novo assembler (unsupported; use C++ backend)
     Saute(SauteArgs),
     /// Protein-guided target-enriched assembler (unsupported; use C++ backend)
+    #[command(alias = "saute_prot")]
     SauteProt(SauteProtArgs),
     /// Connect contigs using reads and output GFA graph (unsupported; use C++ backend)
+    #[command(alias = "gfa_connector")]
     GfaConnector(GfaConnectorArgs),
     /// Compute assembly statistics from a FASTA file
     Stats(StatsArgs),
 }
 
 #[derive(Parser)]
+#[command(name = "skesa")]
 struct SkesaArgs {
+    /// Print version
+    #[arg(long, short = 'v', default_value_t = false)]
+    version: bool,
+
     /// Input fasta/fastq file(s) (can be specified multiple times, can be gzipped)
     #[arg(long)]
     reads: Vec<String>,
@@ -212,7 +219,12 @@ struct SkesaArgs {
 }
 
 #[derive(Parser)]
+#[command(name = "kmercounter")]
 struct KmercounterArgs {
+    /// Print version
+    #[arg(long, short = 'v', default_value_t = false)]
+    version: bool,
+
     /// Input fasta/fastq file(s) (can be specified multiple times)
     #[arg(long)]
     reads: Vec<String>,
@@ -263,22 +275,51 @@ struct KmercounterArgs {
 }
 
 #[derive(Parser)]
+#[command(name = "saute")]
 struct SauteArgs {
+    /// Print version
+    #[arg(long, short = 'v', default_value_t = false)]
+    version: bool,
+
     /// Input fasta/fastq file(s) for reads
-    #[arg(long, required = true)]
+    #[arg(long)]
     reads: Vec<String>,
 
+    /// SRA run accession input is not supported by this Rust port
+    #[arg(long, alias = "sra_run")]
+    sra_run: Vec<String>,
+
     /// Input file with reference/target sequences
-    #[arg(long, required = true)]
-    targets: String,
+    #[arg(long)]
+    targets: Option<String>,
 
     /// Output GFA graph file
     #[arg(long)]
     gfa: Option<String>,
 
+    /// Output all variants
+    #[arg(long, alias = "all_variants")]
+    all_variants: Option<String>,
+
+    /// Maximal number of variants to print
+    #[arg(long, alias = "max_variants")]
+    max_variants: Option<i32>,
+
+    /// Output selected variants
+    #[arg(long, alias = "selected_variants")]
+    selected_variants: Option<String>,
+
     /// K-mer length (default: automatic)
     #[arg(long)]
     kmer: Option<i32>,
+
+    /// Shorter k-mer length for low coverage spots
+    #[arg(long, alias = "secondary_kmer")]
+    secondary_kmer: Option<i32>,
+
+    /// Coverage threshold for using shorter k-mer
+    #[arg(long, alias = "secondary_kmer_threshold", default_value_t = 1)]
+    secondary_kmer_threshold: i32,
 
     /// Minimal count for k-mers
     #[arg(long, alias = "min_count", default_value_t = 2)]
@@ -291,6 +332,10 @@ struct SauteArgs {
     /// Percentage for adapter detection (1.0 disables)
     #[arg(long, alias = "vector_percent", default_value_t = 0.05)]
     vector_percent: f64,
+
+    /// Maximum noise to signal ratio acceptable for extension
+    #[arg(long, default_value_t = 0.05)]
+    fraction: f64,
 
     /// Estimated distinct k-mers (millions)
     #[arg(long, alias = "estimated_kmers", default_value_t = 1000)]
@@ -303,29 +348,128 @@ struct SauteArgs {
     /// Extend graph ends using de-novo assembly
     #[arg(long, alias = "extend_ends", default_value_t = false)]
     extend_ends: bool,
+
+    /// Word size for seeds
+    #[arg(long, default_value_t = 8)]
+    word: i32,
+
+    #[arg(long, alias = "protect_reference_ends", default_value_t = false)]
+    protect_reference_ends: bool,
+
+    #[arg(long, alias = "keep_subgraphs", default_value_t = false)]
+    keep_subgraphs: bool,
+
+    #[arg(long = "match", default_value_t = 2)]
+    match_score: i32,
+
+    #[arg(long, default_value_t = 3)]
+    mismatch: i32,
+
+    #[arg(long, alias = "gap_open", default_value_t = 5)]
+    gap_open: i32,
+
+    #[arg(long, alias = "gap_extend", default_value_t = 3)]
+    gap_extend: i32,
+
+    #[arg(long, alias = "drop_off", default_value_t = 300)]
+    drop_off: i32,
+
+    #[arg(long, alias = "kmer_complexity", default_value_t = 2000)]
+    kmer_complexity: i32,
+
+    #[arg(long, alias = "max_fork_density", default_value_t = 0.1)]
+    max_fork_density: f64,
+
+    #[arg(long, alias = "buf_length", default_value_t = 200)]
+    buf_length: i32,
+
+    #[arg(long, alias = "not_aligned_len", default_value_t = 10)]
+    not_aligned_len: i32,
+
+    #[arg(long, alias = "not_aligned_count", default_value_t = 3)]
+    not_aligned_count: i32,
+
+    #[arg(long, alias = "aligned_count", default_value_t = 2)]
+    aligned_count: i32,
+
+    #[arg(long, alias = "target_coverage", default_value_t = 0.5)]
+    target_coverage: f64,
+
+    #[arg(long, alias = "min_hit_len")]
+    min_hit_len: Option<i32>,
+
+    #[arg(long, alias = "max_path", default_value_t = 1000)]
+    max_path: i32,
+
+    #[arg(long, alias = "no_filter_by_reads", default_value_t = false)]
+    no_filter_by_reads: bool,
+
+    #[arg(long, alias = "no_filter_by_pairs", default_value_t = false)]
+    no_filter_by_pairs: bool,
+
+    #[arg(long, alias = "remove_homopolymer_indels", default_value_t = false)]
+    remove_homopolymer_indels: bool,
+
+    #[arg(long, alias = "homopolymer_len", default_value_t = 4)]
+    homopolymer_len: i32,
+
+    #[arg(long, alias = "homopolymer_ratio", default_value_t = 0.33)]
+    homopolymer_ratio: f64,
+
+    #[arg(long, alias = "use_ambiguous_na", default_value_t = false)]
+    use_ambiguous_na: bool,
 }
 
 #[derive(Parser)]
+#[command(name = "saute-prot")]
 struct SauteProtArgs {
+    /// Print version
+    #[arg(long, short = 'v', default_value_t = false)]
+    version: bool,
+
     /// Input fasta/fastq file(s) for reads
-    #[arg(long, required = true)]
+    #[arg(long)]
     reads: Vec<String>,
 
+    /// SRA run accession input is not supported by this Rust port
+    #[arg(long, alias = "sra_run")]
+    sra_run: Vec<String>,
+
     /// Input file with protein reference sequences
-    #[arg(long, required = true)]
-    targets: String,
+    #[arg(long)]
+    targets: Option<String>,
 
     /// Output GFA graph file
     #[arg(long)]
     gfa: Option<String>,
 
+    /// Output all variants
+    #[arg(long, alias = "all_variants")]
+    all_variants: Option<String>,
+
+    /// Maximal number of variants to print
+    #[arg(long, alias = "max_variants")]
+    max_variants: Option<i32>,
+
+    /// Output selected variants
+    #[arg(long, alias = "selected_variants")]
+    selected_variants: Option<String>,
+
     /// NCBI genetic code number (default: 1 = Standard)
-    #[arg(long, alias = "genetic_code", default_value_t = 1)]
-    genetic_code: u32,
+    #[arg(long, alias = "genetic_code")]
+    genetic_code: Option<u32>,
 
     /// K-mer length (default: automatic)
     #[arg(long)]
     kmer: Option<i32>,
+
+    /// Shorter k-mer length for low coverage spots
+    #[arg(long, alias = "secondary_kmer")]
+    secondary_kmer: Option<i32>,
+
+    /// Coverage threshold for using shorter k-mer
+    #[arg(long, alias = "secondary_kmer_threshold", default_value_t = 1)]
+    secondary_kmer_threshold: i32,
 
     /// Minimal count for k-mers
     #[arg(long, alias = "min_count", default_value_t = 2)]
@@ -339,24 +483,129 @@ struct SauteProtArgs {
     #[arg(long, alias = "vector_percent", default_value_t = 0.05)]
     vector_percent: f64,
 
+    /// Maximum noise to signal ratio acceptable for extension
+    #[arg(long, default_value_t = 0.05)]
+    fraction: f64,
+
     /// Estimated distinct k-mers (millions)
     #[arg(long, alias = "estimated_kmers", default_value_t = 1000)]
     estimated_kmers: i32,
+
+    #[arg(long, alias = "use_paired_ends", default_value_t = false)]
+    use_paired_ends: bool,
+
+    #[arg(long, alias = "extend_ends", default_value_t = false)]
+    extend_ends: bool,
+
+    #[arg(long, default_value_t = 12)]
+    word: i32,
+
+    #[arg(long, alias = "protect_reference_ends", default_value_t = false)]
+    protect_reference_ends: bool,
+
+    #[arg(long, alias = "keep_subgraphs", default_value_t = false)]
+    keep_subgraphs: bool,
+
+    #[arg(long, alias = "gap_open", default_value_t = 11)]
+    gap_open: i32,
+
+    #[arg(long, alias = "gap_extend", default_value_t = 1)]
+    gap_extend: i32,
+
+    #[arg(long, alias = "allow_frameshifts", default_value_t = false)]
+    allow_frameshifts: bool,
+
+    #[arg(long, alias = "fs_open", default_value_t = 25)]
+    fs_open: i32,
+
+    #[arg(long, alias = "drop_off", default_value_t = 300)]
+    drop_off: i32,
+
+    #[arg(long, alias = "kmer_complexity", default_value_t = 2000)]
+    kmer_complexity: i32,
+
+    #[arg(long, alias = "max_fork_density", default_value_t = 0.1)]
+    max_fork_density: f64,
+
+    #[arg(long, alias = "buf_length", default_value_t = 200)]
+    buf_length: i32,
+
+    #[arg(long, alias = "na_targets", default_value_t = false)]
+    na_targets: bool,
+
+    #[arg(long, alias = "not_aligned_len", default_value_t = 10)]
+    not_aligned_len: i32,
+
+    #[arg(long, alias = "not_aligned_count", default_value_t = 3)]
+    not_aligned_count: i32,
+
+    #[arg(long, alias = "aligned_count", default_value_t = 2)]
+    aligned_count: i32,
+
+    #[arg(long, alias = "target_coverage", default_value_t = 0.5)]
+    target_coverage: f64,
+
+    #[arg(long, alias = "min_hit_len")]
+    min_hit_len: Option<i32>,
+
+    #[arg(long, alias = "max_path", default_value_t = 1000)]
+    max_path: i32,
+
+    #[arg(long, alias = "no_filter_by_reads", default_value_t = false)]
+    no_filter_by_reads: bool,
+
+    #[arg(long, alias = "no_filter_by_pairs", default_value_t = false)]
+    no_filter_by_pairs: bool,
+
+    #[arg(long, alias = "remove_homopolymer_indels", default_value_t = false)]
+    remove_homopolymer_indels: bool,
+
+    #[arg(long, alias = "homopolymer_len", default_value_t = 4)]
+    homopolymer_len: i32,
+
+    #[arg(long, alias = "homopolymer_ratio", default_value_t = 0.33)]
+    homopolymer_ratio: f64,
+
+    #[arg(long, alias = "use_ambiguous_na", default_value_t = false)]
+    use_ambiguous_na: bool,
 }
 
 #[derive(Parser)]
+#[command(name = "gfa-connector")]
 struct GfaConnectorArgs {
+    /// Print version
+    #[arg(long, short = 'v', default_value_t = false)]
+    version: bool,
+
     /// Input fasta/fastq file(s) for reads
-    #[arg(long, required = true)]
+    #[arg(long)]
     reads: Vec<String>,
 
+    /// SRA run accession input is not supported by this Rust port
+    #[arg(long, alias = "sra_run")]
+    sra_run: Vec<String>,
+
     /// Input file with contigs
-    #[arg(long, required = true)]
-    contigs: String,
+    #[arg(long)]
+    contigs: Option<String>,
 
     /// Output GFA graph file (stdout if not specified)
     #[arg(long)]
     gfa: Option<String>,
+
+    /// De Bruijn graph binary input file
+    #[arg(long)]
+    dbg: Option<String>,
+
+    /// CSV color table output
+    #[arg(long)]
+    csv: Option<String>,
+
+    #[arg(long, alias = "contig_color", default_value = "Purple")]
+    contig_color: String,
+
+    #[arg(long, alias = "connector_color", default_value = "Lime Green")]
+    connector_color: String,
 
     /// K-mer length
     #[arg(long)]
@@ -374,9 +623,42 @@ struct GfaConnectorArgs {
     #[arg(long, alias = "ext_len", default_value_t = 2000)]
     ext_len: i32,
 
+    #[arg(long, alias = "vector_percent", default_value_t = 0.05)]
+    vector_percent: f64,
+
     /// Noise-to-signal ratio threshold
     #[arg(long, default_value_t = 0.1)]
     fraction: f64,
+
+    #[arg(long, default_value_t = 0.51)]
+    entropy: f64,
+
+    #[arg(long, alias = "estimated_kmers", default_value_t = 100)]
+    estimated_kmers: i32,
+
+    #[arg(long, alias = "skip_bloom_filter", default_value_t = false)]
+    skip_bloom_filter: bool,
+
+    #[arg(long, alias = "use_paired_ends", default_value_t = false)]
+    use_paired_ends: bool,
+
+    #[arg(long, alias = "not_aligned_len", default_value_t = 10)]
+    not_aligned_len: i32,
+
+    #[arg(long, alias = "not_aligned_count", default_value_t = 3)]
+    not_aligned_count: i32,
+
+    #[arg(long, alias = "aligned_count", default_value_t = 2)]
+    aligned_count: i32,
+
+    #[arg(long, alias = "max_path", default_value_t = 1000)]
+    max_path: i32,
+
+    #[arg(long, alias = "no_filter_by_reads", default_value_t = false)]
+    no_filter_by_reads: bool,
+
+    #[arg(long, alias = "no_filter_by_pairs", default_value_t = false)]
+    no_filter_by_pairs: bool,
 }
 
 #[derive(Parser)]
@@ -407,17 +689,47 @@ fn run_stats(args: &StatsArgs) -> i32 {
     }
 }
 
-fn run_gfa_connector(_args: &GfaConnectorArgs) -> i32 {
+fn run_gfa_connector(args: &GfaConnectorArgs, no_subcommand_options: bool) -> i32 {
+    if args.version {
+        println!("gfa_connector 1.1.1");
+        return 0;
+    }
+    if no_subcommand_options {
+        let mut command = GfaConnectorArgs::command();
+        let _ = command.print_help();
+        println!();
+        return 0;
+    }
     eprintln!("gfa_connector is not yet parity-supported in skesa-rs; use the bundled C++ gfa_connector for now");
     1
 }
 
-fn run_saute_prot(_args: &SauteProtArgs) -> i32 {
+fn run_saute_prot(args: &SauteProtArgs, no_subcommand_options: bool) -> i32 {
+    if args.version {
+        println!("saute_prot 1.3.0");
+        return 0;
+    }
+    if no_subcommand_options {
+        let mut command = SauteProtArgs::command();
+        let _ = command.print_help();
+        println!();
+        return 0;
+    }
     eprintln!("saute_prot is not yet parity-supported in skesa-rs; use the bundled C++ saute_prot for now");
     1
 }
 
-fn run_saute(_args: &SauteArgs) -> i32 {
+fn run_saute(args: &SauteArgs, no_subcommand_options: bool) -> i32 {
+    if args.version {
+        println!("saute 1.3.0");
+        return 0;
+    }
+    if no_subcommand_options {
+        let mut command = SauteArgs::command();
+        let _ = command.print_help();
+        println!();
+        return 0;
+    }
     eprintln!("saute is not yet parity-supported in skesa-rs; use the bundled C++ saute for now");
     1
 }
@@ -437,8 +749,13 @@ fn skesa_input_files(args: &SkesaArgs) -> Vec<String> {
     files
 }
 
-fn run_skesa(args: &SkesaArgs) -> i32 {
+fn run_skesa(args: &SkesaArgs, explicit_max_kmer: bool, no_subcommand_options: bool) -> i32 {
     let output = crate::output::StdioOutput;
+    if args.version {
+        println!("SKESA 2.5.1");
+        return 0;
+    }
+
     let input_files = skesa_input_files(args);
 
     if !args.sra_run.is_empty() {
@@ -453,6 +770,12 @@ fn run_skesa(args: &SkesaArgs) -> i32 {
     }
     let _hash_find = args.hash_find;
     if input_files.is_empty() {
+        if no_subcommand_options {
+            let mut command = SkesaArgs::command();
+            let _ = command.print_help();
+            println!();
+            return 0;
+        }
         eprintln!("Provide some input reads");
         return 1;
     }
@@ -484,7 +807,7 @@ fn run_skesa(args: &SkesaArgs) -> i32 {
         eprintln!("Kmer must be an odd number >= 21");
         return 1;
     }
-    if args.max_kmer < 0 {
+    if args.max_kmer < 0 || (explicit_max_kmer && args.max_kmer == 0) {
         eprintln!("Value of --max_kmer must be > 0");
         return 1;
     }
@@ -518,10 +841,6 @@ fn run_skesa(args: &SkesaArgs) -> i32 {
     }
     if args.vector_percent <= 0.0 {
         eprintln!("Value of --vector_percent  must be > 0");
-        return 1;
-    }
-    if args.estimated_kmers <= 0 {
-        eprintln!("Value of --estimated_kmers must be > 0");
         return 1;
     }
     if args.memory <= 0 {
@@ -577,6 +896,10 @@ fn run_skesa(args: &SkesaArgs) -> i32 {
             read_pair[0].kmer_num(args.kmer as usize) + read_pair[1].kmer_num(args.kmer as usize)
         })
         .sum();
+    if raw_kmer_num == 0 {
+        eprintln!("Reads are too short for selected minimal kmer length");
+        return 1;
+    }
     if let Err(e) = crate::sorted_counter::sorted_counter_plan(
         raw_kmer_num,
         reads_ref.len(),
@@ -829,14 +1152,43 @@ fn load_seed_fasta(path: Option<&str>) -> Result<Vec<String>, String> {
     Ok(seeds)
 }
 
-fn run_kmercounter(args: &KmercounterArgs) -> i32 {
+fn kmercounter_input_files(args: &KmercounterArgs) -> Vec<String> {
+    let mut files = args.reads.clone();
+    files.sort();
+    let original_len = files.len();
+    files.dedup();
+    if files.len() != original_len {
+        eprintln!("WARNING: duplicate input entries were removed from file list");
+    }
+    files
+}
+
+fn print_kmercounter_help_stderr() {
+    let mut command = KmercounterArgs::command();
+    let _ = command.write_help(&mut std::io::stderr());
+    eprintln!();
+}
+
+fn run_kmercounter(args: &KmercounterArgs, no_subcommand_options: bool) -> i32 {
     let output = crate::output::StdioOutput;
+    if args.version {
+        println!("kmercounter 2.1.1");
+        return 0;
+    }
+    let input_files = kmercounter_input_files(args);
     if !args.sra_run.is_empty() {
         eprintln!("SRA input is not supported; use --reads with local FASTA/FASTQ files");
         return 1;
     }
-    if args.reads.is_empty() {
+    if input_files.is_empty() {
+        if no_subcommand_options {
+            let mut command = KmercounterArgs::command();
+            let _ = command.print_help();
+            println!();
+            return 0;
+        }
         eprintln!("Provide some input reads");
+        print_kmercounter_help_stderr();
         return 1;
     }
     if args.cores < 0 {
@@ -870,7 +1222,7 @@ fn run_kmercounter(args: &KmercounterArgs) -> i32 {
 
     // Load reads
     let rg = match ReadsGetter::new_with_ncores_and_output(
-        &args.reads,
+        &input_files,
         false,
         resolve_cores(args.cores),
         &output,
@@ -1005,7 +1357,69 @@ where
     // grabbed memory.
     crate::rlimit::apply_from_env();
 
-    let cli = Cli::parse_from(args);
+    let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let no_subcommand = argv.len() == 1;
+    let selected_command = argv.get(1).and_then(|arg| arg.to_str());
+    let skesa_selected = no_subcommand || selected_command.is_some_and(|arg| arg == "skesa");
+    let upstream_tool_selected = no_subcommand
+        || selected_command.is_some_and(|arg| {
+            matches!(
+                arg,
+                "skesa"
+                    | "kmercounter"
+                    | "saute"
+                    | "saute-prot"
+                    | "saute_prot"
+                    | "gfa-connector"
+                    | "gfa_connector"
+            )
+        });
+    if upstream_tool_selected {
+        for arg in &argv {
+            eprint!("{} ", arg.to_string_lossy());
+        }
+        eprintln!("\n");
+    }
+    if no_subcommand {
+        let mut command = SkesaArgs::command();
+        let _ = command.print_help();
+        println!();
+        return 0;
+    }
+    let skesa_explicit_max_kmer = skesa_selected
+        && argv.iter().skip(2).any(|arg| {
+            let arg = arg.to_string_lossy();
+            arg == "--max_kmer"
+                || arg == "--max-kmer"
+                || arg.starts_with("--max_kmer=")
+                || arg.starts_with("--max-kmer=")
+        });
+    let skesa_no_options = argv.len() == 2
+        && argv
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == "skesa");
+    let saute_no_options = argv.len() == 2
+        && argv
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == "saute");
+    let saute_prot_no_options = argv.len() == 2
+        && argv
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == "saute-prot" || arg == "saute_prot");
+    let gfa_connector_no_options = argv.len() == 2
+        && argv
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == "gfa-connector" || arg == "gfa_connector");
+    let kmercounter_no_options = argv.len() == 2
+        && argv
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .is_some_and(|arg| arg == "kmercounter");
+    let cli = Cli::parse_from(argv);
 
     // Set rayon thread pool based on --cores if available
     let cores = match &cli.command {
@@ -1025,11 +1439,11 @@ where
     }
 
     let exit_code = match &cli.command {
-        Commands::Skesa(args) => run_skesa(args),
-        Commands::Kmercounter(args) => run_kmercounter(args),
-        Commands::Saute(args) => run_saute(args),
-        Commands::SauteProt(args) => run_saute_prot(args),
-        Commands::GfaConnector(args) => run_gfa_connector(args),
+        Commands::Skesa(args) => run_skesa(args, skesa_explicit_max_kmer, skesa_no_options),
+        Commands::Kmercounter(args) => run_kmercounter(args, kmercounter_no_options),
+        Commands::Saute(args) => run_saute(args, saute_no_options),
+        Commands::SauteProt(args) => run_saute_prot(args, saute_prot_no_options),
+        Commands::GfaConnector(args) => run_gfa_connector(args, gfa_connector_no_options),
         Commands::Stats(args) => run_stats(args),
     };
 

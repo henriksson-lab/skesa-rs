@@ -181,20 +181,24 @@ fn parse_sorted_graph(bytes: &[u8]) -> ParsedSortedGraph {
     }
 }
 
-fn cpp_kmercounter_from_env() -> Option<std::path::PathBuf> {
-    let Ok(cpp_bin) = std::env::var("SKESA_CPP_BIN") else {
-        return None;
-    };
+fn cpp_kmercounter_from_env() -> std::path::PathBuf {
+    let cpp_bin = std::env::var("SKESA_CPP_BIN").expect(
+        "SKESA_CPP_BIN must point to a C++ kmercounter executable or a directory containing it",
+    );
     let cpp_bin = std::path::PathBuf::from(cpp_bin);
     let cpp_kmercounter = if cpp_bin.is_dir() {
         cpp_bin.join("kmercounter")
     } else {
-        cpp_bin
+        cpp_bin.clone()
     };
     if !cpp_kmercounter.exists() {
-        panic!("SKESA_CPP_BIN does not point to kmercounter or a directory containing it");
+        panic!(
+            "SKESA_CPP_BIN={} resolved to {}, which does not exist",
+            cpp_bin.display(),
+            cpp_kmercounter.display()
+        );
     }
-    Some(cpp_kmercounter)
+    cpp_kmercounter
 }
 
 fn deterministic_reads(seed: u64, read_count: usize, read_len: usize) -> Vec<String> {
@@ -220,10 +224,9 @@ fn deterministic_reads(seed: u64, read_count: usize, read_len: usize) -> Vec<Str
 }
 
 #[test]
+#[ignore = "requires SKESA_CPP_BIN pointing to C++ kmercounter"]
 fn cpp_env_randomized_kmercounter_hist_matches_rust_hist() {
-    let Some(cpp_kmercounter) = cpp_kmercounter_from_env() else {
-        return;
-    };
+    let cpp_kmercounter = cpp_kmercounter_from_env();
     let rust_bin = cargo_bin();
 
     for case in 0..5u64 {
@@ -295,10 +298,9 @@ fn cpp_env_randomized_kmercounter_hist_matches_rust_hist() {
 }
 
 #[test]
+#[ignore = "requires SKESA_CPP_BIN pointing to C++ kmercounter"]
 fn cpp_env_kmercounter_hist_matches_rust_hist() {
-    let Some(cpp_kmercounter) = cpp_kmercounter_from_env() else {
-        return;
-    };
+    let cpp_kmercounter = cpp_kmercounter_from_env();
 
     let rust_bin = cargo_bin();
     let data = test_data_dir();
@@ -367,13 +369,13 @@ fn cpp_env_kmercounter_hist_matches_rust_hist() {
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/kmercounter binary"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/kmercounter executable"]
 fn cpp_kmercounter_real_world_mgenitalium_hist_matches_rust() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/kmercounter");
     assert!(
         cpp.exists(),
-        "missing bundled C++ kmercounter at {}",
+        "missing built C++ kmercounter at {}",
         cpp.display()
     );
 
@@ -431,7 +433,7 @@ fn cpp_kmercounter_real_world_mgenitalium_hist_matches_rust() {
             cpp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ kmercounter on external real-world fixture");
+        .expect("failed to run built C++ kmercounter on external real-world fixture");
     assert!(
         cpp_output.status.success(),
         "C++ kmercounter failed: {}",
@@ -449,13 +451,13 @@ fn cpp_kmercounter_real_world_mgenitalium_hist_matches_rust() {
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/kmercounter executable"]
 fn cpp_kmercounter_real_world_readme_example_paired_hist_matches_rust() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/kmercounter");
     assert!(
         cpp.exists(),
-        "missing bundled C++ kmercounter at {}",
+        "missing built C++ kmercounter at {}",
         cpp.display()
     );
 
@@ -512,7 +514,7 @@ fn cpp_kmercounter_real_world_readme_example_paired_hist_matches_rust() {
             cpp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ kmercounter on SRR1703350 paired subset");
+        .expect("failed to run built C++ kmercounter on SRR1703350 paired subset");
     assert!(
         cpp_output.status.success(),
         "C++ kmercounter failed: {}",
@@ -530,13 +532,13 @@ fn cpp_kmercounter_real_world_readme_example_paired_hist_matches_rust() {
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/kmercounter executable"]
 fn cpp_kmercounter_real_world_mgenitalium_gzip_paired_hist_matches_rust() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/kmercounter");
     assert!(
         cpp.exists(),
-        "missing bundled C++ kmercounter at {}",
+        "missing built C++ kmercounter at {}",
         cpp.display()
     );
 
@@ -591,7 +593,7 @@ fn cpp_kmercounter_real_world_mgenitalium_gzip_paired_hist_matches_rust() {
             cpp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ kmercounter on gzipped ERR486835 paired subset");
+        .expect("failed to run built C++ kmercounter on gzipped ERR486835 paired subset");
     assert!(
         cpp_output.status.success(),
         "C++ kmercounter failed: {}",
@@ -676,15 +678,11 @@ fn skesa_real_world_srr1703350_10x_cores4_smoke() {
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary; documents known multi-iteration divergence"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/skesa executable; documents known multi-iteration divergence"]
 fn cpp_skesa_real_world_mgenitalium_multi_iteration_documents_divergence() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq");
     let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq");
@@ -747,7 +745,7 @@ fn cpp_skesa_real_world_mgenitalium_multi_iteration_documents_divergence() {
             cpp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa on ERR486835 paired subset");
+        .expect("failed to run built C++ skesa on ERR486835 paired subset");
     assert!(
         cpp_output.status.success(),
         "C++ skesa failed: {}",
@@ -774,15 +772,11 @@ fn cpp_skesa_real_world_mgenitalium_multi_iteration_documents_divergence() {
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/skesa executable"]
 fn cpp_skesa_real_world_mgenitalium_connected_reads_match_rust_single_iteration() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq");
     let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq");
@@ -853,7 +847,7 @@ fn cpp_skesa_real_world_mgenitalium_connected_reads_match_rust_single_iteration(
             cpp_connected.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa connected-read output on ERR486835 paired subset");
+        .expect("failed to run built C++ skesa connected-read output on ERR486835 paired subset");
     assert!(
         cpp_output.status.success(),
         "C++ skesa failed: {}",
@@ -873,15 +867,11 @@ fn cpp_skesa_real_world_mgenitalium_connected_reads_match_rust_single_iteration(
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/skesa executable"]
 fn cpp_skesa_real_world_mgenitalium_single_iteration_subset_matches_rust() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let (_fixture_dir, read1) = external_fixture_file("err486835_mgenitalium", "subset_1.fastq");
     let (_fixture_dir, read2) = external_fixture_file("err486835_mgenitalium", "subset_2.fastq");
@@ -953,7 +943,7 @@ fn cpp_skesa_real_world_mgenitalium_single_iteration_subset_matches_rust() {
             cpp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa on ERR486835 paired subset");
+        .expect("failed to run built C++ skesa on ERR486835 paired subset");
     assert!(
         cpp_output.status.success(),
         "C++ skesa failed: {}",
@@ -978,15 +968,11 @@ fn cpp_skesa_real_world_mgenitalium_single_iteration_subset_matches_rust() {
 }
 
 #[test]
-#[ignore = "requires downloaded external real-world fixture and bundled C++ SKESA/skesa binary"]
+#[ignore = "requires downloaded external real-world fixture and built C++ SKESA/skesa executable"]
 fn cpp_skesa_real_world_readme_example_multi_iteration_matches_rust_subset() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let (_fixture_dir, read1) =
         external_fixture_file("srr1703350_skesa_readme_example", "subset_1.fastq");
@@ -1074,7 +1060,7 @@ fn cpp_skesa_real_world_readme_example_multi_iteration_matches_rust_subset() {
             cpp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa on README real-world subset");
+        .expect("failed to run built C++ skesa on README real-world subset");
     assert!(
         cpp_output.status.success(),
         "C++ skesa failed: {}",
@@ -1408,13 +1394,13 @@ fn kmercounter_bloom_and_skip_bloom_match_on_deterministic_larger_input() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/kmercounter binary"]
+#[ignore = "requires built C++ SKESA/kmercounter executable"]
 fn cpp_kmercounter_larger_bloom_and_skip_bloom_match_rust_histograms() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/kmercounter");
     assert!(
         cpp.exists(),
-        "missing bundled C++ kmercounter at {}",
+        "missing built C++ kmercounter at {}",
         cpp.display()
     );
 
@@ -1483,7 +1469,7 @@ fn cpp_kmercounter_larger_bloom_and_skip_bloom_match_rust_histograms() {
         let cpp_output = Command::new(&cpp)
             .args(&cpp_args)
             .output()
-            .expect("failed to run bundled C++ kmercounter");
+            .expect("failed to run built C++ kmercounter");
         assert!(
             cpp_output.status.success(),
             "C++ kmercounter failed in {mode} mode: {}",
@@ -1564,6 +1550,120 @@ fn kmercounter_estimated_kmers_bloom_sizing_matches_cpp() {
 
         let _ = std::fs::remove_file(&tmp_hist);
     }
+}
+
+#[test]
+fn kmercounter_version_flags_match_cpp() {
+    let bin = cargo_bin();
+    for flag in ["--version", "-v"] {
+        let output = Command::new(&bin)
+            .args(["kmercounter", flag])
+            .output()
+            .expect("failed to run kmercounter version probe");
+        assert!(
+            output.status.success(),
+            "kmercounter {flag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "kmercounter 2.1.1"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("kmercounter {flag}")),
+            "kmercounter {flag} did not echo argv to stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn kmercounter_no_input_help_smoke_matches_rust_cli_contract() {
+    let bin = cargo_bin();
+
+    let output = Command::new(&bin)
+        .arg("kmercounter")
+        .output()
+        .expect("failed to run kmercounter without options");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Usage: kmercounter [OPTIONS]"));
+    assert!(stdout.contains("--reads <READS>"));
+
+    let output = Command::new(&bin)
+        .args(["kmercounter", "--kmer", "21"])
+        .output()
+        .expect("failed to run kmercounter without reads");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("kmercounter --kmer 21"));
+    assert!(stderr.contains("Provide some input reads"));
+    assert!(stderr.contains("Usage: kmercounter [OPTIONS]"));
+}
+
+#[test]
+fn kmercounter_duplicate_reads_are_removed() {
+    let bin = cargo_bin();
+    let input = test_data_dir().join("small_test.fasta");
+    let single_hist = unique_temp_path("kmercounter_single_reads", "hist");
+    let duplicate_hist = unique_temp_path("kmercounter_duplicate_reads", "hist");
+
+    let single = Command::new(&bin)
+        .args([
+            "kmercounter",
+            "--reads",
+            input.to_str().unwrap(),
+            "--kmer",
+            "21",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "1",
+            "--skip-bloom-filter",
+            "--hist",
+            single_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run single-input kmercounter");
+    assert!(
+        single.status.success(),
+        "single-input kmercounter failed: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+
+    let duplicate = Command::new(&bin)
+        .args([
+            "kmercounter",
+            "--reads",
+            input.to_str().unwrap(),
+            "--reads",
+            input.to_str().unwrap(),
+            "--kmer",
+            "21",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "1",
+            "--skip-bloom-filter",
+            "--hist",
+            duplicate_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run duplicate-input kmercounter");
+    assert!(
+        duplicate.status.success(),
+        "duplicate-input kmercounter failed: {}",
+        String::from_utf8_lossy(&duplicate.stderr)
+    );
+    assert!(String::from_utf8_lossy(&duplicate.stderr)
+        .contains("WARNING: duplicate input entries were removed from file list"));
+    assert_eq!(
+        std::fs::read_to_string(&single_hist).expect("failed to read single hist"),
+        std::fs::read_to_string(&duplicate_hist).expect("failed to read duplicate hist")
+    );
+
+    let _ = std::fs::remove_file(&single_hist);
+    let _ = std::fs::remove_file(&duplicate_hist);
 }
 
 #[test]
@@ -2563,7 +2663,7 @@ fn kmercounter_outputs_are_deterministic_across_core_counts() {
 #[test]
 #[ignore = "parallelized assemble_contigs_with_visited (matches C++ NewSeedsJob \
     work-stealing) makes per-thread fragment partitioning non-deterministic on \
-    very small inputs. The byte-perfect parity test against bundled C++ \
+    very small inputs. The byte-perfect parity test against built C++ \
     (cpp_skesa_real_world_readme_example_multi_iteration_matches_rust_subset) \
     is the primary correctness gate."]
 fn skesa_contigs_are_deterministic_across_core_counts() {
@@ -2617,7 +2717,7 @@ fn skesa_contigs_are_deterministic_across_core_counts() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_loader_observes_no_strand_info_filtering_behavior() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let loader_src = manifest.join("tests/cpp/load_hash_graph_filter.cpp");
@@ -2732,7 +2832,7 @@ fn cpp_loader_observes_no_strand_info_filtering_behavior() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_read_holder_probe_matches_rust_iterators() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let probe_src = manifest.join("tests/cpp/read_holder_probe.cpp");
@@ -2800,7 +2900,7 @@ fn cpp_read_holder_probe_matches_rust_iterators() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_canonical_kmer_orientation_matches_rust_exhaustively() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let probe_src = manifest.join("tests/cpp/canonical_probe.cpp");
@@ -2861,7 +2961,7 @@ fn cpp_canonical_kmer_orientation_matches_rust_exhaustively() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_oahash_matches_rust_for_randomized_multiword_kmers() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let probe_src = manifest.join("tests/cpp/oahash_probe.cpp");
@@ -2919,12 +3019,12 @@ fn cpp_oahash_matches_rust_for_randomized_multiword_kmers() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/gfa_connector binary"]
+#[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_loads_rust_hash_graph() {
     let cpp = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("SKESA/gfa_connector");
     if !cpp.exists() {
         panic!(
-            "missing bundled C++ gfa_connector binary at {}",
+            "missing built C++ gfa_connector binary at {}",
             cpp.display()
         );
     }
@@ -3290,15 +3390,11 @@ fn skesa_allow_snps_matches_golden() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_positive_paired_initial_contig_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("paired_positive_connection_reads.fasta");
@@ -3329,7 +3425,7 @@ fn cpp_skesa_positive_paired_initial_contig_documents_output() {
             tmp_contigs.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa initial positive paired fixture");
+        .expect("failed to run built C++ skesa initial positive paired fixture");
 
     assert!(
         output.status.success(),
@@ -3403,15 +3499,11 @@ fn skesa_positive_paired_initial_contig_matches_cpp_golden() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_positive_paired_connection_fixture_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("paired_positive_connection_reads.fasta");
@@ -3452,7 +3544,7 @@ fn cpp_skesa_positive_paired_connection_fixture_documents_output() {
             tmp_connected.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa positive paired fixture");
+        .expect("failed to run built C++ skesa positive paired fixture");
 
     assert!(
         output.status.success(),
@@ -3894,6 +3986,64 @@ fn skesa_repeat_adjacent_snp_fixture_matches_cpp_final_outputs() {
 }
 
 #[test]
+fn skesa_adjacent_snp_fixture_matches_cpp_final_outputs() {
+    let bin = cargo_bin();
+    let data = test_data_dir();
+    let input = data.join("adjacent_snp_reads.fasta");
+    let expected_contigs = data.join("expected_adjacent_snp_allow_snps_contigs.fasta");
+    let expected_hist = data.join("expected_adjacent_snp_allow_snps_hist.txt");
+    let tmp_contigs = unique_temp_path("rust_adjacent_snp_contigs", "fasta");
+    let tmp_hist = unique_temp_path("rust_adjacent_snp_hist", "txt");
+
+    let output = Command::new(&bin)
+        .args([
+            "skesa",
+            "--reads",
+            input.to_str().unwrap(),
+            "--kmer",
+            "21",
+            "--max-kmer",
+            "21",
+            "--steps",
+            "1",
+            "--min-count",
+            "2",
+            "--vector-percent",
+            "1.0",
+            "--estimated-kmers",
+            "1000",
+            "--cores",
+            "1",
+            "--min-contig",
+            "1",
+            "--allow-snps",
+            "--contigs-out",
+            tmp_contigs.to_str().unwrap(),
+            "--hist",
+            tmp_hist.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run skesa adjacent SNP fixture");
+
+    assert!(
+        output.status.success(),
+        "skesa failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_contigs).expect("failed to read contigs"),
+        std::fs::read_to_string(&expected_contigs).expect("failed to read expected contigs")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_hist).expect("failed to read hist"),
+        std::fs::read_to_string(&expected_hist).expect("failed to read expected hist")
+    );
+
+    let _ = std::fs::remove_file(&tmp_contigs);
+    let _ = std::fs::remove_file(&tmp_hist);
+}
+
+#[test]
 fn skesa_snp_indel_fixture_outputs_match_cpp_goldens() {
     let bin = cargo_bin();
     let data = test_data_dir();
@@ -4169,15 +4319,11 @@ fn skesa_dbg_out_writes_sorted_graph() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_homopolymer_indel_fixture_documents_non_converged_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("homopolymer_indel_reads.fasta");
@@ -4218,7 +4364,7 @@ fn cpp_skesa_homopolymer_indel_fixture_documents_non_converged_output() {
             tmp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa");
+        .expect("failed to run built C++ skesa");
 
     assert!(
         output.status.success(),
@@ -4253,15 +4399,11 @@ fn cpp_skesa_homopolymer_indel_fixture_documents_non_converged_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_deletion_fixture_documents_non_converged_recovery_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("deletion_bubble_reads.fasta");
@@ -4302,7 +4444,7 @@ fn cpp_skesa_deletion_fixture_documents_non_converged_recovery_output() {
             tmp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa");
+        .expect("failed to run built C++ skesa");
 
     assert!(
         output.status.success(),
@@ -4337,15 +4479,11 @@ fn cpp_skesa_deletion_fixture_documents_non_converged_recovery_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_indel_fixture_documents_non_converged_recovery_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("indel_bubble_reads.fasta");
@@ -4386,7 +4524,7 @@ fn cpp_skesa_indel_fixture_documents_non_converged_recovery_output() {
             tmp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa");
+        .expect("failed to run built C++ skesa");
 
     assert!(
         output.status.success(),
@@ -4421,15 +4559,11 @@ fn cpp_skesa_indel_fixture_documents_non_converged_recovery_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_repeat_adjacent_snp_fixture_documents_non_converged_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("repeat_adjacent_snp_reads.fasta");
@@ -4470,7 +4604,7 @@ fn cpp_skesa_repeat_adjacent_snp_fixture_documents_non_converged_output() {
             tmp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa");
+        .expect("failed to run built C++ skesa");
 
     assert!(
         output.status.success(),
@@ -4505,15 +4639,11 @@ fn cpp_skesa_repeat_adjacent_snp_fixture_documents_non_converged_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_adjacent_snp_fixture_documents_variant_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("adjacent_snp_reads.fasta");
@@ -4554,7 +4684,7 @@ fn cpp_skesa_adjacent_snp_fixture_documents_variant_output() {
             tmp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa");
+        .expect("failed to run built C++ skesa");
 
     assert!(
         output.status.success(),
@@ -4582,15 +4712,11 @@ fn cpp_skesa_adjacent_snp_fixture_documents_variant_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/skesa binary"]
+#[ignore = "requires built C++ SKESA/skesa executable"]
 fn cpp_skesa_snp_recovery_fixture_documents_variant_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/skesa");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ skesa at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ skesa at {}", cpp.display());
 
     let data = test_data_dir();
     let input = data.join("snp_bubble_reads.fasta");
@@ -4631,7 +4757,7 @@ fn cpp_skesa_snp_recovery_fixture_documents_variant_output() {
             tmp_hist.to_str().unwrap(),
         ])
         .output()
-        .expect("failed to run bundled C++ skesa");
+        .expect("failed to run built C++ skesa");
 
     assert!(
         output.status.success(),
@@ -4661,7 +4787,7 @@ fn cpp_skesa_snp_recovery_fixture_documents_variant_output() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_alignment_probe_documents_glb_lcl_fixtures() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let probe_src = manifest.join("tests/cpp/alignment_probe.cpp");
@@ -4731,7 +4857,7 @@ fn cpp_alignment_probe_documents_glb_lcl_fixtures() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_alignment_exhaustive_short_sequence_probe_matches_rust() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let probe_src = manifest.join("tests/cpp/alignment_exhaustive_probe.cpp");
@@ -4766,8 +4892,8 @@ fn cpp_alignment_exhaustive_short_sequence_probe_matches_rust() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let dna13 = SMatrix::new_dna(1, -3);
-    let dna23 = SMatrix::new_dna(2, -3);
+    let dna13 = SMatrix::new_dna(1, 3);
+    let dna23 = SMatrix::new_dna(2, 3);
     let blosum62 = SMatrix::new_blosum62();
     let mut rows = 0usize;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
@@ -4839,7 +4965,7 @@ fn cpp_alignment_exhaustive_short_sequence_probe_matches_rust() {
 }
 
 #[test]
-#[ignore = "requires a local C++ compiler"]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_loader_reads_rust_sorted_graph() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let loader_src = manifest.join("tests/cpp/load_sorted_graph.cpp");
@@ -5090,15 +5216,11 @@ fn skesa_accepts_cpp_fasta_fastq_input_spellings() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_exact_target_fixture_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/saute");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ saute at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ saute at {}", cpp.display());
 
     let data = test_data_dir();
     let reads = data.join("saute_exact_reads.fasta");
@@ -5139,7 +5261,7 @@ fn cpp_saute_exact_target_fixture_documents_output() {
             "0.5",
         ])
         .output()
-        .expect("failed to run bundled C++ saute");
+        .expect("failed to run built C++ saute");
 
     assert!(
         output.status.success(),
@@ -5174,11 +5296,7 @@ fn assert_cpp_saute_fixture(
 ) {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/saute");
-    assert!(
-        cpp.exists(),
-        "missing bundled C++ saute at {}",
-        cpp.display()
-    );
+    assert!(cpp.exists(), "missing built C++ saute at {}", cpp.display());
 
     let data = test_data_dir();
     let reads = data.join(reads_name);
@@ -5223,7 +5341,7 @@ fn assert_cpp_saute_fixture(
         ])
         .args(extra_args);
 
-    let output = command.output().expect("failed to run bundled C++ saute");
+    let output = command.output().expect("failed to run built C++ saute");
     assert!(
         output.status.success(),
         "C++ saute failed: {}",
@@ -5249,7 +5367,7 @@ fn assert_cpp_saute_fixture(
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_snp_target_fixture_documents_output() {
     assert_cpp_saute_fixture(
         "cpp_saute_snp_target",
@@ -5261,7 +5379,7 @@ fn cpp_saute_snp_target_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_indel_target_fixture_documents_output() {
     assert_cpp_saute_fixture(
         "cpp_saute_indel_target",
@@ -5273,7 +5391,7 @@ fn cpp_saute_indel_target_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_multiple_targets_fixture_documents_output() {
     assert_cpp_saute_fixture(
         "cpp_saute_multi_targets",
@@ -5285,7 +5403,7 @@ fn cpp_saute_multiple_targets_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_extend_ends_fixture_documents_output() {
     assert_cpp_saute_fixture(
         "cpp_saute_extend_ends",
@@ -5297,7 +5415,7 @@ fn cpp_saute_extend_ends_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_keep_subgraphs_flag_fixture_documents_output() {
     assert_cpp_saute_fixture(
         "cpp_saute_keep_subgraphs",
@@ -5309,7 +5427,7 @@ fn cpp_saute_keep_subgraphs_flag_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute binary"]
+#[ignore = "requires built C++ SKESA/saute executable"]
 fn cpp_saute_protect_reference_ends_fixture_documents_output() {
     assert_cpp_saute_fixture(
         "cpp_saute_protect_reference_ends",
@@ -5321,13 +5439,13 @@ fn cpp_saute_protect_reference_ends_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/gfa_connector binary"]
+#[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_direct_link_fixture_documents_gfa_and_csv() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/gfa_connector");
     assert!(
         cpp.exists(),
-        "missing bundled C++ gfa_connector at {}",
+        "missing built C++ gfa_connector at {}",
         cpp.display()
     );
 
@@ -5366,7 +5484,7 @@ fn cpp_gfa_connector_direct_link_fixture_documents_gfa_and_csv() {
             "--no_filter_by_pairs",
         ])
         .output()
-        .expect("failed to run bundled C++ gfa_connector");
+        .expect("failed to run built C++ gfa_connector");
 
     assert!(
         output.status.success(),
@@ -5387,13 +5505,13 @@ fn cpp_gfa_connector_direct_link_fixture_documents_gfa_and_csv() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute_prot binary"]
+#[ignore = "requires built C++ SKESA/saute_prot executable"]
 fn cpp_saute_prot_standard_code_fixture_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/saute_prot");
     assert!(
         cpp.exists(),
-        "missing bundled C++ saute_prot at {}",
+        "missing built C++ saute_prot at {}",
         cpp.display()
     );
 
@@ -5438,7 +5556,7 @@ fn cpp_saute_prot_standard_code_fixture_documents_output() {
             "1",
         ])
         .output()
-        .expect("failed to run bundled C++ saute_prot");
+        .expect("failed to run built C++ saute_prot");
 
     assert!(
         output.status.success(),
@@ -5465,13 +5583,13 @@ fn cpp_saute_prot_standard_code_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute_prot binary"]
+#[ignore = "requires built C++ SKESA/saute_prot executable"]
 fn cpp_saute_prot_alternate_code_na_target_fixture_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/saute_prot");
     assert!(
         cpp.exists(),
-        "missing bundled C++ saute_prot at {}",
+        "missing built C++ saute_prot at {}",
         cpp.display()
     );
 
@@ -5517,7 +5635,7 @@ fn cpp_saute_prot_alternate_code_na_target_fixture_documents_output() {
             "2",
         ])
         .output()
-        .expect("failed to run bundled C++ saute_prot");
+        .expect("failed to run built C++ saute_prot");
 
     assert!(
         output.status.success(),
@@ -5554,7 +5672,7 @@ fn assert_cpp_saute_prot_fixture(
     let cpp = manifest.join("SKESA/saute_prot");
     assert!(
         cpp.exists(),
-        "missing bundled C++ saute_prot at {}",
+        "missing built C++ saute_prot at {}",
         cpp.display()
     );
 
@@ -5605,7 +5723,7 @@ fn assert_cpp_saute_prot_fixture(
 
     let output = command
         .output()
-        .expect("failed to run bundled C++ saute_prot");
+        .expect("failed to run built C++ saute_prot");
     assert!(
         output.status.success(),
         "C++ saute_prot failed: {}",
@@ -5631,7 +5749,7 @@ fn assert_cpp_saute_prot_fixture(
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute_prot binary"]
+#[ignore = "requires built C++ SKESA/saute_prot executable"]
 fn cpp_saute_prot_stop_codon_fixture_documents_output() {
     assert_cpp_saute_prot_fixture(
         "cpp_saute_prot_stop",
@@ -5643,7 +5761,7 @@ fn cpp_saute_prot_stop_codon_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute_prot binary"]
+#[ignore = "requires built C++ SKESA/saute_prot executable"]
 fn cpp_saute_prot_blosum_mismatch_fixture_documents_output() {
     assert_cpp_saute_prot_fixture(
         "cpp_saute_prot_blosum",
@@ -5655,7 +5773,7 @@ fn cpp_saute_prot_blosum_mismatch_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/saute_prot binary"]
+#[ignore = "requires built C++ SKESA/saute_prot executable"]
 fn cpp_saute_prot_frameshift_like_path_fixture_documents_output() {
     assert_cpp_saute_prot_fixture(
         "cpp_saute_prot_frameshift",
@@ -5676,7 +5794,7 @@ fn assert_cpp_gfa_connector_fixture(
     let cpp = manifest.join("SKESA/gfa_connector");
     assert!(
         cpp.exists(),
-        "missing bundled C++ gfa_connector at {}",
+        "missing built C++ gfa_connector at {}",
         cpp.display()
     );
 
@@ -5715,7 +5833,7 @@ fn assert_cpp_gfa_connector_fixture(
             "--no_filter_by_pairs",
         ])
         .output()
-        .expect("failed to run bundled C++ gfa_connector");
+        .expect("failed to run built C++ gfa_connector");
 
     assert!(
         output.status.success(),
@@ -5736,13 +5854,13 @@ fn assert_cpp_gfa_connector_fixture(
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/gfa_connector binary"]
+#[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_read_supported_break_fixture_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/gfa_connector");
     assert!(
         cpp.exists(),
-        "missing bundled C++ gfa_connector at {}",
+        "missing built C++ gfa_connector at {}",
         cpp.display()
     );
 
@@ -5779,7 +5897,7 @@ fn cpp_gfa_connector_read_supported_break_fixture_documents_output() {
             "100",
         ])
         .output()
-        .expect("failed to run bundled C++ gfa_connector");
+        .expect("failed to run built C++ gfa_connector");
 
     assert!(
         output.status.success(),
@@ -5800,7 +5918,7 @@ fn cpp_gfa_connector_read_supported_break_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/gfa_connector binary"]
+#[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_ambiguous_multi_path_fixture_documents_output() {
     assert_cpp_gfa_connector_fixture(
         "cpp_gfa_connector_ambiguous",
@@ -5811,13 +5929,13 @@ fn cpp_gfa_connector_ambiguous_multi_path_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/gfa_connector binary"]
+#[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_pair_supported_link_fixture_documents_output() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/gfa_connector");
     assert!(
         cpp.exists(),
-        "missing bundled C++ gfa_connector at {}",
+        "missing built C++ gfa_connector at {}",
         cpp.display()
     );
 
@@ -5856,7 +5974,7 @@ fn cpp_gfa_connector_pair_supported_link_fixture_documents_output() {
             "--no_filter_by_reads",
         ])
         .output()
-        .expect("failed to run bundled C++ gfa_connector");
+        .expect("failed to run built C++ gfa_connector");
 
     assert!(
         output.status.success(),
@@ -5883,13 +6001,13 @@ fn cpp_gfa_connector_pair_supported_link_fixture_documents_output() {
 }
 
 #[test]
-#[ignore = "requires bundled C++ SKESA/gfa_connector binary"]
+#[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_reverse_complement_link_fixture_documents_gfa_and_csv() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let cpp = manifest.join("SKESA/gfa_connector");
     assert!(
         cpp.exists(),
-        "missing bundled C++ gfa_connector at {}",
+        "missing built C++ gfa_connector at {}",
         cpp.display()
     );
 
@@ -5928,7 +6046,7 @@ fn cpp_gfa_connector_reverse_complement_link_fixture_documents_gfa_and_csv() {
             "--no_filter_by_pairs",
         ])
         .output()
-        .expect("failed to run bundled C++ gfa_connector");
+        .expect("failed to run built C++ gfa_connector");
 
     assert!(
         output.status.success(),

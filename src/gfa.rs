@@ -1,9 +1,9 @@
-/// GFA (Graphical Fragment Assembly) format output.
-///
-/// GFA is a standard format for representing assembly graphs.
-/// See http://gfa-spec.github.io/GFA-spec/
-///
-/// This module provides basic GFA 1.0 output for assembled contigs.
+//! Basic assembly-contig GFA 1.0 output.
+//!
+//! This module writes simple GFA segment/link records for assembled contigs. It
+//! is not a 1-to-1 port of upstream `GFAGraph::PrintGFA`, and it is not the
+//! connector-specific GFA/CSV output from `gfa_connector.cpp`; see DEV-008 in
+//! `TRANSLATION_AUDIT_PLAN.md`.
 use crate::contig::ContigSequence;
 use std::io::Write;
 

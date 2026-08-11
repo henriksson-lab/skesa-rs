@@ -1,6 +1,8 @@
 //! NCBI genetic code tables for codon-to-amino-acid translation.
 //! Port of SKESA's genetic_code.hpp.
 
+use crate::kmer::Kmer;
+
 /// A genetic code table entry: (amino_acids, starts_stops, code_number, name)
 pub struct TableInfo {
     pub amino_acids: &'static str, // 64 characters: amino acid for each codon
@@ -39,7 +41,7 @@ impl GeneticCode {
         let table_idx = tables
             .iter()
             .position(|t| t.code_number == code_number)
-            .ok_or_else(|| format!("Unknown genetic code: {}", code_number))?;
+            .ok_or_else(|| "Unknown genetic code".to_string())?;
 
         let table = &tables[table_idx];
 
@@ -107,6 +109,31 @@ impl GeneticCode {
         prot
     }
 
+    /// Translate a SKESA-encoded k-mer to protein.
+    pub fn translate_kmer(&self, kmer: &Kmer, kmer_len: usize, use_alts: bool) -> String {
+        let mut prot = String::new();
+        let Some(mut i) = kmer_len.checked_sub(3) else {
+            return prot;
+        };
+
+        if use_alts && self.is_start_skesa(kmer.codon(i)) {
+            prot.push('M');
+            let Some(next_i) = i.checked_sub(3) else {
+                return prot;
+            };
+            i = next_i;
+        }
+
+        loop {
+            prot.push(self.translate_skesa_codon(kmer.codon(i)));
+            let Some(next_i) = i.checked_sub(3) else {
+                break;
+            };
+            i = next_i;
+        }
+        prot
+    }
+
     /// Check if a codon is a start codon
     pub fn is_start(&self, codon: &str) -> bool {
         self.starts.iter().any(|s| s == codon)
@@ -121,9 +148,9 @@ impl GeneticCode {
     pub fn codons_for(&self, amino_acid: char) -> Vec<String> {
         let tables = all_tables();
         let aa_bytes = tables[self.table_idx].amino_acids.as_bytes();
-        let aa_upper = amino_acid.to_ascii_uppercase() as u8;
+        let aa_query = amino_acid as u8;
         (0..64)
-            .filter(|&i| aa_bytes[i] == aa_upper)
+            .filter(|&i| aa_bytes[i] == aa_query)
             .map(int_to_codon)
             .collect()
     }
@@ -227,7 +254,7 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
         starts_stops: "--MM------**-------M------------MMMM---------------M------------",
         code_number: 4,
-        name: "Mold/Protozoan/Coelenterate Mitochondrial",
+        name: "Mold, Protozoan, and Coelenterate Mitochondrial Code and the Mycoplasma/Spiroplasma Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG",
@@ -239,13 +266,13 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
         starts_stops: "--------------*--------------------M----------------------------",
         code_number: 6,
-        name: "Ciliate/Dasycladacean/Hexamita Nuclear",
+        name: "Ciliate, Dasycladacean and Hexamita Nuclear Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
         starts_stops: "----------**-----------------------M---------------M------------",
         code_number: 9,
-        name: "Echinoderm/Flatworm Mitochondrial",
+        name: "Echinoderm and Flatworm Mitochondrial Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
@@ -257,7 +284,7 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
         starts_stops: "---M------**--*----M------------MMMM---------------M------------",
         code_number: 11,
-        name: "Bacterial/Archaeal/Plant Plastid",
+        name: "Bacterial, Archaeal and Plant Plastid Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
@@ -275,7 +302,7 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
         starts_stops: "-----------*-----------------------M----------------------------",
         code_number: 14,
-        name: "Alternative Flatworm Mitochondrial",
+        name: "Alternative Flatworm Mitochondrial Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
@@ -293,7 +320,7 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
         starts_stops: "------*---*---*--------------------M----------------------------",
         code_number: 22,
-        name: "Scenedesmus obliquus Mitochondrial",
+        name: "Scenedesmus obliquus Mitochondrial Code",
     },
     TableInfo {
         amino_acids: "FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
@@ -311,13 +338,13 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
         starts_stops: "---M------**-----------------------M---------------M------------",
         code_number: 25,
-        name: "Candidate Division SR1/Gracilibacteria",
+        name: "Candidate Division SR1 and Gracilibacteria Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYY**CC*WLLLAPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
         starts_stops: "----------**--*----M---------------M----------------------------",
         code_number: 26,
-        name: "Pachysolen tannophilus Nuclear",
+        name: "Pachysolen tannophilus Nuclear Code",
     },
     TableInfo {
         amino_acids: "FFLLSSSSYYQQCCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
@@ -353,7 +380,7 @@ static GENETIC_CODE_TABLES: [TableInfo; 25] = [
         amino_acids: "FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG",
         starts_stops: "---M-------*-------M---------------M---------------M------------",
         code_number: 33,
-        name: "Cephalodiscidae Mitochondrial",
+        name: "Cephalodiscidae Mitochondrial UAA-Tyr Code",
     },
 ];
 
@@ -375,6 +402,15 @@ mod tests {
         let gc = GeneticCode::new(1).unwrap();
         assert_eq!(gc.translate("ATGGCTAAA", false), "MAK");
         assert_eq!(gc.translate("ATGGCTAAA", true), "MAK");
+    }
+
+    #[test]
+    fn test_translate_kmer() {
+        let gc = GeneticCode::new(1).unwrap();
+        let kmer = Kmer::from_kmer_str("ATGGCTAAA");
+        assert_eq!(gc.translate_kmer(&kmer, 9, false), "MAK");
+        assert_eq!(gc.translate_kmer(&kmer, 9, true), "MAK");
+        assert_eq!(gc.translate_kmer(&kmer, 2, true), "");
     }
 
     #[test]
@@ -403,7 +439,10 @@ mod tests {
 
     #[test]
     fn test_invalid_code() {
-        assert!(GeneticCode::new(999).is_err());
+        assert_eq!(
+            GeneticCode::new(999).err().as_deref(),
+            Some("Unknown genetic code")
+        );
     }
 
     #[test]
@@ -414,5 +453,6 @@ mod tests {
         for codon in &ala_codons {
             assert_eq!(gc.translate_codon(codon), 'A');
         }
+        assert!(gc.codons_for('a').is_empty());
     }
 }

@@ -1,9 +1,12 @@
+//! Simplified target-guided assembly helpers.
+//!
+//! These functions provide target FASTA loading, k-mer indexing, and
+//! read-to-target mapping for library experiments. They are not the full
+//! upstream SAUTE/SAUTE-prot guided assembler; see DEV-017 in
+//! `TRANSLATION_AUDIT_PLAN.md`.
+
 use crate::kmer::Kmer;
 use crate::large_int::LargeInt;
-/// Guided (target-enriched) assembly infrastructure.
-///
-/// Shared code for SAUTE and SAUTE_PROT tools.
-/// Provides target sequence loading, k-mer indexing, and read-to-target mapping.
 use std::collections::HashMap;
 
 /// A target/reference sequence for guided assembly

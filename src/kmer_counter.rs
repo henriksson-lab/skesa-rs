@@ -3,8 +3,8 @@
 /// Port of SKESA's CKmerHashCounter from concurrenthash.hpp.
 /// Processes reads through bloom filter → hash table to produce k-mer counts.
 ///
-/// This implementation processes reads sequentially through the ReadHolder's
-/// kmer_iterator, matching the C++ behavior of:
+/// This implementation currently walks read holders sequentially through the
+/// ReadHolder k-mer iterator while preserving the C++ counting stages:
 /// 1. (Optional) Bloom filter pass to estimate k-mer counts
 /// 2. Hash table counting with canonical k-mers (min of kmer and revcomp)
 /// 3. Removal of low-count k-mers (false positives)
@@ -29,14 +29,28 @@ pub fn count_kmers(
 
     // Phase 1: Bloom filter pass (optional) — also populates the bloom filter for phase 2
     let bloom = if !skip_bloom {
-        let (bf, est_above, est_uniq) =
-            bloom_filter_pass(reads, kmer_len, min_count, estimated_kmer_num);
-        eprintln!(
-            "Estimated kmers above threshold: {} Estimated uniq kmers: {}",
-            est_above, est_uniq
-        );
-        estimated_table_size = if min_count == 1 { est_uniq } else { est_above };
-        Some(bf)
+        let mut estimated_uniq_kmers = estimated_kmer_num;
+        loop {
+            let bf = build_bloom_filter(min_count, estimated_uniq_kmers);
+            let (bf, mut est_above, est_uniq) = bloom_filter_pass(reads, kmer_len, bf);
+            if min_count == 1 {
+                est_above = est_uniq;
+            }
+            let false_positive_rate =
+                bloom_false_positive_rate(bf.hash_num(), est_uniq, bf.table_size());
+            eprintln!(
+                "Estimated kmers above threshold: {} Estimated uniq kmers: {} Estimated bloom false positive rate {}",
+                est_above, est_uniq, false_positive_rate
+            );
+            estimated_table_size = est_above;
+            if false_positive_rate < 0.15 || est_uniq == 0 {
+                break Some(bf);
+            }
+            eprintln!(
+                "\nBloom filter false positive rate is too high - increasing the bloom filter size and recalculating"
+            );
+            estimated_uniq_kmers = est_uniq;
+        }
     } else {
         None
     };
@@ -83,11 +97,8 @@ pub fn count_kmers(
 fn bloom_filter_pass(
     reads: &[ReadPair],
     kmer_len: usize,
-    min_count: usize,
-    estimated_kmer_num: usize,
+    bloom: ConcurrentBlockedBloomFilter,
 ) -> (ConcurrentBlockedBloomFilter, usize, usize) {
-    let bloom = build_bloom_filter(reads, kmer_len, min_count, estimated_kmer_num);
-
     let mut estimated_above = 0usize;
     let mut estimated_uniq = 0usize;
 
@@ -121,12 +132,7 @@ fn bloom_filter_pass(
 }
 
 /// Build a bloom filter sized for the estimated number of k-mers
-fn build_bloom_filter(
-    _reads: &[ReadPair],
-    _kmer_len: usize,
-    min_count: usize,
-    estimated_kmer_num: usize,
-) -> ConcurrentBlockedBloomFilter {
+fn build_bloom_filter(min_count: usize, estimated_kmer_num: usize) -> ConcurrentBlockedBloomFilter {
     let mut counter_bit_size = 2;
     while counter_bit_size < 8 && ((1 << counter_bit_size) - 1) < min_count {
         counter_bit_size *= 2;
@@ -155,6 +161,20 @@ fn build_bloom_filter(
     );
 
     bloom
+}
+
+fn bloom_false_positive_rate(
+    hash_num: usize,
+    estimated_uniq_kmers: usize,
+    table_size: usize,
+) -> f64 {
+    if table_size == 0 {
+        return 0.0;
+    }
+    let hash_num = hash_num as f64;
+    let kmers = estimated_uniq_kmers as f64;
+    let table_size = table_size as f64;
+    (1.0 - (-hash_num * kmers / table_size).exp()).powf(hash_num)
 }
 
 /// Get canonical k-mer info: (is_plus, hashp, hashm)

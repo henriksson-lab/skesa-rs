@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 use crate::counter::KmerCount;
-use crate::kmer::Kmer;
+use crate::kmer::{kmer_hash_map_with_capacity, Kmer, KmerHashMap};
 use crate::reads_getter::ReadPair;
 
 const BUCKET_BLOCK: usize = 8;
@@ -96,7 +96,7 @@ pub fn write_hash_graph<W: Write>(
     is_stranded: bool,
 ) -> io::Result<()> {
     let precision = kmer_len.div_ceil(32);
-    let mut counts = HashMap::with_capacity(kmers_with_branches.size());
+    let mut counts = kmer_hash_map_with_capacity(kmers_with_branches.size());
     for idx in 0..kmers_with_branches.size() {
         let (kmer, count) = kmers_with_branches.get_kmer_count(idx);
         counts.insert(kmer, count);
@@ -137,7 +137,7 @@ fn insert_read_kmers(
     read: &str,
     kmer_len: usize,
     table_size: usize,
-    counts: &HashMap<Kmer, u64>,
+    counts: &KmerHashMap<u64>,
     buckets: &mut [Bucket],
 ) {
     if read.len() < kmer_len {
@@ -221,7 +221,7 @@ fn write_spill_lists<W: Write>(
     Ok(())
 }
 
-fn write_bins<W: Write>(out: &mut W, counts: &HashMap<Kmer, u64>) -> io::Result<()> {
+fn write_bins<W: Write>(out: &mut W, counts: &KmerHashMap<u64>) -> io::Result<()> {
     let mut bins: HashMap<i32, usize> = HashMap::new();
     for count in counts.values() {
         *bins.entry(*count as u32 as i32).or_insert(0) += 1;

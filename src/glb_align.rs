@@ -50,10 +50,10 @@ pub fn entropy(seq: &[u8]) -> f64 {
 
     for &c in seq {
         match c {
-            b'A' | b'a' => counts[0] += 1.0,
-            b'C' | b'c' => counts[1] += 1.0,
-            b'G' | b'g' => counts[2] += 1.0,
-            b'T' | b't' => counts[3] += 1.0,
+            b'A' => counts[0] += 1.0,
+            b'C' => counts[1] += 1.0,
+            b'G' => counts[2] += 1.0,
+            b'T' => counts[3] += 1.0,
             _ => {}
         }
     }
@@ -541,7 +541,7 @@ fn backtrack(mut ia: i32, mut ib: i32, mtrx: &[u8], nb: usize) -> Cigar {
 /// # Example
 /// ```
 /// use skesa_rs::glb_align::{glb_align, SMatrix};
-/// let m = SMatrix::new_dna(1, -3);
+/// let m = SMatrix::new_dna(1, 3);
 /// let cigar = glb_align(b"ACGT", b"ACGT", 5, 2, &m.matrix);
 /// assert_eq!(cigar.matches(b"ACGT", b"ACGT"), 4);
 /// ```
@@ -644,6 +644,19 @@ pub fn lcl_align(
     gapextend: i32,
     delta: &[[i8; 256]; 256],
 ) -> Cigar {
+    lcl_align_pinned(query, subject, gopen, gapextend, false, false, delta)
+}
+
+/// Smith-Waterman local alignment with optional Needleman-Wunsch-pinned ends.
+pub fn lcl_align_pinned(
+    query: &[u8],
+    subject: &[u8],
+    gopen: i32,
+    gapextend: i32,
+    pinleft: bool,
+    pinright: bool,
+    delta: &[[i8; 256]; 256],
+) -> Cigar {
     let na = query.len();
     let nb = subject.len();
 
@@ -651,13 +664,36 @@ pub fn lcl_align(
     let rsb = Score::new(-gopen - gapextend, 1);
     let sigma_score = Score::new(-gapextend, 0);
     let sigma_score_b = Score::new(-gapextend, 1);
+    let bigneg = Score::big_negative();
 
     let mut s = vec![Score::zero(); nb + 1];
     let mut sm = vec![Score::zero(); nb + 1];
-    let mut gapb = vec![Score::zero(); nb + 1];
+    let mut gapb = vec![bigneg; nb + 1];
     let mut mtrx = vec![ZERO; (na + 1) * (nb + 1)];
 
-    s[0] = Score::zero();
+    sm[0] = Score::zero();
+    mtrx[0] = 0;
+    gapb[0] = bigneg;
+    if pinleft {
+        if nb > 0 {
+            sm[1] = rsa;
+            mtrx[1] = ASTART | AGAP;
+            gapb[1] = bigneg;
+            for i in 2..=nb {
+                sm[i] = sm[i - 1] + sigma_score;
+                mtrx[i] = AGAP;
+                gapb[i] = bigneg;
+            }
+        }
+        s[0] = rsb;
+    } else {
+        for i in 1..=nb {
+            sm[i] = Score::zero();
+            mtrx[i] = ZERO;
+            gapb[i] = bigneg;
+        }
+        s[0] = Score::zero();
+    }
 
     let mut max_score = Score::zero();
     let mut max_pos = 0usize;
@@ -665,9 +701,9 @@ pub fn lcl_align(
 
     for i in 0..na {
         m_idx += 1;
-        mtrx[m_idx] = ZERO;
+        mtrx[m_idx] = if pinleft { BSTART | BGAP } else { ZERO };
 
-        let mut gapa = Score::zero();
+        let mut gapa = bigneg;
         let ai = query[i] as usize;
 
         let mut sp_idx = 0;
@@ -713,16 +749,25 @@ pub fn lcl_align(
                 mtrx[m_idx] |= BGAP;
             }
             // Local alignment: reset to zero if score goes negative
-            if s[sp_idx].primary_is_non_positive() {
+            if s[sp_idx].primary_is_non_positive() && !pinleft {
                 s[sp_idx] = Score::zero();
                 mtrx[m_idx] |= ZERO;
             }
         }
         std::mem::swap(&mut sm, &mut s);
+        if pinleft {
+            s[0] = sm[0] + sigma_score_b;
+        }
     }
 
-    let ia = (max_pos / (nb + 1)) as i32 - 1;
-    let ib = (max_pos % (nb + 1)) as i32 - 1;
+    let (ia, ib) = if pinright {
+        (na as i32 - 1, nb as i32 - 1)
+    } else {
+        (
+            (max_pos / (nb + 1)) as i32 - 1,
+            (max_pos % (nb + 1)) as i32 - 1,
+        )
+    };
     backtrack(ia, ib, &mtrx, nb)
 }
 
@@ -870,9 +915,9 @@ pub struct SMatrix {
 impl SMatrix {
     /// Create a DNA scoring matrix.
     /// match_score: score for matching bases (e.g., 1 or 2)
-    /// mismatch_score: score for mismatching bases (e.g., -3)
-    pub fn new_dna(match_score: i8, mismatch_score: i8) -> Self {
-        let mut matrix = [[mismatch_score; 256]; 256];
+    /// mismatch_penalty: positive penalty for mismatching bases (e.g., 3)
+    pub fn new_dna(match_score: i8, mismatch_penalty: i8) -> Self {
+        let mut matrix = [[-mismatch_penalty; 256]; 256];
         // Set matching scores for all nucleotides (case insensitive, excluding N)
         for i in 0..256u16 {
             let c = (i as u8 as char).to_ascii_uppercase() as u8;
@@ -955,11 +1000,12 @@ mod tests {
         let e2 = entropy_str("ACGTACGTACGTACGT");
         assert!(e2 > 0.9);
         assert_eq!(entropy_str(""), 0.0);
+        assert!(entropy_str("acgtacgt") < 1.0e-6);
     }
 
     #[test]
     fn test_smatrix() {
-        let m = SMatrix::new_dna(1, -1);
+        let m = SMatrix::new_dna(1, 1);
         assert_eq!(m.matrix[b'A' as usize][b'A' as usize], 1);
         assert_eq!(m.matrix[b'A' as usize][b'C' as usize], -1);
     }
@@ -991,8 +1037,8 @@ mod tests {
 
     #[test]
     fn test_alignment_matches_cpp_probe_cases() {
-        let dna13 = SMatrix::new_dna(1, -3);
-        let dna23 = SMatrix::new_dna(2, -3);
+        let dna13 = SMatrix::new_dna(1, 3);
+        let dna23 = SMatrix::new_dna(2, 3);
 
         let q = b"ACGT";
         let s = b"ACGT";
@@ -1323,7 +1369,7 @@ mod tests {
 
     #[test]
     fn test_glb_align_identical() {
-        let m = SMatrix::new_dna(1, -3);
+        let m = SMatrix::new_dna(1, 3);
         let cigar = glb_align(b"ACGT", b"ACGT", 5, 2, &m.matrix);
         assert_eq!(cigar.cigar_string(), "4M");
         assert_eq!(cigar.matches(b"ACGT", b"ACGT"), 4);
@@ -1332,7 +1378,7 @@ mod tests {
 
     #[test]
     fn test_glb_align_mismatch() {
-        let m = SMatrix::new_dna(1, -3);
+        let m = SMatrix::new_dna(1, 3);
         let cigar = glb_align(b"ACGT", b"ACGA", 5, 2, &m.matrix);
         assert_eq!(cigar.cigar_string(), "4M");
         assert_eq!(cigar.matches(b"ACGT", b"ACGA"), 3);
@@ -1341,7 +1387,7 @@ mod tests {
 
     #[test]
     fn test_glb_align_insertion() {
-        let m = SMatrix::new_dna(2, -3);
+        let m = SMatrix::new_dna(2, 3);
         let cigar = glb_align(b"ACGT", b"ACT", 3, 1, &m.matrix);
         // ACGT aligned to AC-T: should have an insertion
         assert!(cigar.cigar_string().contains('I') || cigar.cigar_string().contains('D'));
@@ -1349,7 +1395,7 @@ mod tests {
 
     #[test]
     fn test_glb_align_deletion() {
-        let m = SMatrix::new_dna(2, -3);
+        let m = SMatrix::new_dna(2, 3);
         let cigar = glb_align(b"ACT", b"ACGT", 3, 1, &m.matrix);
         // ACT aligned to ACGT: should have a deletion
         assert!(cigar.cigar_string().contains('I') || cigar.cigar_string().contains('D'));
@@ -1357,7 +1403,7 @@ mod tests {
 
     #[test]
     fn test_lcl_align_exact_match() {
-        let m = SMatrix::new_dna(2, -3);
+        let m = SMatrix::new_dna(2, 3);
         let cigar = lcl_align(b"XXXXACGTXXXX", b"ACGT", 5, 2, &m.matrix);
         // Should find the local match of ACGT
         assert_eq!(cigar.matches(b"XXXXACGTXXXX", b"ACGT"), 4);
@@ -1365,17 +1411,27 @@ mod tests {
 
     #[test]
     fn test_lcl_align_subsequence() {
-        let m = SMatrix::new_dna(2, -3);
+        let m = SMatrix::new_dna(2, 3);
         let cigar = lcl_align(b"ACGT", b"XXXACGTXXX", 5, 2, &m.matrix);
         assert_eq!(cigar.matches(b"ACGT", b"XXXACGTXXX"), 4);
     }
 
     #[test]
     fn test_lcl_align_no_match() {
-        let m = SMatrix::new_dna(1, -3);
+        let m = SMatrix::new_dna(1, 3);
         let cigar = lcl_align(b"AAAA", b"TTTT", 5, 2, &m.matrix);
         // No good local alignment
         assert_eq!(cigar.elements.len(), 0);
+    }
+
+    #[test]
+    fn test_lcl_align_pinned_left_keeps_left_end() {
+        let m = SMatrix::new_dna(2, 3);
+        let local = lcl_align(b"ACGT", b"TTACGT", 5, 2, &m.matrix);
+        assert_eq!(local.subject_range(), (2, 5));
+
+        let pinned = lcl_align_pinned(b"ACGT", b"TTACGT", 5, 2, true, false, &m.matrix);
+        assert_eq!(pinned.subject_range().0, 0);
     }
 
     #[test]

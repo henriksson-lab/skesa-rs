@@ -690,12 +690,12 @@ fn is_extendable(
     low_count: usize,
     is_stranded: bool,
 ) -> bool {
-    use std::collections::HashMap;
+    use crate::kmer::KmerHashMap;
 
     let total_len = min_len;
     let complement_nt = initial_nt ^ 0b10;
     let mut active_nodes = vec![(*start, 0usize)];
-    let mut node_len: HashMap<Kmer, usize> = HashMap::new();
+    let mut node_len: KmerHashMap<usize> = KmerHashMap::default();
 
     while let Some((node, len)) = active_nodes.pop() {
         if len == kmer_len {

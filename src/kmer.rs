@@ -6,12 +6,45 @@
 ///
 /// Each variant holds a LargeInt<N> for the corresponding precision N.
 use crate::large_int::LargeInt;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 /// Maximum precision (16 × 64 bits = 1024 bits = 512 nucleotides max)
 pub const MAX_PREC: usize = 16;
 
 /// Maximum k-mer length
 pub const MAX_KMER: usize = 32 * MAX_PREC;
+
+/// Hasher matching SKESA's `SKmerHash`: the final hash is `kmer.oahash()`.
+#[derive(Default)]
+pub struct KmerOaHasher {
+    hash: u64,
+}
+
+impl std::hash::Hasher for KmerOaHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = 0u64;
+        for (i, byte) in bytes.iter().take(8).enumerate() {
+            hash |= u64::from(*byte) << (8 * i);
+        }
+        self.hash = hash;
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.hash = i;
+    }
+
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub type KmerBuildHasher = BuildHasherDefault<KmerOaHasher>;
+pub type KmerHashMap<V> = HashMap<Kmer, V, KmerBuildHasher>;
+
+pub fn kmer_hash_map_with_capacity<V>(capacity: usize) -> KmerHashMap<V> {
+    HashMap::with_capacity_and_hasher(capacity, KmerBuildHasher::default())
+}
 
 /// Compute the precision (number of u64 words) needed for a k-mer of given length.
 ///
@@ -199,7 +232,7 @@ macro_rules! define_kmer_enum {
                 }
             }
 
-            /// Get value as a Vec<u64> (safe, allocating)
+            /// Get value as a `Vec<u64>` (safe, allocating)
             pub fn to_words(&self) -> Vec<u64> {
                 match self {
                     $(Kmer::$variant(v) => v.value.to_vec(),)+
@@ -251,7 +284,7 @@ macro_rules! define_kmer_enum {
             fn add(self, other: Self) -> Self {
                 match (self, other) {
                     $((Kmer::$variant(a), Kmer::$variant(b)) => Kmer::$variant(LargeInt::add(&a, &b)),)+
-                    _ => panic!("kmer precision mismatch in add"),
+                    _ => Kmer::zero(MAX_KMER),
                 }
             }
         }
@@ -261,7 +294,7 @@ macro_rules! define_kmer_enum {
             fn sub(self, other: Self) -> Self {
                 match (self, other) {
                     $((Kmer::$variant(a), Kmer::$variant(b)) => Kmer::$variant(LargeInt::sub(&a, &b)),)+
-                    _ => panic!("kmer precision mismatch in sub"),
+                    _ => Kmer::zero(MAX_KMER),
                 }
             }
         }
@@ -271,7 +304,7 @@ macro_rules! define_kmer_enum {
             fn bitor(self, other: Self) -> Self {
                 match (self, other) {
                     $((Kmer::$variant(a), Kmer::$variant(b)) => Kmer::$variant(LargeInt::bitor(&a, &b)),)+
-                    _ => panic!("kmer precision mismatch in bitor"),
+                    _ => Kmer::zero(MAX_KMER),
                 }
             }
         }
@@ -281,7 +314,7 @@ macro_rules! define_kmer_enum {
             fn bitand(self, other: Self) -> Self {
                 match (self, other) {
                     $((Kmer::$variant(a), Kmer::$variant(b)) => Kmer::$variant(LargeInt::bitand(&a, &b)),)+
-                    _ => panic!("kmer precision mismatch in bitand"),
+                    _ => Kmer::zero(MAX_KMER),
                 }
             }
         }
@@ -291,7 +324,25 @@ macro_rules! define_kmer_enum {
             fn bitxor(self, other: Self) -> Self {
                 match (self, other) {
                     $((Kmer::$variant(a), Kmer::$variant(b)) => Kmer::$variant(LargeInt::bitxor(&a, &b)),)+
-                    _ => panic!("kmer precision mismatch in bitxor"),
+                    _ => Kmer::zero(MAX_KMER),
+                }
+            }
+        }
+
+        impl std::ops::AddAssign for Kmer {
+            fn add_assign(&mut self, other: Self) {
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => *a += b,)+
+                    _ => {}
+                }
+            }
+        }
+
+        impl std::ops::BitXorAssign for Kmer {
+            fn bitxor_assign(&mut self, other: Self) {
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => *a ^= b,)+
+                    _ => {}
                 }
             }
         }
@@ -339,7 +390,38 @@ macro_rules! define_kmer_enum {
 
         impl PartialOrd for Kmer {
             fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                Some(self.cmp(other))
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => Some(a.cmp(b)),)+
+                    _ => None,
+                }
+            }
+
+            fn lt(&self, other: &Self) -> bool {
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => a < b,)+
+                    _ => false,
+                }
+            }
+
+            fn le(&self, other: &Self) -> bool {
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => a <= b,)+
+                    _ => false,
+                }
+            }
+
+            fn gt(&self, other: &Self) -> bool {
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => a > b,)+
+                    _ => false,
+                }
+            }
+
+            fn ge(&self, other: &Self) -> bool {
+                match (self, other) {
+                    $((Kmer::$variant(a), Kmer::$variant(b)) => a >= b,)+
+                    _ => false,
+                }
             }
         }
 
@@ -347,18 +429,17 @@ macro_rules! define_kmer_enum {
             fn cmp(&self, other: &Self) -> std::cmp::Ordering {
                 match (self, other) {
                     $((Kmer::$variant(a), Kmer::$variant(b)) => a.cmp(b),)+
-                    _ => panic!("kmer precision mismatch in comparison"),
+                    _ => self
+                        .get_size()
+                        .cmp(&other.get_size())
+                        .then_with(|| self.as_words().cmp(other.as_words())),
                 }
             }
         }
 
         impl std::hash::Hash for Kmer {
             fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-                // Include discriminant so different sizes don't collide
-                std::mem::discriminant(self).hash(state);
-                match self {
-                    $(Kmer::$variant(v) => v.hash(state),)+
-                }
+                state.write_u64(self.oahash());
             }
         }
 
@@ -410,6 +491,20 @@ mod tests {
         let k = Kmer::from_kmer_str("ACGTACGTACGTACGTACGTA");
         assert_eq!(k.to_kmer_string(21), "ACGTACGTACGTACGTACGTA");
         assert_eq!(k.get_size(), 64); // 21-mer fits in LargeInt<1>
+    }
+
+    #[test]
+    fn test_kmer_hash_map_uses_oahash_like_cpp_skmer_hash() {
+        use std::hash::{BuildHasher, Hash, Hasher};
+
+        let k = Kmer::from_kmer_str("ACGTACGTACGTACGTACGTA");
+        let mut hasher = KmerBuildHasher::default().build_hasher();
+        k.hash(&mut hasher);
+        assert_eq!(hasher.finish(), k.oahash());
+
+        let mut map: KmerHashMap<usize> = KmerHashMap::default();
+        map.insert(k, 7);
+        assert_eq!(map.get(&k), Some(&7));
     }
 
     #[test]
@@ -471,10 +566,23 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "precision mismatch")]
-    fn test_mismatched_precision_panics() {
+    fn test_mismatched_precision_matches_cpp_visitor_defaults() {
         let a = Kmer::from_u64(21, 1); // precision 1
         let b = Kmer::from_u64(65, 1); // precision 3
-        let _ = a + b; // should panic
+        assert_eq!((a + b).get_size(), 1024);
+        assert_eq!((a + b).get_val(), 0);
+        assert_eq!((a - b).get_val(), 0);
+        assert_eq!((a | b).get_val(), 0);
+        assert_eq!((a & b).get_val(), 0);
+        assert_eq!((a ^ b).get_val(), 0);
+        assert!(!(a < b));
+        assert!(!(a <= b));
+        assert_ne!(a, b);
+
+        let mut assigned = Kmer::from_u64(21, 3);
+        assigned += b;
+        assert_eq!(assigned, Kmer::from_u64(21, 3));
+        assigned ^= b;
+        assert_eq!(assigned, Kmer::from_u64(21, 3));
     }
 }

@@ -1,15 +1,10 @@
-/// Guided graph for SAUTE target-enriched assembly.
-///
-/// Partial Rust implementation of SKESA's CGuidedGraph concepts from guidedgraph.hpp.
-///
-/// The guided graph is a segment-based graph where each segment is a DNA
-/// sequence with alignment metadata. Segments are connected via left/right
-/// connections at specific positions. The graph tracks:
-/// - Anchors: k-mers at known positions on the target
-/// - Not-aligned regions: segments that deviate from the target alignment
-///
-/// This is used to represent the assembly of reads guided by a target sequence,
-/// allowing variant representation and gap handling.
+//! Simplified guided-graph helper for target-guided assembly experiments.
+//!
+//! This module models a smaller segment graph inspired by SKESA's
+//! `CGuidedGraph`, but it does not implement full upstream SAUTE graph
+//! construction, cleanup, scoring, or GFA/variant output parity; see DEV-017 in
+//! `TRANSLATION_AUDIT_PLAN.md`.
+
 use std::collections::HashMap;
 
 /// A base in a path through the graph
@@ -358,8 +353,11 @@ impl GuidedGraph {
     }
 }
 
-/// Trim groups in the guided graph by removing poorly-supported segments.
-/// Matches C++ CGuidedGraph::TrimGroups.
+/// Trim groups in the simplified guided graph by removing poorly-supported
+/// segments.
+///
+/// This is a reduced helper inspired by the upstream cleanup step, not a
+/// complete `CGuidedGraph::TrimGroups` / scoring / GFA-output port.
 pub fn trim_groups(graph: &mut GuidedGraph, uniformity: f64, min_len: usize) {
     graph.remove_not_aligned_segments(uniformity);
 

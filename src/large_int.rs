@@ -5,25 +5,9 @@
 ///
 /// Encoding: A=0, C=1, T=2, G=3. The k-mer is stored with the first nucleotide
 /// in the most significant bits.
-const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
+use crate::model::REVCOMP_4NT;
 
-const REVCOMP_4NT: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut i: usize = 0;
-    while i < 256 {
-        // Each byte holds 4 nucleotides (2 bits each).
-        // Complement: A(0)<->T(2), C(1)<->G(3), i.e. XOR with 2, then reverse order.
-        let b = i as u8;
-        let n0 = b & 3;
-        let n1 = (b >> 2) & 3;
-        let n2 = (b >> 4) & 3;
-        let n3 = (b >> 6) & 3;
-        // Reverse and complement
-        table[i] = ((n0 ^ 2) << 6) | ((n1 ^ 2) << 4) | ((n2 ^ 2) << 2) | (n3 ^ 2);
-        i += 1;
-    }
-    table
-};
+const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
 
 /// Hash function matching SKESA's oahash64
 #[inline]
@@ -48,11 +32,11 @@ fn nt_to_bin(c: char) -> u64 {
 #[inline]
 fn nt_byte_to_bin(c: u8) -> u64 {
     match c {
-        b'A' | b'a' => 0,
-        b'C' | b'c' => 1,
-        b'T' | b't' => 2,
-        b'G' | b'g' => 3,
-        _ => 0, // matches C++ behavior (find returns begin, which is 'A'=0)
+        b'A' => 0,
+        b'C' => 1,
+        b'T' => 2,
+        b'G' => 3,
+        _ => 4,
     }
 }
 
@@ -479,15 +463,19 @@ impl<const N: usize> Ord for LargeInt<N> {
 
 impl<const N: usize> std::hash::Hash for LargeInt<N> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.value.hash(state);
+        state.write_u64(self.oahash());
     }
 }
 
 impl<const N: usize> std::fmt::Display for LargeInt<N> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if N <= 2 && self.value.iter().all(|word| *word == 0) {
+            return write!(f, "0");
+        }
+
         let mut started = false;
         for i in (0..N).rev() {
-            if self.value[i] != 0 || started || i == 0 {
+            if self.value[i] != 0 || started {
                 if started {
                     write!(f, ".{:x}", self.value[i])?;
                 } else {
@@ -525,6 +513,27 @@ mod tests {
         let kmer = "ACGTACGTACGTACGTACGTA"; // 21-mer
         let x: LargeInt<1> = LargeInt::from_kmer(kmer);
         assert_eq!(x.to_kmer_string(21), kmer);
+    }
+
+    #[test]
+    fn test_from_kmer_invalid_and_lowercase_match_cpp_find_behavior() {
+        let lowercase: LargeInt<1> = LargeInt::from_kmer("acgt");
+        assert_eq!(lowercase.get_val(), 340);
+
+        let invalid: LargeInt<1> = LargeInt::from_kmer("NN");
+        assert_eq!(invalid.get_val(), 20);
+    }
+
+    #[test]
+    fn test_generic_zero_display_matches_cpp_stream() {
+        let single: LargeInt<1> = LargeInt::new(0);
+        assert_eq!(single.to_string(), "0");
+
+        let two: LargeInt<2> = LargeInt::new(0);
+        assert_eq!(two.to_string(), "0");
+
+        let zero: LargeInt<16> = LargeInt::new(0);
+        assert_eq!(zero.to_string(), "");
     }
 
     #[test]

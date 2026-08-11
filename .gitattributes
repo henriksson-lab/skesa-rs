@@ -1,0 +1,7 @@
+# Keep line endings stable across platforms so byte-comparing fixture tests
+# behave the same on Windows checkouts as on Linux/macOS.
+* text=auto eol=lf
+
+# Test fixtures (and expected outputs) are compared byte-for-byte and must
+# never be line-ending converted.
+tests/data/** -text

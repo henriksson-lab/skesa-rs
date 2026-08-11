@@ -67,7 +67,7 @@ fn bench_sorted_counter(c: &mut Criterion) {
     let reads = rg.reads().to_vec();
 
     c.bench_function("sorted_counter_200reads_k21", |b| {
-        b.iter(|| skesa_rs::sorted_counter::count_kmers_sorted(black_box(&reads), 21, 2, true, 32))
+        b.iter(|| skesa_rs::sorted_counter::count_kmers_sorted(black_box(&reads), 21, 2, 32))
     });
 }
 

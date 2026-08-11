@@ -9,7 +9,7 @@ fn cargo_bin() -> std::path::PathBuf {
     let mut path = std::env::current_exe().unwrap();
     path.pop(); // remove test binary name
     path.pop(); // remove "deps"
-    path.push("skesa-rs");
+    path.push(format!("skesa-rs{}", std::env::consts::EXE_SUFFIX));
     path
 }
 

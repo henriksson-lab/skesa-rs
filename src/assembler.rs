@@ -8,7 +8,7 @@ use crate::contig::{ContigSequence, ContigSequenceList};
 use crate::counter::KmerCount;
 use crate::graph_digger::{self, DiggerParams};
 use crate::histogram::{self};
-use crate::kmer::{self, KmerHashMap};
+use crate::kmer::{self, KmerN, KmerNHashMap};
 use crate::linked_contig::LinkedContig;
 use crate::output::{RunOutput, StdioOutput};
 use crate::read_holder::ReadHolder;
@@ -1171,6 +1171,7 @@ fn mark_previous_contigs(
     build_same_k_node_state(contigs, kmers, kmer_len)
 }
 
+#[cfg(test)]
 fn kmer_index_in_graph(
     kmer: crate::kmer::Kmer,
     kmers: &KmerCount,
@@ -1179,6 +1180,17 @@ fn kmer_index_in_graph(
     let rc = kmer.revcomp(kmer_len);
     let canonical = if kmer < rc { kmer } else { rc };
     let idx = kmers.find(&canonical);
+    (idx < kmers.size()).then_some(idx)
+}
+
+fn kmer_index_in_graph_n<const N: usize>(
+    kmer: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+) -> Option<usize> {
+    let rc = kmer.revcomp(kmer_len);
+    let canonical = if kmer < rc { kmer } else { rc };
+    let idx = kmers.find_n(&canonical);
     (idx < kmers.size()).then_some(idx)
 }
 
@@ -1193,21 +1205,37 @@ fn contig_nt_to_bin(nt: char) -> u64 {
     }
 }
 
-fn for_each_sequence_kmer(
+fn kmer_n_from_chars<const N: usize>(seq: &[char]) -> KmerN<N> {
+    let mut kmer = KmerN::<N>::zero();
+    for &nt in seq {
+        kmer = kmer.shl(2).add_u64(contig_nt_to_bin(nt));
+    }
+    kmer
+}
+
+fn max_kmer_n<const N: usize>(kmer_len: usize) -> KmerN<N> {
+    let mut kmer = KmerN::<N>::zero();
+    for _ in 0..kmer_len {
+        kmer = kmer.shl(2).add_u64(3);
+    }
+    kmer
+}
+
+fn for_each_sequence_kmer_n<const N: usize>(
     seq: &[char],
     kmer_len: usize,
-    mut visit: impl FnMut(crate::kmer::Kmer) -> bool,
+    mut visit: impl FnMut(KmerN<N>) -> bool,
 ) -> bool {
     if seq.len() < kmer_len {
         return true;
     }
-    let max_kmer = crate::kmer::Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
-    let mut kmer = crate::kmer::Kmer::from_chars(kmer_len, seq[..kmer_len].iter().copied());
+    let max_kmer = max_kmer_n::<N>(kmer_len);
+    let mut kmer = kmer_n_from_chars::<N>(&seq[..kmer_len]);
     if !visit(kmer) {
         return false;
     }
     for &nt in &seq[kmer_len..] {
-        kmer = ((kmer << 2) & max_kmer) + contig_nt_to_bin(nt);
+        kmer = kmer.shl(2).bitand(&max_kmer).add_u64(contig_nt_to_bin(nt));
         if !visit(kmer) {
             return false;
         }
@@ -1219,7 +1247,7 @@ pub(crate) const NODE_STATE_UNSET: u8 = 0;
 const NODE_STATE_VISITED: u8 = 1;
 pub(crate) const NODE_STATE_MULTI_CONTIG: u8 = 3;
 
-fn mark_sequence_multicontig(
+fn mark_sequence_multicontig_n<const N: usize>(
     seq: &[char],
     kmers: &KmerCount,
     kmer_len: usize,
@@ -1228,8 +1256,8 @@ fn mark_sequence_multicontig(
     if seq.len() < kmer_len {
         return;
     }
-    for_each_sequence_kmer(seq, kmer_len, |kmer| {
-        if let Some(idx) = kmer_index_in_graph(kmer, kmers, kmer_len) {
+    for_each_sequence_kmer_n::<N>(seq, kmer_len, |kmer| {
+        if let Some(idx) = kmer_index_in_graph_n(kmer, kmers, kmer_len) {
             if node_state[idx] == NODE_STATE_UNSET {
                 node_state[idx] = NODE_STATE_VISITED;
             } else {
@@ -1240,7 +1268,7 @@ fn mark_sequence_multicontig(
     });
 }
 
-fn collect_sequence_kmer_indices_partial(
+fn collect_sequence_kmer_indices_partial_n<const N: usize>(
     seq: &[char],
     kmers: &KmerCount,
     kmer_len: usize,
@@ -1249,8 +1277,8 @@ fn collect_sequence_kmer_indices_partial(
         return (Vec::new(), true);
     }
     let mut indices = Vec::new();
-    let all_valid = for_each_sequence_kmer(seq, kmer_len, |kmer| {
-        let Some(idx) = kmer_index_in_graph(kmer, kmers, kmer_len) else {
+    let all_valid = for_each_sequence_kmer_n::<N>(seq, kmer_len, |kmer| {
+        let Some(idx) = kmer_index_in_graph_n(kmer, kmers, kmer_len) else {
             return false;
         };
         indices.push(idx);
@@ -1686,6 +1714,16 @@ fn normalize_same_k_contig_for_marking(
     kmers: &KmerCount,
     kmer_len: usize,
 ) -> Option<ContigSequence> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        normalize_same_k_contig_for_marking_n::<N>(contig, kmers, kmer_len)
+    })
+}
+
+fn normalize_same_k_contig_for_marking_n<const N: usize>(
+    contig: &ContigSequence,
+    kmers: &KmerCount,
+    kmer_len: usize,
+) -> Option<ContigSequence> {
     let mut contig = contig.clone();
     trim_short_terminal_snps_for_same_k(&mut contig, kmer_len);
     remove_short_uniq_intervals_for_marking(&mut contig, kmer_len);
@@ -1726,7 +1764,8 @@ fn normalize_same_k_contig_for_marking(
                 let prefix: Vec<char> = seq.iter().take(kmer_len - 1).copied().collect();
                 seq.extend(prefix);
             }
-            let (_, all_valid) = collect_sequence_kmer_indices_partial(&seq, kmers, kmer_len);
+            let (_, all_valid) =
+                collect_sequence_kmer_indices_partial_n::<N>(&seq, kmers, kmer_len);
             variant_is_valid.push(all_valid);
         }
         if variant_is_valid.iter().any(|&ok| ok) && variant_is_valid.iter().any(|&ok| !ok) {
@@ -1749,6 +1788,16 @@ pub(crate) fn build_same_k_node_state(
     kmers: &KmerCount,
     kmer_len: usize,
 ) -> Vec<u8> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        build_same_k_node_state_n::<N>(contigs, kmers, kmer_len)
+    })
+}
+
+fn build_same_k_node_state_n<const N: usize>(
+    contigs: &[ContigSequence],
+    kmers: &KmerCount,
+    kmer_len: usize,
+) -> Vec<u8> {
     fn merge_node_states(global: &mut [u8], local: &[u8]) {
         for (dst, &src) in global.iter_mut().zip(local) {
             if src == NODE_STATE_UNSET {
@@ -1762,13 +1811,14 @@ pub(crate) fn build_same_k_node_state(
         }
     }
 
-    fn mark_one_contig(
+    fn mark_one_contig<const N: usize>(
         contig: &ContigSequence,
         kmers: &KmerCount,
         kmer_len: usize,
         node_state: &mut [u8],
     ) {
-        let Some(contig) = normalize_same_k_contig_for_marking(contig, kmers, kmer_len) else {
+        let Some(contig) = normalize_same_k_contig_for_marking_n::<N>(contig, kmers, kmer_len)
+        else {
             return;
         };
         let circular_ext = circular_first_last_extension(&contig, kmer_len);
@@ -1779,7 +1829,7 @@ pub(crate) fn build_same_k_node_state(
                 .as_ref()
                 .map(|(_, last, _)| last.as_slice())
                 .unwrap_or(&contig.chunk(last_chunk)[0]);
-            mark_sequence_multicontig(last_seq, kmers, kmer_len, node_state);
+            mark_sequence_multicontig_n::<N>(last_seq, kmers, kmer_len, node_state);
         }
 
         let mut i = last_chunk as i32 - 1;
@@ -1789,7 +1839,12 @@ pub(crate) fn build_same_k_node_state(
             let next = (i + 1) as usize;
 
             if contig.chunk_len_max(prev) >= kmer_len {
-                mark_sequence_multicontig(&contig.chunk(prev)[0], kmers, kmer_len, node_state);
+                mark_sequence_multicontig_n::<N>(
+                    &contig.chunk(prev)[0],
+                    kmers,
+                    kmer_len,
+                    node_state,
+                );
             }
 
             let left = (kmer_len - 1).min(contig.chunk_len_max(prev));
@@ -1821,7 +1876,7 @@ pub(crate) fn build_same_k_node_state(
                     seq.extend(prefix);
                 }
                 let (indices, all_valid) =
-                    collect_sequence_kmer_indices_partial(&seq, kmers, kmer_len);
+                    collect_sequence_kmer_indices_partial_n::<N>(&seq, kmers, kmer_len);
                 if all_valid {
                     valid_variant_kmers.push(indices);
                 } else {
@@ -1853,7 +1908,7 @@ pub(crate) fn build_same_k_node_state(
     if contigs.len() <= 1 {
         let mut node_state = vec![NODE_STATE_UNSET; kmers.size()];
         for contig in contigs {
-            mark_one_contig(contig, kmers, kmer_len, &mut node_state);
+            mark_one_contig::<N>(contig, kmers, kmer_len, &mut node_state);
         }
         return node_state;
     }
@@ -1866,7 +1921,7 @@ pub(crate) fn build_same_k_node_state(
         .map(|chunk| {
             let mut local = vec![NODE_STATE_UNSET; kmers.size()];
             for contig in chunk {
-                mark_one_contig(contig, kmers, kmer_len, &mut local);
+                mark_one_contig::<N>(contig, kmers, kmer_len, &mut local);
             }
             local
         })
@@ -1917,6 +1972,26 @@ fn connect_and_extend_contigs(
     output: &dyn RunOutput,
     precomputed_node_state: Option<Vec<u8>>,
 ) {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        connect_and_extend_contigs_n::<N>(
+            contigs,
+            kmers,
+            kmer_len,
+            params,
+            output,
+            precomputed_node_state,
+        )
+    });
+}
+
+fn connect_and_extend_contigs_n<const N: usize>(
+    contigs: &mut ContigSequenceList,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    params: &graph_digger::DiggerParams,
+    output: &dyn RunOutput,
+    precomputed_node_state: Option<Vec<u8>>,
+) {
     macro_rules! eprintln {
         ($($arg:tt)*) => {
             crate::output::err(output, format_args!($($arg)*))
@@ -1931,10 +2006,10 @@ fn connect_and_extend_contigs(
 
     let max_kmer = crate::kmer::Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
 
-    let good_node = |kmer: crate::kmer::Kmer| -> bool {
+    let good_node = |kmer: KmerN<N>| -> bool {
         let rc = kmer.revcomp(kmer_len);
         let canonical = if kmer < rc { kmer } else { rc };
-        let idx = kmers.find(&canonical);
+        let idx = kmers.find_n(&canonical);
         idx < kmers.size() && ((kmers.get_count(idx) & 0xFFFF_FFFF) as usize) >= params.low_count
     };
     let normalized_contigs: Vec<ContigSequence> = contigs
@@ -1950,11 +2025,11 @@ fn connect_and_extend_contigs(
         .iter()
         .map(|&state| state == NODE_STATE_MULTI_CONTIG)
         .collect();
-    let is_mult_contig = |kmer: crate::kmer::Kmer| -> bool {
-        kmer_index_in_graph(kmer, kmers, kmer_len).is_some_and(|idx| mult_contig[idx])
+    let is_mult_contig = |kmer: KmerN<N>| -> bool {
+        kmer_index_in_graph_n(kmer, kmers, kmer_len).is_some_and(|idx| mult_contig[idx])
     };
     let node_exists =
-        |kmer: crate::kmer::Kmer| -> bool { kmer_index_in_graph(kmer, kmers, kmer_len).is_some() };
+        |kmer: KmerN<N>| -> bool { kmer_index_in_graph_n(kmer, kmers, kmer_len).is_some() };
 
     // C++ carries graph-owned visited/multi state from SContig construction
     // into same-k extension. Use the same normalized node-state derivation
@@ -2004,7 +2079,8 @@ fn connect_and_extend_contigs(
             let last_kmer = parent
                 .back_kmer()
                 .expect("connect/extend parent has full right kmer");
-            if good_node_fn(last_kmer) && !is_mult_contig_fn(last_kmer) {
+            let last_kmer_n = KmerN::<N>::from_runtime(&last_kmer);
+            if good_node_fn(last_kmer_n) && !is_mult_contig_fn(last_kmer_n) {
                 let right_ext = graph_digger::extend_right_for_connect(
                     kmers,
                     &last_kmer,
@@ -2033,9 +2109,8 @@ fn connect_and_extend_contigs(
                         }
                         if !skip && right_ext.intrusion <= seq.len().saturating_sub(kmer_len) {
                             let clipped_start = seq.len() - right_ext.intrusion - kmer_len;
-                            let clipped = crate::kmer::Kmer::from_kmer_str(
-                                &seq[clipped_start..clipped_start + kmer_len],
-                            );
+                            let clipped =
+                                KmerN::<N>::from_kmer_str(&seq[clipped_start..clipped_start + kmer_len]);
                             if !node_exists_fn(clipped) {
                                 skip = true;
                             }
@@ -2081,7 +2156,8 @@ fn connect_and_extend_contigs(
                 .front_kmer()
                 .expect("connect/extend parent has full left kmer");
             let allowed_left_intrusion = parent.seq.chunk_len_max(0).saturating_sub(kmer_len);
-            if good_node_fn(first_kmer) && !is_mult_contig_fn(first_kmer) {
+            let first_kmer_n = KmerN::<N>::from_runtime(&first_kmer);
+            if good_node_fn(first_kmer_n) && !is_mult_contig_fn(first_kmer_n) {
                 let left_ext = graph_digger::extend_left_for_connect(
                     kmers,
                     &first_kmer,
@@ -2110,9 +2186,8 @@ fn connect_and_extend_contigs(
                             }
                         }
                         if !skip && left_ext.intrusion + kmer_len <= seq.len() {
-                            let clipped = crate::kmer::Kmer::from_kmer_str(
-                                &seq[left_ext.intrusion..left_ext.intrusion + kmer_len],
-                            );
+                            let clipped =
+                                KmerN::<N>::from_kmer_str(&seq[left_ext.intrusion..left_ext.intrusion + kmer_len]);
                             if !node_exists_fn(clipped) {
                                 skip = true;
                             }
@@ -2305,7 +2380,7 @@ fn connect_and_extend_contigs(
             num += 1;
         }
 
-        clip_connect_and_extend_flanks(&mut arena[start], kmers, kmer_len);
+        clip_connect_and_extend_flanks_n::<N>(&mut arena[start], kmers, kmer_len);
         if debug_connect_extend_enabled() {
             let seq_summary = arena[start].seq.primary_sequence();
             let prefix_len = seq_summary.len().min(30);
@@ -2477,7 +2552,7 @@ fn select_connect_and_extend_chain_starts(
     }
 }
 
-fn clip_connect_and_extend_flanks(
+fn clip_connect_and_extend_flanks_n<const N: usize>(
     contig: &mut crate::linked_contig::LinkedContig,
     kmers: &KmerCount,
     kmer_len: usize,
@@ -2489,6 +2564,7 @@ fn clip_connect_and_extend_flanks(
         let Some(front) = contig.front_kmer() else {
             break;
         };
+        let front = KmerN::<N>::from_runtime(&front);
         let canonical = {
             let rc = front.revcomp(kmer_len);
             if front < rc {
@@ -2497,7 +2573,7 @@ fn clip_connect_and_extend_flanks(
                 rc
             }
         };
-        let idx = kmers.find(&canonical);
+        let idx = kmers.find_n(&canonical);
         if idx >= kmers.size() {
             break;
         }
@@ -2520,6 +2596,7 @@ fn clip_connect_and_extend_flanks(
         let Some(back) = contig.back_kmer() else {
             break;
         };
+        let back = KmerN::<N>::from_runtime(&back);
         let canonical = {
             let rc = back.revcomp(kmer_len);
             if back < rc {
@@ -2528,7 +2605,7 @@ fn clip_connect_and_extend_flanks(
                 rc
             }
         };
-        let idx = kmers.find(&canonical);
+        let idx = kmers.find_n(&canonical);
         if idx >= kmers.size() {
             break;
         }
@@ -2545,18 +2622,18 @@ fn clip_connect_and_extend_flanks(
     }
 }
 
-fn unique_extension_base(
+fn unique_extension_base_n<const N: usize>(
     kmers: &KmerCount,
-    node: crate::kmer::Kmer,
+    node: KmerN<N>,
     kmer_len: usize,
+    max_kmer: &KmerN<N>,
     params: &graph_digger::DiggerParams,
 ) -> Option<char> {
-    let max_kmer = crate::kmer::Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
-    let successors = graph_digger::find_and_filter_successors(
+    let successors = graph_digger::find_and_filter_successors_n(
         kmers,
         &node,
         kmer_len,
-        &max_kmer,
+        max_kmer,
         params.fraction,
         params.low_count,
         params.jump,
@@ -2567,11 +2644,11 @@ fn unique_extension_base(
     }
     let next = successors[0].kmer;
     let back_node = next.revcomp(kmer_len);
-    let predecessors = graph_digger::find_and_filter_successors(
+    let predecessors = graph_digger::find_and_filter_successors_n(
         kmers,
         &back_node,
         kmer_len,
-        &max_kmer,
+        max_kmer,
         params.fraction,
         params.low_count,
         params.jump,
@@ -2583,15 +2660,15 @@ fn unique_extension_base(
     Some(crate::model::BIN2NT[successors[0].nt as usize])
 }
 
-fn contig_back_kmer(seq: &str, kmer_len: usize) -> Option<crate::kmer::Kmer> {
-    (seq.len() >= kmer_len).then(|| crate::kmer::Kmer::from_kmer_str(&seq[seq.len() - kmer_len..]))
+fn contig_back_kmer_n<const N: usize>(seq: &str, kmer_len: usize) -> Option<KmerN<N>> {
+    (seq.len() >= kmer_len).then(|| KmerN::<N>::from_kmer_str(&seq[seq.len() - kmer_len..]))
 }
 
-fn contig_front_kmer(seq: &str, kmer_len: usize) -> Option<crate::kmer::Kmer> {
-    (seq.len() >= kmer_len).then(|| crate::kmer::Kmer::from_kmer_str(&seq[..kmer_len]))
+fn contig_front_kmer_n<const N: usize>(seq: &str, kmer_len: usize) -> Option<KmerN<N>> {
+    (seq.len() >= kmer_len).then(|| KmerN::<N>::from_kmer_str(&seq[..kmer_len]))
 }
 
-fn seeded_overlap_side_connected(
+fn seeded_overlap_side_connected_n<const N: usize>(
     source: &ContigSequence,
     source_from_right: bool,
     target: &ContigSequence,
@@ -2599,6 +2676,7 @@ fn seeded_overlap_side_connected(
     overlap: usize,
     kmers: &KmerCount,
     kmer_len: usize,
+    max_kmer: &KmerN<N>,
     params: &graph_digger::DiggerParams,
 ) -> bool {
     let source_seq = source.primary_sequence();
@@ -2628,14 +2706,14 @@ fn seeded_overlap_side_connected(
     }
 
     let node = if source_from_right {
-        contig_back_kmer(&source_seq, kmer_len)
+        contig_back_kmer_n::<N>(&source_seq, kmer_len)
     } else {
-        contig_front_kmer(&source_seq, kmer_len).map(|kmer| kmer.revcomp(kmer_len))
+        contig_front_kmer_n::<N>(&source_seq, kmer_len).map(|kmer| kmer.revcomp(kmer_len))
     };
     let Some(node) = node else {
         return false;
     };
-    let Some(next_i) = unique_extension_base(kmers, node, kmer_len, params) else {
+    let Some(next_i) = unique_extension_base_n(kmers, node, kmer_len, max_kmer, params) else {
         return false;
     };
 
@@ -2659,28 +2737,33 @@ fn seeded_overlap_is_connected(
     kmer_len: usize,
     params: &graph_digger::DiggerParams,
 ) -> bool {
-    if !seeded_overlap_side_connected(
-        left,
-        true,
-        right,
-        right_is_rc,
-        overlap,
-        kmers,
-        kmer_len,
-        params,
-    ) {
-        return false;
-    }
-    seeded_overlap_side_connected(
-        right,
-        right_is_rc,
-        left,
-        true,
-        overlap,
-        kmers,
-        kmer_len,
-        params,
-    )
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
+        if !seeded_overlap_side_connected_n::<N>(
+            left,
+            true,
+            right,
+            right_is_rc,
+            overlap,
+            kmers,
+            kmer_len,
+            &max_kmer,
+            params,
+        ) {
+            return false;
+        }
+        seeded_overlap_side_connected_n::<N>(
+            right,
+            right_is_rc,
+            left,
+            true,
+            overlap,
+            kmers,
+            kmer_len,
+            &max_kmer,
+            params,
+        )
+    })
 }
 
 fn merge_overlapping_contigs_graph_aware(
@@ -2846,6 +2929,7 @@ fn merge_overlapping_contigs_seeded(
     merge_overlapping_contigs_graph_aware(contigs, kmers, min_overlap, params);
 }
 
+#[cfg(test)]
 fn collect_contig_orientation_kmers(
     contig: &ContigSequence,
     kmer_len: usize,
@@ -2939,7 +3023,89 @@ fn collect_contig_orientation_kmers(
     kmers
 }
 
+fn push_sequence_orientation_kmers_n<const N: usize>(
+    kmers: &mut Vec<(KmerN<N>, bool)>,
+    seq: &[char],
+    kmer_len: usize,
+) {
+    let mut rh = crate::read_holder::ReadHolder::new(false);
+    rh.push_back_chars(seq);
+    let mut ki = rh.kmer_iter(kmer_len);
+    while !ki.at_end() {
+        let kmer = ki.get_n::<N>();
+        let rkmer = kmer.revcomp(kmer_len);
+        let (canonical, is_reverse) = if rkmer < kmer {
+            (rkmer, true)
+        } else {
+            (kmer, false)
+        };
+        kmers.push((canonical, is_reverse));
+        ki.advance();
+    }
+}
+
+fn collect_contig_orientation_kmers_n<const N: usize>(
+    contig: &ContigSequence,
+    kmer_len: usize,
+) -> Vec<(KmerN<N>, bool)> {
+    if contig.len_min() < kmer_len || contig.is_empty() {
+        return Vec::new();
+    }
+
+    let mut kmers = Vec::new();
+    let last = contig.len() - 1;
+    let mut i = last as i32;
+    while i >= 0 {
+        if i as usize == last {
+            if contig.chunk_len_max(last) >= kmer_len {
+                push_sequence_orientation_kmers_n(&mut kmers, &contig.chunk(last)[0], kmer_len);
+            }
+            i -= 1;
+            continue;
+        }
+
+        let uniq_idx = (i - 1) as usize;
+        let var_idx = i as usize;
+        let next_idx = (i + 1) as usize;
+
+        if contig.chunk_len_max(uniq_idx) >= kmer_len {
+            push_sequence_orientation_kmers_n(&mut kmers, &contig.chunk(uniq_idx)[0], kmer_len);
+        }
+
+        for variant in contig.chunk(var_idx) {
+            let left = if contig.chunk_len_max(uniq_idx) >= kmer_len - 1 {
+                &contig.chunk(uniq_idx)[0][contig.chunk_len_max(uniq_idx) - (kmer_len - 1)..]
+            } else {
+                &contig.chunk(uniq_idx)[0][..]
+            };
+            let right_take = (kmer_len - 1).min(contig.chunk_len_max(next_idx));
+            let right = &contig.chunk(next_idx)[0][..right_take];
+            let mut seq = Vec::with_capacity(left.len() + variant.len() + right.len());
+            seq.extend_from_slice(left);
+            seq.extend_from_slice(variant);
+            seq.extend_from_slice(right);
+            if seq.len() < kmer_len {
+                continue;
+            }
+            push_sequence_orientation_kmers_n(&mut kmers, &seq, kmer_len);
+        }
+
+        i -= 2;
+    }
+
+    kmers
+}
+
 fn stabilize_contig_directions(contigs: &mut ContigSequenceList, kmer_len: usize) {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        stabilize_contig_directions_n::<N>(contigs, kmer_len)
+    });
+}
+
+fn stabilize_contig_directions_n<const N: usize>(
+    contigs: &mut ContigSequenceList,
+    kmer_len: usize,
+) {
     use rayon::prelude::*;
     // Mirror C++ `StabilizeContigJob` (graphdigger.hpp:3552): each contig
     // independently runs `SelectMinDirection`. C++ uses atomic-claim
@@ -2950,15 +3116,15 @@ fn stabilize_contig_directions(contigs: &mut ContigSequenceList, kmer_len: usize
             return;
         }
 
-        let mut kmers: KmerHashMap<(u32, bool)> = KmerHashMap::default();
-        for (canonical, is_reverse) in collect_contig_orientation_kmers(contig, kmer_len) {
+        let mut kmers: KmerNHashMap<N, (u32, bool)> = KmerNHashMap::default();
+        for (canonical, is_reverse) in collect_contig_orientation_kmers_n(contig, kmer_len) {
             kmers
                 .entry(canonical)
                 .and_modify(|entry| entry.0 += 1)
                 .or_insert((1, is_reverse));
         }
 
-        let mut min_unique: Option<(crate::kmer::Kmer, bool)> = None;
+        let mut min_unique: Option<(KmerN<N>, bool)> = None;
         for (kmer, (count, is_reverse)) in kmers {
             if count != 1 {
                 continue;
@@ -3182,6 +3348,45 @@ mod tests {
     }
 
     #[test]
+    fn test_build_same_k_node_state_precision_two_marks_variant_path_kmers() {
+        let kmer_len = 33;
+        let left_flank = "ACGTACGTACGTACGTACGTACGTACGTACGTA";
+        let right_flank = "TGCATGCATGCATGCATGCATGCATGCATGCAT";
+        let c_path = format!("{left_flank}C{right_flank}");
+        let g_path = format!("{left_flank}G{right_flank}");
+
+        let mut left = crate::read_holder::ReadHolder::new(false);
+        left.push_back_str(&c_path);
+        left.push_back_str(&g_path);
+        let reads = vec![[left, crate::read_holder::ReadHolder::new(false)]];
+        let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, kmer_len, 1, 32);
+        crate::sorted_counter::get_branches(&mut kmers, kmer_len);
+        kmers.build_hash_index();
+
+        let mut contig = ContigSequence::new();
+        contig.chunks = vec![
+            vec![left_flank.chars().collect()],
+            vec![vec!['C'], vec!['G']],
+            vec![right_flank.chars().collect()],
+        ];
+        let state = build_same_k_node_state(&vec![contig], &kmers, kmer_len);
+
+        let (g_indices, all_valid) = collect_sequence_kmer_indices_partial_n::<2>(
+            &g_path.chars().collect::<Vec<_>>(),
+            &kmers,
+            kmer_len,
+        );
+        assert!(all_valid, "precision-2 variant path should exist in graph");
+        assert!(
+            g_indices
+                .iter()
+                .copied()
+                .any(|idx| state[idx] != NODE_STATE_UNSET),
+            "precision-2 variant-path kmer should be marked in same-k node state"
+        );
+    }
+
+    #[test]
     fn test_mark_previous_contigs_uses_variant_paths() {
         let mut left = crate::read_holder::ReadHolder::new(false);
         left.push_back_str("AAACTTT");
@@ -3202,6 +3407,27 @@ mod tests {
         let g_path = Kmer::from_kmer_str("AAG");
         let g_idx = kmer_index_in_graph(g_path, &kmers, 3).expect("AAG should exist in graph");
         assert_ne!(visited[g_idx], NODE_STATE_UNSET);
+    }
+
+    #[test]
+    fn test_mark_previous_contigs_precision_two_marks_multicontig_revisit() {
+        let kmer_len = 33;
+        let sequence = "ACGTACGTACGTACGTACGTACGTACGTACGTACGT";
+        let mut left = crate::read_holder::ReadHolder::new(false);
+        left.push_back_str(sequence);
+        let reads = vec![[left, crate::read_holder::ReadHolder::new(false)]];
+        let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, kmer_len, 1, 32);
+        crate::sorted_counter::get_branches(&mut kmers, kmer_len);
+        kmers.build_hash_index();
+
+        let mut contig = ContigSequence::new();
+        contig.insert_new_chunk_with(sequence.chars().collect());
+        let state = mark_previous_contigs(&vec![contig.clone(), contig], &kmers, kmer_len);
+
+        assert!(
+            state.contains(&NODE_STATE_MULTI_CONTIG),
+            "precision-2 revisit should promote shared nodes to multi-contig"
+        );
     }
 
     #[test]
@@ -3231,6 +3457,36 @@ mod tests {
     }
 
     #[test]
+    fn test_collect_sequence_kmer_indices_partial_precision_two_stops_on_missing_node() {
+        let kmer_len = 33;
+        let present = "ACGTACGTACGTACGTACGTACGTACGTACGTA";
+        let missing_suffix = "C";
+        let sequence = format!("{present}{missing_suffix}");
+        let mut kmers = KmerCount::new(kmer_len);
+        let canonical = {
+            let kmer = KmerN::<2>::from_kmer_str(present);
+            let rkmer = kmer.revcomp(kmer_len);
+            if kmer < rkmer {
+                kmer
+            } else {
+                rkmer
+            }
+        };
+        kmers.push_back(&canonical.into_runtime(kmer_len), 1);
+        kmers.sort_and_uniq(0);
+        kmers.build_hash_index();
+
+        let (indices, all_valid) = collect_sequence_kmer_indices_partial_n::<2>(
+            &sequence.chars().collect::<Vec<_>>(),
+            &kmers,
+            kmer_len,
+        );
+
+        assert!(!all_valid);
+        assert_eq!(indices.len(), 1);
+    }
+
+    #[test]
     fn test_stabilize_contig_directions_uses_variant_context() {
         let mut contig = ContigSequence::new();
         contig.chunks = vec![
@@ -3243,7 +3499,7 @@ mod tests {
         stabilize_contig_directions(&mut contigs, 3);
 
         let orientation_kmers = collect_contig_orientation_kmers(&contigs[0], 3);
-        let mut counts: KmerHashMap<(u32, bool)> = KmerHashMap::default();
+        let mut counts: crate::kmer::KmerHashMap<(u32, bool)> = crate::kmer::KmerHashMap::default();
         for (kmer, is_reverse) in orientation_kmers {
             counts
                 .entry(kmer)
@@ -3359,6 +3615,36 @@ mod tests {
 
         assert!(!seeded_overlap_is_connected(
             &left, &right, 3, true, &kmers, 3, &params
+        ));
+    }
+
+    #[test]
+    fn test_seeded_overlap_precision_two_uses_compact_unique_extension() {
+        let kmer_len = 33;
+        let seq = format!("{}CG", "A".repeat(kmer_len));
+        let mut left_reads = crate::read_holder::ReadHolder::new(false);
+        left_reads.push_back_str(&seq);
+        let reads = vec![[left_reads, crate::read_holder::ReadHolder::new(false)]];
+        let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, kmer_len, 1, 32);
+        crate::sorted_counter::get_branches(&mut kmers, kmer_len);
+        kmers.build_hash_index();
+
+        let mut left = ContigSequence::new();
+        left.insert_new_chunk_with(seq[..kmer_len + 1].chars().collect());
+        let mut right = ContigSequence::new();
+        right.insert_new_chunk_with(seq[1..].chars().collect());
+
+        let params = DiggerParams {
+            fraction: 0.1,
+            jump: 150,
+            hist_min: 0,
+            low_count: 1,
+            allow_snps: false,
+            is_stranded: true,
+        };
+
+        assert!(seeded_overlap_is_connected(
+            &left, &right, kmer_len, false, &kmers, kmer_len, &params
         ));
     }
 

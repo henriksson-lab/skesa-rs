@@ -62,6 +62,37 @@ impl<const N: usize> Default for LargeInt<N> {
 }
 
 impl<const N: usize> LargeInt<N> {
+    #[inline]
+    fn revcomp64_word(x: u64, size_kmer: usize) -> u64 {
+        if size_kmer == 0 {
+            return 0;
+        }
+
+        let mut res = x;
+        res = ((res >> 2) & 0x3333333333333333) | ((res & 0x3333333333333333) << 2);
+        res = ((res >> 4) & 0x0F0F0F0F0F0F0F0F) | ((res & 0x0F0F0F0F0F0F0F0F) << 4);
+        res = ((res >> 8) & 0x00FF00FF00FF00FF) | ((res & 0x00FF00FF00FF00FF) << 8);
+        res = ((res >> 16) & 0x0000FFFF0000FFFF) | ((res & 0x0000FFFF0000FFFF) << 16);
+        res = ((res >> 32) & 0x00000000FFFFFFFF) | ((res & 0x00000000FFFFFFFF) << 32);
+        res ^= 0xAAAAAAAAAAAAAAAA;
+        res >> (2 * (32 - size_kmer))
+    }
+
+    #[inline]
+    fn from_u128_for_precision_two(value: u128) -> Self {
+        debug_assert_eq!(N, 2);
+        let mut result = Self::default();
+        result.value[0] = value as u64;
+        result.value[1] = (value >> 64) as u64;
+        result
+    }
+
+    #[inline]
+    fn as_u128_for_precision_two(&self) -> u128 {
+        debug_assert_eq!(N, 2);
+        (self.value[0] as u128) | ((self.value[1] as u128) << 64)
+    }
+
     pub fn new(val: u64) -> Self {
         let mut v = [0u64; N];
         v[0] = val;
@@ -118,6 +149,10 @@ impl<const N: usize> LargeInt<N> {
 
     /// Access the i-th nucleotide (2-bit value at position idx)
     pub fn nucleotide_at(&self, idx: usize) -> u8 {
+        if N == 2 {
+            return ((self.as_u128_for_precision_two() >> (2 * idx)) & 3) as u8;
+        }
+
         let cell = idx / 32;
         let shift = (2 * idx) % 64;
         ((self.value[cell] >> shift) & 3) as u8
@@ -125,6 +160,10 @@ impl<const N: usize> LargeInt<N> {
 
     /// Access a codon (6-bit value = 3 nucleotides starting at idx)
     pub fn codon(&self, idx: usize) -> u8 {
+        if N == 2 {
+            return ((self.as_u128_for_precision_two() >> (2 * idx)) & 63) as u8;
+        }
+
         let cell = idx / 32;
         let shift = (2 * idx) % 64;
         let mut val = (self.value[cell] >> shift) as u8;
@@ -147,6 +186,8 @@ impl<const N: usize> LargeInt<N> {
     pub fn oahash(&self) -> u64 {
         if N == 1 {
             oahash64(self.value[0])
+        } else if N == 2 {
+            oahash64(self.value[1]) ^ oahash64(self.value[0])
         } else {
             let mut result = 0u64;
             let mut intermediate = *self;
@@ -162,15 +203,23 @@ impl<const N: usize> LargeInt<N> {
     pub fn revcomp(&self, kmer_size: usize) -> Self {
         if N == 1 {
             // Specialized for single-word case (matches LargeInt<1>::revcomp64)
-            let mut res = self.value[0];
-            res = ((res >> 2) & 0x3333333333333333) | ((res & 0x3333333333333333) << 2);
-            res = ((res >> 4) & 0x0F0F0F0F0F0F0F0F) | ((res & 0x0F0F0F0F0F0F0F0F) << 4);
-            res = ((res >> 8) & 0x00FF00FF00FF00FF) | ((res & 0x00FF00FF00FF00FF) << 8);
-            res = ((res >> 16) & 0x0000FFFF0000FFFF) | ((res & 0x0000FFFF0000FFFF) << 16);
-            res = ((res >> 32) & 0x00000000FFFFFFFF) | ((res & 0x00000000FFFFFFFF) << 32);
-            res ^= 0xAAAAAAAAAAAAAAAA;
-            res >>= 2 * (32 - kmer_size);
-            Self::new(res)
+            Self::new(Self::revcomp64_word(self.value[0], kmer_size))
+        } else if N == 2 {
+            let x = self.as_u128_for_precision_two();
+            let high_nucl = (x >> 64) as u64;
+            let nb_high_nucl = if kmer_size > 32 { kmer_size - 32 } else { 0 };
+            let mut revcomp_high_nucl = Self::revcomp64_word(high_nucl, nb_high_nucl) as u128;
+            if kmer_size <= 32 {
+                revcomp_high_nucl = 0;
+            }
+
+            let low_nucl = x as u64;
+            let nb_low_nucl = if kmer_size > 32 { 32 } else { kmer_size };
+            let revcomp_low_nucl = Self::revcomp64_word(low_nucl, nb_low_nucl) as u128;
+
+            Self::from_u128_for_precision_two(
+                (revcomp_low_nucl << (2 * nb_high_nucl)) + revcomp_high_nucl,
+            )
         } else {
             // Generic case using byte-level reversal (matches generic LargeInt<precision> revcomp)
             // Convert value array to flat byte array
@@ -198,6 +247,13 @@ impl<const N: usize> LargeInt<N> {
     // Arithmetic operations matching C++ LargeInt
 
     pub fn add(&self, other: &Self) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two()
+                    .wrapping_add(other.as_u128_for_precision_two()),
+            );
+        }
+
         let mut result = Self::default();
         let mut carry = 0u64;
         for i in 0..N {
@@ -210,6 +266,13 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn sub(&self, other: &Self) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two()
+                    .wrapping_sub(other.as_u128_for_precision_two()),
+            );
+        }
+
         let mut result = Self::default();
         let mut carry = 0u64;
         for i in 0..N {
@@ -221,7 +284,33 @@ impl<const N: usize> LargeInt<N> {
         result
     }
 
+    pub fn mul_i32(&self, coeff: i32) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two().wrapping_mul(coeff as u128),
+            );
+        }
+
+        let mut result = Self::default();
+        let coeff = coeff as u128;
+        let mut carry = 0u128;
+        for i in 0..N {
+            let product = (self.value[i] as u128)
+                .wrapping_mul(coeff)
+                .wrapping_add(carry);
+            result.value[i] = product as u64;
+            carry = product >> 64;
+        }
+        result
+    }
+
     pub fn bitor(&self, other: &Self) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two() | other.as_u128_for_precision_two(),
+            );
+        }
+
         let mut result = Self::default();
         for i in 0..N {
             result.value[i] = self.value[i] | other.value[i];
@@ -230,6 +319,12 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn bitand(&self, other: &Self) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two() & other.as_u128_for_precision_two(),
+            );
+        }
+
         let mut result = Self::default();
         for i in 0..N {
             result.value[i] = self.value[i] & other.value[i];
@@ -238,12 +333,24 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn bitand_char(&self, other: u8) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two() & other as u128,
+            );
+        }
+
         let mut result = Self::default();
         result.value[0] = self.value[0] & (other as u64);
         result
     }
 
     pub fn bitxor(&self, other: &Self) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two() ^ other.as_u128_for_precision_two(),
+            );
+        }
+
         let mut result = Self::default();
         for i in 0..N {
             result.value[i] = self.value[i] ^ other.value[i];
@@ -252,6 +359,10 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn bitnot(&self) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(!self.as_u128_for_precision_two());
+        }
+
         let mut result = Self::default();
         for i in 0..N {
             result.value[i] = !self.value[i];
@@ -260,6 +371,14 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn shl(&self, coeff: usize) -> Self {
+        if N == 2 {
+            return if coeff >= 128 {
+                Self::default()
+            } else {
+                Self::from_u128_for_precision_two(self.as_u128_for_precision_two() << coeff)
+            };
+        }
+
         let mut result = Self::new(0);
         let large_shift = coeff / 64;
         let small_shift = coeff % 64;
@@ -279,6 +398,14 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn shr(&self, coeff: usize) -> Self {
+        if N == 2 {
+            return if coeff >= 128 {
+                Self::default()
+            } else {
+                Self::from_u128_for_precision_two(self.as_u128_for_precision_two() >> coeff)
+            };
+        }
+
         let mut result = Self::new(0);
         let large_shift = coeff / 64;
         let small_shift = coeff % 64;
@@ -300,6 +427,12 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn div_u32(&self, divisor: u32) -> Self {
+        if N == 2 {
+            return Self::from_u128_for_precision_two(
+                self.as_u128_for_precision_two() / divisor as u128,
+            );
+        }
+
         let mut result = Self::default();
         let mask32: u64 = 0xFFFFFFFF;
         let mut r: u64 = 0;
@@ -314,6 +447,10 @@ impl<const N: usize> LargeInt<N> {
     }
 
     pub fn mod_u32(&self, divisor: u32) -> u32 {
+        if N == 2 {
+            return (self.as_u128_for_precision_two() % divisor as u128) as u32;
+        }
+
         let mask32: u64 = 0xFFFFFFFF;
         let mut r: u64 = 0;
         for i in (0..N).rev() {
@@ -323,6 +460,25 @@ impl<const N: usize> LargeInt<N> {
             }
         }
         r as u32
+    }
+
+    pub fn polynom<F>(data: &[u8], mut fct: F) -> Self
+    where
+        F: FnMut(u8) -> u64,
+    {
+        if N == 2 {
+            let mut res = 0u128;
+            for &base in data {
+                res = res.wrapping_mul(4).wrapping_add(fct(base) as u128);
+            }
+            return Self::from_u128_for_precision_two(res);
+        }
+
+        let mut res = Self::new(0);
+        for &base in data {
+            res = res.mul_i32(4) + Self::new(fct(base));
+        }
+        res
     }
 
     /// Get raw pointer to value array (for binary I/O compatibility)
@@ -348,6 +504,13 @@ impl<const N: usize> std::ops::Sub for LargeInt<N> {
     type Output = Self;
     fn sub(self, other: Self) -> Self {
         LargeInt::sub(&self, &other)
+    }
+}
+
+impl<const N: usize> std::ops::Mul<i32> for LargeInt<N> {
+    type Output = Self;
+    fn mul(self, coeff: i32) -> Self {
+        self.mul_i32(coeff)
     }
 }
 
@@ -401,9 +564,7 @@ impl<const N: usize> std::ops::AddAssign for LargeInt<N> {
 
 impl<const N: usize> std::ops::BitXorAssign for LargeInt<N> {
     fn bitxor_assign(&mut self, other: Self) {
-        for i in 0..N {
-            self.value[i] ^= other.value[i];
-        }
+        *self = LargeInt::bitxor(self, &other);
     }
 }
 
@@ -451,6 +612,12 @@ impl<const N: usize> PartialOrd for LargeInt<N> {
 
 impl<const N: usize> Ord for LargeInt<N> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if N == 2 {
+            return self
+                .as_u128_for_precision_two()
+                .cmp(&other.as_u128_for_precision_two());
+        }
+
         for i in (0..N).rev() {
             match self.value[i].cmp(&other.value[i]) {
                 std::cmp::Ordering::Equal => continue,
@@ -563,6 +730,148 @@ mod tests {
         assert_eq!(back.value[1], 0);
     }
 
+    fn large_int_2_from_u128(value: u128) -> LargeInt<2> {
+        LargeInt {
+            value: [value as u64, (value >> 64) as u64],
+        }
+    }
+
+    fn large_int_2_to_u128(value: LargeInt<2>) -> u128 {
+        (value.value[0] as u128) | ((value.value[1] as u128) << 64)
+    }
+
+    #[test]
+    fn test_large_int_2_u128_arithmetic_and_bit_ops_match_cpp_specialization() {
+        let cases = [
+            0,
+            1,
+            u64::MAX as u128,
+            1_u128 << 64,
+            (1_u128 << 127),
+            u128::MAX,
+            0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210,
+        ];
+
+        for &a in &cases {
+            for &b in &cases {
+                let left = large_int_2_from_u128(a);
+                let right = large_int_2_from_u128(b);
+                assert_eq!(large_int_2_to_u128(left + right), a.wrapping_add(b));
+                assert_eq!(large_int_2_to_u128(left - right), a.wrapping_sub(b));
+                assert_eq!(large_int_2_to_u128(left | right), a | b);
+                assert_eq!(large_int_2_to_u128(left & right), a & b);
+                assert_eq!(large_int_2_to_u128(left ^ right), a ^ b);
+                assert_eq!(left.cmp(&right), a.cmp(&b));
+            }
+            let value = large_int_2_from_u128(a);
+            assert_eq!(large_int_2_to_u128(!value), !a);
+            assert_eq!(large_int_2_to_u128(value.bitand_char(0b11)), a & 0b11);
+        }
+    }
+
+    #[test]
+    fn test_large_int_2_u128_shifts_match_cpp_specialization() {
+        let value = large_int_2_from_u128(0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210);
+        for shift in [0, 1, 2, 31, 32, 63, 64, 65, 126, 127] {
+            assert_eq!(
+                large_int_2_to_u128(value << shift),
+                large_int_2_to_u128(value).wrapping_shl(shift as u32)
+            );
+            assert_eq!(
+                large_int_2_to_u128(value >> shift),
+                large_int_2_to_u128(value) >> shift
+            );
+        }
+    }
+
+    #[test]
+    fn test_large_int_2_u128_div_mod_match_cpp_specialization() {
+        let values = [
+            0,
+            1,
+            u64::MAX as u128,
+            1_u128 << 64,
+            u128::MAX,
+            0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF,
+        ];
+        for value in values {
+            let large = large_int_2_from_u128(value);
+            for divisor in [3, 4, 7, 31, u32::MAX] {
+                assert_eq!(
+                    large_int_2_to_u128(large.div_u32(divisor)),
+                    value / divisor as u128
+                );
+                assert_eq!(large.mod_u32(divisor), (value % divisor as u128) as u32);
+            }
+        }
+    }
+
+    #[test]
+    fn test_large_int_2_u128_mul_assign_and_polynom_match_cpp_specialization() {
+        let values = [
+            0,
+            1,
+            u64::MAX as u128,
+            1_u128 << 64,
+            u128::MAX,
+            0xFEDC_BA98_7654_3210_0123_4567_89AB_CDEF,
+        ];
+        for value in values {
+            let large = large_int_2_from_u128(value);
+            for coeff in [0, 1, 2, 4, 7, 31] {
+                assert_eq!(
+                    large_int_2_to_u128(large * coeff),
+                    value.wrapping_mul(coeff as u128)
+                );
+            }
+        }
+
+        let mut assigned = large_int_2_from_u128(0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210);
+        let other = large_int_2_from_u128(0xFFFF_0000_FFFF_0000_0000_FFFF_0000_FFFF);
+        assigned ^= other;
+        assert_eq!(
+            large_int_2_to_u128(assigned),
+            0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128
+                ^ 0xFFFF_0000_FFFF_0000_0000_FFFF_0000_FFFFu128
+        );
+
+        let data = b"ACTGN";
+        let encoded = LargeInt::<2>::polynom(data, |base| nt_byte_to_bin(base));
+        let mut expected = 0u128;
+        for &base in data {
+            expected = expected
+                .wrapping_mul(4)
+                .wrapping_add(nt_byte_to_bin(base) as u128);
+        }
+        assert_eq!(large_int_2_to_u128(encoded), expected);
+    }
+
+    #[test]
+    fn test_large_int_generic_polynom_matches_shift_add() {
+        let data = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTA";
+        let encoded = LargeInt::<16>::polynom(data, |base| nt_byte_to_bin(base));
+        assert_eq!(
+            encoded.to_kmer_string(data.len()),
+            "ACGTACGTACGTACGTACGTACGTACGTACGTACGTA"
+        );
+    }
+
+    #[test]
+    fn test_large_int_2_u128_nucleotide_codon_and_hash_match_cpp_specialization() {
+        let value = large_int_2_from_u128(0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210);
+        let raw = large_int_2_to_u128(value);
+        for idx in [30, 31, 32, 33, 63] {
+            assert_eq!(value.nucleotide_at(idx), ((raw >> (2 * idx)) & 3) as u8);
+        }
+        for idx in [29, 30, 31] {
+            assert_eq!(value.codon(idx), ((raw >> (2 * idx)) & 63) as u8);
+        }
+        assert_eq!(
+            value.oahash(),
+            oahash64(value.value[1]) ^ oahash64(value.value[0])
+        );
+    }
+
     #[test]
     fn test_revcomp_single() {
         // "ACG" = A(0) C(1) G(3) = 0b00_01_11 = 7
@@ -630,6 +939,35 @@ mod tests {
         let rc = x.revcomp(35);
         let rc2 = rc.revcomp(35);
         assert_eq!(rc2.to_kmer_string(35), kmer);
+    }
+
+    #[test]
+    fn test_large_int_2_revcomp_matches_exact_strings_across_word_boundary() {
+        fn revcomp_string(seq: &str) -> String {
+            seq.chars()
+                .rev()
+                .map(|base| match base {
+                    'A' => 'T',
+                    'C' => 'G',
+                    'T' => 'A',
+                    'G' => 'C',
+                    _ => unreachable!(),
+                })
+                .collect()
+        }
+
+        let kmers = [
+            "ACGTACGTACGTACGTACGTACGTACGTACGTA",
+            "GACGTACGTACGTACGTACGTACGTACGTACGTA",
+            "TACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC",
+            "GACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACA",
+        ];
+        for kmer in kmers {
+            let value: LargeInt<2> = LargeInt::from_kmer(kmer);
+            let rc = value.revcomp(kmer.len());
+            assert_eq!(rc.to_kmer_string(kmer.len()), revcomp_string(kmer));
+            assert_eq!(rc.revcomp(kmer.len()).to_kmer_string(kmer.len()), kmer);
+        }
     }
 
     // Property-based tests

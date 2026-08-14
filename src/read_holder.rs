@@ -7,7 +7,7 @@
 /// compatibility — the kmer_iterator reads consecutive bits without reversal.
 ///
 /// Encoding: A=0, C=1, T=2, G=3 (matching LargeInt's bin2NT)
-use crate::kmer::{Kmer, MAX_PREC};
+use crate::kmer::{Kmer, KmerN, MAX_PREC};
 
 const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
 
@@ -387,6 +387,25 @@ impl<'a> KmerIterator<'a> {
         kmer
     }
 
+    /// Extract the current k-mer into precision-specific storage.
+    pub(crate) fn get_n<const N: usize>(&self) -> KmerN<N> {
+        if N == 1 {
+            return KmerN::from_words(&[self.get_val_p1()]);
+        }
+        let kmer_len = self.kmer_len as usize;
+        let num_words = (2 * kmer_len).div_ceil(64);
+        debug_assert_eq!(num_words, N);
+        let mut buf = [0u64; N];
+        self.holder.copy_bits(
+            self.position,
+            self.position + 2 * kmer_len,
+            &mut buf[..num_words],
+            0,
+            num_words,
+        );
+        KmerN::from_words(&buf)
+    }
+
     /// Fast extraction of single-word k-mer value (kmer_len <= 32).
     /// Extracts bits directly from storage without heap allocation.
     #[inline]
@@ -479,6 +498,11 @@ impl<'a> StringIterator<'a> {
     /// Get read length
     pub fn read_len(&self) -> usize {
         self.holder.read_length[self.read] as usize
+    }
+
+    /// Current read index inside the holder.
+    pub(crate) fn read_index(&self) -> usize {
+        self.read
     }
 
     /// Advance to next read

@@ -46,6 +46,170 @@ pub fn kmer_hash_map_with_capacity<V>(capacity: usize) -> KmerHashMap<V> {
     HashMap::with_capacity_and_hasher(capacity, KmerBuildHasher::default())
 }
 
+/// Const-generic k-mer key matching SKESA's precision-specialized
+/// `LargeInt<precision>` storage.
+///
+/// Use this in hot internal containers when the precision has been dispatched
+/// once from the runtime k-mer length. It avoids the max-variant size of the
+/// runtime `Kmer` enum while retaining the same LargeInt operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KmerN<const N: usize>(pub LargeInt<N>);
+
+impl<const N: usize> KmerN<N> {
+    pub fn zero() -> Self {
+        Self(LargeInt::new(0))
+    }
+
+    pub fn from_kmer_str(kmer: &str) -> Self {
+        debug_assert_eq!(precision_for_kmer(kmer.len()), N);
+        Self(LargeInt::from_kmer(kmer))
+    }
+
+    pub fn from_ascii_bytes(kmer: &[u8]) -> Self {
+        debug_assert_eq!(precision_for_kmer(kmer.len()), N);
+        Self(LargeInt::from_ascii_bytes(kmer))
+    }
+
+    pub fn from_words(words: &[u64]) -> Self {
+        let mut key = LargeInt::new(0);
+        let n = words.len().min(N);
+        key.value[..n].copy_from_slice(&words[..n]);
+        Self(key)
+    }
+
+    pub fn from_runtime(kmer: &Kmer) -> Self {
+        debug_assert_eq!(kmer.get_size() / 64, N);
+        Self::from_words(kmer.as_words())
+    }
+
+    pub fn into_runtime(self, kmer_len: usize) -> Kmer {
+        debug_assert_eq!(precision_for_kmer(kmer_len), N);
+        let mut kmer = Kmer::zero(kmer_len);
+        kmer.copy_words_from(&self.0.value);
+        kmer
+    }
+
+    pub fn as_words(&self) -> &[u64; N] {
+        &self.0.value
+    }
+
+    pub fn get_val(&self) -> u64 {
+        self.0.get_val()
+    }
+
+    pub fn to_kmer_string(&self, kmer_len: usize) -> String {
+        self.0.to_kmer_string(kmer_len)
+    }
+
+    pub fn oahash(&self) -> u64 {
+        self.0.oahash()
+    }
+
+    pub fn revcomp(&self, kmer_len: usize) -> Self {
+        Self(self.0.revcomp(kmer_len))
+    }
+
+    pub fn shl(&self, coeff: usize) -> Self {
+        Self(self.0.shl(coeff))
+    }
+
+    pub fn add_u64(&self, value: u64) -> Self {
+        Self(LargeInt::add(&self.0, &LargeInt::new(value)))
+    }
+
+    pub fn bitand(&self, other: &Self) -> Self {
+        Self(self.0.bitand(&other.0))
+    }
+
+    pub fn nucleotide_at(&self, idx: usize) -> u8 {
+        self.0.nucleotide_at(idx)
+    }
+
+    pub fn codon(&self, idx: usize) -> u8 {
+        self.0.codon(idx)
+    }
+}
+
+pub type KmerNBuildHasher = BuildHasherDefault<KmerOaHasher>;
+pub type KmerNHashMap<const N: usize, V> = HashMap<KmerN<N>, V, KmerNBuildHasher>;
+
+pub fn kmer_n_hash_map_with_capacity<const N: usize, V>(capacity: usize) -> KmerNHashMap<N, V> {
+    HashMap::with_capacity_and_hasher(capacity, KmerNBuildHasher::default())
+}
+
+#[macro_export]
+macro_rules! dispatch_kmer_precision {
+    ($kmer_len:expr, |$n:ident| $body:block) => {{
+        match $crate::kmer::precision_for_kmer($kmer_len) {
+            1 => {
+                const $n: usize = 1;
+                $body
+            }
+            2 => {
+                const $n: usize = 2;
+                $body
+            }
+            3 => {
+                const $n: usize = 3;
+                $body
+            }
+            4 => {
+                const $n: usize = 4;
+                $body
+            }
+            5 => {
+                const $n: usize = 5;
+                $body
+            }
+            6 => {
+                const $n: usize = 6;
+                $body
+            }
+            7 => {
+                const $n: usize = 7;
+                $body
+            }
+            8 => {
+                const $n: usize = 8;
+                $body
+            }
+            9 => {
+                const $n: usize = 9;
+                $body
+            }
+            10 => {
+                const $n: usize = 10;
+                $body
+            }
+            11 => {
+                const $n: usize = 11;
+                $body
+            }
+            12 => {
+                const $n: usize = 12;
+                $body
+            }
+            13 => {
+                const $n: usize = 13;
+                $body
+            }
+            14 => {
+                const $n: usize = 14;
+                $body
+            }
+            15 => {
+                const $n: usize = 15;
+                $body
+            }
+            16 => {
+                const $n: usize = 16;
+                $body
+            }
+            precision => panic!("unsupported kmer precision {}", precision),
+        }
+    }};
+}
+
 /// Compute the precision (number of u64 words) needed for a k-mer of given length.
 ///
 /// # Example
@@ -505,6 +669,24 @@ mod tests {
         let mut map: KmerHashMap<usize> = KmerHashMap::default();
         map.insert(k, 7);
         assert_eq!(map.get(&k), Some(&7));
+    }
+
+    #[test]
+    fn test_kmer_n_uses_precision_specific_storage() {
+        assert_eq!(
+            std::mem::size_of::<KmerN<1>>(),
+            std::mem::size_of::<LargeInt<1>>()
+        );
+        assert_eq!(
+            std::mem::size_of::<KmerN<2>>(),
+            std::mem::size_of::<LargeInt<2>>()
+        );
+        assert!(std::mem::size_of::<Kmer>() > std::mem::size_of::<KmerN<1>>());
+
+        let compact = KmerN::<1>::from_kmer_str("ACGTACGTACGTACGTACGTA");
+        let runtime = compact.into_runtime(21);
+        assert_eq!(runtime.to_kmer_string(21), "ACGTACGTACGTACGTACGTA");
+        assert_eq!(KmerN::<1>::from_runtime(&runtime), compact);
     }
 
     #[test]

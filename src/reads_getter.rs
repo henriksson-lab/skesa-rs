@@ -583,6 +583,90 @@ pub fn clip_adapters_with_output(
         }
     }
 
+    apply_adapter_counts(
+        reads,
+        adapter_counts,
+        adapter_kmer_len,
+        total_reads,
+        adapter_start,
+        output,
+    );
+}
+
+pub fn clip_adapters_hash_counter_with_output(
+    reads: &mut [ReadPair],
+    vector_percent: f64,
+    min_count_for_adapters: u32,
+    estimated_kmers: usize,
+    skip_bloom_filter: bool,
+    ncores: usize,
+    output: &dyn RunOutput,
+) {
+    macro_rules! eprintln {
+        ($($arg:tt)*) => {
+            crate::output::err(output, format_args!($($arg)*))
+        };
+    }
+
+    if vector_percent >= 1.0 {
+        eprintln!("Adapters clip is disabled");
+        return;
+    }
+
+    let adapter_start = std::time::Instant::now();
+    let adapter_kmer_len = 19;
+    let total_reads: usize = reads
+        .iter()
+        .map(|r| r[0].read_num() + r[1].read_num())
+        .sum();
+    let max_count = (vector_percent * total_reads as f64) as u32;
+    let counted = crate::kmer_counter::count_kmers_with_ncores(
+        reads,
+        adapter_kmer_len,
+        min_count_for_adapters as usize,
+        estimated_kmers,
+        true,
+        skip_bloom_filter,
+        ncores,
+    );
+
+    let mut adapter_counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    counted.for_each_raw(|words, raw_count| {
+        let count = raw_count as u32;
+        if count > max_count {
+            let val = words[0];
+            adapter_counts.insert(val, count);
+            let rc = crate::large_int::LargeInt::<1>::new(val)
+                .revcomp(adapter_kmer_len)
+                .get_val();
+            adapter_counts.insert(rc, count);
+        }
+    });
+
+    apply_adapter_counts(
+        reads,
+        adapter_counts,
+        adapter_kmer_len,
+        total_reads,
+        adapter_start,
+        output,
+    );
+}
+
+fn apply_adapter_counts(
+    reads: &mut [ReadPair],
+    adapter_counts: std::collections::HashMap<u64, u32>,
+    adapter_kmer_len: usize,
+    total_reads: usize,
+    adapter_start: std::time::Instant,
+    output: &dyn RunOutput,
+) {
+    macro_rules! eprintln {
+        ($($arg:tt)*) => {
+            crate::output::err(output, format_args!($($arg)*))
+        };
+    }
+
     let num_adapters = adapter_counts.len() / 2;
     if num_adapters == 0 {
         let total_seq: usize = reads

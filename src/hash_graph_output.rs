@@ -2,17 +2,17 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 use crate::counter::KmerCount;
-use crate::kmer::{kmer_hash_map_with_capacity, Kmer, KmerHashMap};
+use crate::kmer::{kmer_n_hash_map_with_capacity, KmerN, KmerNHashMap};
 use crate::reads_getter::ReadPair;
 
 const BUCKET_BLOCK: usize = 8;
 
-struct Bucket {
-    cells: Vec<Option<(Kmer, u64)>>,
-    extra: Vec<(Kmer, u64)>,
+struct BucketN<const N: usize> {
+    cells: Vec<Option<(KmerN<N>, u64)>>,
+    extra: Vec<(KmerN<N>, u64)>,
 }
 
-impl Bucket {
+impl<const N: usize> BucketN<N> {
     fn new() -> Self {
         Self {
             cells: vec![None; BUCKET_BLOCK],
@@ -20,7 +20,7 @@ impl Bucket {
         }
     }
 
-    fn find_or_insert(&mut self, kmer: Kmer, hint: usize) {
+    fn find_or_insert(&mut self, kmer: KmerN<N>, hint: usize) {
         if self.cells[hint]
             .as_ref()
             .is_some_and(|(key, _)| *key == kmer)
@@ -56,7 +56,7 @@ impl Bucket {
         self.extra.insert(0, (kmer, 0));
     }
 
-    fn set_count(&mut self, kmer: &Kmer, count: u64) {
+    fn set_count(&mut self, kmer: &KmerN<N>, count: u64) {
         for cell in self.cells.iter_mut().flatten() {
             if cell.0 == *kmer {
                 cell.1 = count;
@@ -95,24 +95,36 @@ pub fn write_hash_graph<W: Write>(
     kmer_len: usize,
     is_stranded: bool,
 ) -> io::Result<()> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        write_hash_graph_n::<W, N>(out, reads, kmers_with_branches, kmer_len, is_stranded)
+    })
+}
+
+fn write_hash_graph_n<W: Write, const N: usize>(
+    out: &mut W,
+    reads: &[ReadPair],
+    kmers_with_branches: &KmerCount,
+    kmer_len: usize,
+    is_stranded: bool,
+) -> io::Result<()> {
     let precision = kmer_len.div_ceil(32);
-    let mut counts = kmer_hash_map_with_capacity(kmers_with_branches.size());
+    let mut counts = kmer_n_hash_map_with_capacity::<N, u64>(kmers_with_branches.size());
     for idx in 0..kmers_with_branches.size() {
-        let (kmer, count) = kmers_with_branches.get_kmer_count(idx);
+        let (kmer, count) = kmers_with_branches.get_kmer_count_n::<N>(idx);
         counts.insert(kmer, count);
     }
 
     let requested = (1.5 * counts.len() as f64) as usize;
     let blocks = requested.div_ceil(BUCKET_BLOCK);
     let table_size = BUCKET_BLOCK * blocks;
-    let mut buckets: Vec<Bucket> = (0..blocks).map(|_| Bucket::new()).collect();
+    let mut buckets: Vec<BucketN<N>> = (0..blocks).map(|_| BucketN::new()).collect();
 
     for read_pair in reads {
         for holder in read_pair {
             let mut read_iter = holder.string_iter();
             while !read_iter.at_end() {
                 let read = read_iter.get();
-                insert_read_kmers(&read, kmer_len, table_size, &counts, &mut buckets);
+                insert_read_kmers_n::<N>(&read, kmer_len, table_size, &counts, &mut buckets);
                 read_iter.advance();
             }
         }
@@ -128,17 +140,17 @@ pub fn write_hash_graph<W: Write>(
     out.write_all(&(kmer_len as i32).to_ne_bytes())?;
     write_deque(out, &buckets, precision)?;
     write_spill_lists(out, &buckets, precision)?;
-    write_bins(out, &counts)?;
+    write_bins_n(out, &counts)?;
     out.write_all(&[is_stranded as u8])?;
     Ok(())
 }
 
-fn insert_read_kmers(
+fn insert_read_kmers_n<const N: usize>(
     read: &str,
     kmer_len: usize,
     table_size: usize,
-    counts: &KmerHashMap<u64>,
-    buckets: &mut [Bucket],
+    counts: &KmerNHashMap<N, u64>,
+    buckets: &mut [BucketN<N>],
 ) {
     if read.len() < kmer_len {
         return;
@@ -151,7 +163,7 @@ fn insert_read_kmers(
         }
         let mut pos = shift;
         while pos + kmer_len <= read.len() {
-            let kmer = Kmer::from_ascii_bytes(&read[pos..pos + kmer_len]);
+            let kmer = KmerN::<N>::from_ascii_bytes(&read[pos..pos + kmer_len]);
             let rkmer = kmer.revcomp(kmer_len);
             let canonical = if kmer < rkmer { kmer } else { rkmer };
             if counts.contains_key(&canonical) {
@@ -165,7 +177,11 @@ fn insert_read_kmers(
     }
 }
 
-fn write_deque<W: Write>(out: &mut W, buckets: &[Bucket], precision: usize) -> io::Result<()> {
+fn write_deque<W: Write, const N: usize>(
+    out: &mut W,
+    buckets: &[BucketN<N>],
+    precision: usize,
+) -> io::Result<()> {
     let block_size = (BUCKET_BLOCK * (precision * 8 + 8)) + 16;
     out.write_all(&block_size.to_ne_bytes())?;
     out.write_all(&1usize.to_ne_bytes())?;
@@ -177,7 +193,7 @@ fn write_deque<W: Write>(out: &mut W, buckets: &[Bucket], precision: usize) -> i
         for cell in &bucket.cells {
             match cell {
                 Some((kmer, count)) => {
-                    write_kmer(out, kmer, precision)?;
+                    write_kmer_n(out, kmer, precision)?;
                     out.write_all(&count.to_ne_bytes())?;
                 }
                 None => {
@@ -195,9 +211,9 @@ fn write_deque<W: Write>(out: &mut W, buckets: &[Bucket], precision: usize) -> i
     Ok(())
 }
 
-fn write_spill_lists<W: Write>(
+fn write_spill_lists<W: Write, const N: usize>(
     out: &mut W,
-    buckets: &[Bucket],
+    buckets: &[BucketN<N>],
     precision: usize,
 ) -> io::Result<()> {
     let list_num = buckets
@@ -214,14 +230,17 @@ fn write_spill_lists<W: Write>(
         out.write_all(&element_size.to_ne_bytes())?;
         out.write_all(&bucket.extra.len().to_ne_bytes())?;
         for (kmer, count) in &bucket.extra {
-            write_kmer(out, kmer, precision)?;
+            write_kmer_n(out, kmer, precision)?;
             out.write_all(&count.to_ne_bytes())?;
         }
     }
     Ok(())
 }
 
-fn write_bins<W: Write>(out: &mut W, counts: &KmerHashMap<u64>) -> io::Result<()> {
+fn write_bins_n<W: Write, const N: usize>(
+    out: &mut W,
+    counts: &KmerNHashMap<N, u64>,
+) -> io::Result<()> {
     let mut bins: HashMap<i32, usize> = HashMap::new();
     for count in counts.values() {
         *bins.entry(*count as u32 as i32).or_insert(0) += 1;
@@ -238,7 +257,11 @@ fn write_bins<W: Write>(out: &mut W, counts: &KmerHashMap<u64>) -> io::Result<()
     Ok(())
 }
 
-fn write_kmer<W: Write>(out: &mut W, kmer: &Kmer, precision: usize) -> io::Result<()> {
+fn write_kmer_n<W: Write, const N: usize>(
+    out: &mut W,
+    kmer: &KmerN<N>,
+    precision: usize,
+) -> io::Result<()> {
     for word in kmer.as_words().iter().take(precision) {
         out.write_all(&word.to_ne_bytes())?;
     }
@@ -254,6 +277,7 @@ mod tests {
 
     use crate::counter::KmerCount;
     use crate::graph_io::{read_hash_graph, read_hash_graph_entries};
+    use crate::kmer::Kmer;
     use crate::read_holder::ReadHolder;
 
     fn sequence_from_seed(mut seed: u64, kmer_len: usize) -> String {

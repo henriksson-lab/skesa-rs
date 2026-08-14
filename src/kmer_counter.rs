@@ -3,16 +3,20 @@
 /// Port of SKESA's CKmerHashCounter from concurrenthash.hpp.
 /// Processes reads through bloom filter → hash table to produce k-mer counts.
 ///
-/// This implementation currently walks read holders sequentially through the
-/// ReadHolder k-mer iterator while preserving the C++ counting stages:
+/// This implementation dispatches once by k-mer precision and runs the C++
+/// counting stages:
 /// 1. (Optional) Bloom filter pass to estimate k-mer counts
 /// 2. Hash table counting with canonical k-mers (min of kmer and revcomp)
 /// 3. Removal of low-count k-mers (false positives)
 use crate::bloom_filter::{ConcurrentBlockedBloomFilter, InsertResult};
 use crate::concurrent_hash::KmerHashCount;
+#[cfg(test)]
 use crate::kmer::Kmer;
-use crate::read_holder::ReadHolder;
+use crate::kmer::KmerN;
+use crate::read_holder::{ReadHolder, StringIterator};
 use crate::reads_getter::ReadPair;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// Count k-mers in reads using bloom filter + hash table.
 ///
@@ -25,6 +29,27 @@ pub fn count_kmers(
     _is_stranded: bool,
     skip_bloom: bool,
 ) -> KmerHashCount {
+    count_kmers_with_ncores(
+        reads,
+        kmer_len,
+        min_count,
+        estimated_kmer_num,
+        _is_stranded,
+        skip_bloom,
+        1,
+    )
+}
+
+pub fn count_kmers_with_ncores(
+    reads: &[ReadPair],
+    kmer_len: usize,
+    min_count: usize,
+    estimated_kmer_num: usize,
+    _is_stranded: bool,
+    skip_bloom: bool,
+    ncores: usize,
+) -> KmerHashCount {
+    let ncores = ncores.max(1);
     let mut estimated_table_size = estimated_kmer_num;
 
     // Phase 1: Bloom filter pass (optional) — also populates the bloom filter for phase 2
@@ -32,7 +57,9 @@ pub fn count_kmers(
         let mut estimated_uniq_kmers = estimated_kmer_num;
         loop {
             let bf = build_bloom_filter(min_count, estimated_uniq_kmers);
-            let (bf, mut est_above, est_uniq) = bloom_filter_pass(reads, kmer_len, bf);
+            let (bf, mut est_above, est_uniq) = crate::dispatch_kmer_precision!(kmer_len, |N| {
+                bloom_filter_pass_n::<N>(reads, kmer_len, bf, ncores)
+            });
             if min_count == 1 {
                 est_above = est_uniq;
             }
@@ -56,75 +83,226 @@ pub fn count_kmers(
     };
 
     // Phase 2: Hash table counting
-    let hash_table = KmerHashCount::new(kmer_len, (1.5 * estimated_table_size as f64) as usize);
+    let mut hash_table = KmerHashCount::new(kmer_len, (1.5 * estimated_table_size as f64) as usize);
 
     // Count k-mers from all reads
-    let mut kmer_num_raw = 0usize;
-    let mut kmer_count = 0usize;
-
-    for read_pair in reads {
-        for holder_idx in 0..2 {
-            let holder = &read_pair[holder_idx];
-            count_kmers_in_holder(
-                holder,
-                kmer_len,
-                min_count,
-                bloom.as_ref(),
-                &hash_table,
-                &mut kmer_num_raw,
-                &mut kmer_count,
-            );
+    let shared = CountShared::default();
+    let starts: Vec<_> = reads
+        .iter()
+        .map(|_| Mutex::new(CountStart::default()))
+        .collect();
+    let mut kmer_step = compute_kmer_step(hash_table.table_size(), ncores);
+    while hash_table.table_size() > 0 {
+        shared.rehash_status.store(false, Ordering::SeqCst);
+        run_count_jobs(
+            reads,
+            &starts,
+            kmer_len,
+            min_count,
+            bloom.as_ref(),
+            &hash_table,
+            &shared,
+            kmer_step,
+            ncores,
+        );
+        if shared.rehash_status.load(Ordering::SeqCst) {
+            let new_size = hash_table.table_size() * 2;
+            eprintln!("Rehash new size: {new_size}");
+            hash_table.rehash_with_ncores(new_size, ncores);
+            kmer_step = compute_kmer_step(hash_table.table_size(), ncores);
+        } else {
+            break;
         }
     }
 
     // Phase 3: Remove false positives
-    hash_table.remove_low_count(min_count as u32);
+    hash_table.remove_low_count_with_ncores(min_count as u32, ncores);
 
+    let kmer_num_raw = shared.kmer_num_raw.load(Ordering::Relaxed);
+    let kmer_count = shared.kmer_count.load(Ordering::Relaxed);
     let final_size = hash_table.size();
     eprintln!(
         "Initial kmers: {} Kmers above threshold: {} Total kmers: {} Hash table size: {}({}MB)",
         kmer_num_raw,
         final_size,
         kmer_count,
-        hash_table.size(),
-        hash_table.size() * 16 / 1000000, // rough estimate
+        hash_table.table_size(),
+        hash_table.table_size() * 16 / 1000000, // rough estimate
     );
 
     hash_table
 }
 
-/// Run bloom filter pass to estimate k-mer counts. Returns (bloom_filter, estimated_above, estimated_uniq).
-fn bloom_filter_pass(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CountStart {
+    holder_idx: usize,
+    read_idx: usize,
+}
+
+fn compute_kmer_step(table_size: usize, ncores: usize) -> usize {
+    ((0.1 * table_size as f64 / ncores.max(1) as f64).max(1.0)) as usize
+}
+
+#[derive(Debug, Default)]
+struct CountShared {
+    kmer_num_raw: AtomicUsize,
+    kmer_count: AtomicUsize,
+    rehash_status: AtomicBool,
+}
+
+fn run_count_jobs(
     reads: &[ReadPair],
+    starts: &[Mutex<CountStart>],
     kmer_len: usize,
-    bloom: ConcurrentBlockedBloomFilter,
-) -> (ConcurrentBlockedBloomFilter, usize, usize) {
+    min_count: usize,
+    bloom: Option<&ConcurrentBlockedBloomFilter>,
+    hash_table: &KmerHashCount,
+    shared: &CountShared,
+    kmer_step: usize,
+    ncores: usize,
+) {
+    let ncores = ncores.max(1);
+    let next_job = AtomicUsize::new(0);
+    let run_job = |job_idx: usize| {
+        let read_pair = &reads[job_idx];
+        if read_pair[0].read_num() == 0 && read_pair[1].read_num() == 0 {
+            return;
+        }
+        let mut start = starts[job_idx].lock().unwrap();
+        if start.holder_idx >= 2 {
+            return;
+        }
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            count_kmers_job_n::<N>(
+                read_pair, &mut start, kmer_len, min_count, bloom, hash_table, shared, kmer_step,
+            )
+        });
+    };
+
+    if ncores == 1 {
+        for job_idx in 0..reads.len() {
+            run_job(job_idx);
+        }
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..ncores {
+                scope.spawn(|| loop {
+                    let job_idx = next_job.fetch_add(1, Ordering::Relaxed);
+                    if job_idx >= reads.len() {
+                        break;
+                    }
+                    run_job(job_idx);
+                });
+            }
+        });
+    }
+}
+
+fn flush_count_job(
+    local_new: &mut usize,
+    local_count: &mut usize,
+    hash_table: &KmerHashCount,
+    shared: &CountShared,
+) -> bool {
+    if *local_new == 0 && *local_count == 0 {
+        return shared.rehash_status.load(Ordering::SeqCst);
+    }
+
+    let raw_after = shared.kmer_num_raw.fetch_add(*local_new, Ordering::Relaxed) + *local_new;
+    shared.kmer_count.fetch_add(*local_count, Ordering::Relaxed);
+    *local_new = 0;
+    *local_count = 0;
+
+    if raw_after > hash_table.table_size() {
+        shared.rehash_status.store(true, Ordering::SeqCst);
+        true
+    } else {
+        shared.rehash_status.load(Ordering::SeqCst)
+    }
+}
+
+fn bloom_filter_read_pair_n<const N: usize>(
+    read_pair: &ReadPair,
+    kmer_len: usize,
+    bloom: &ConcurrentBlockedBloomFilter,
+) -> (usize, usize) {
     let mut estimated_above = 0usize;
     let mut estimated_uniq = 0usize;
 
-    for read_pair in reads {
-        for holder_idx in 0..2 {
-            let holder = &read_pair[holder_idx];
-            let mut ki = holder.kmer_iter(kmer_len);
-            while !ki.at_end() {
-                let kmer = ki.get();
-                let rkmer = kmer.revcomp(kmer_len);
-                let (_, hashp, hashm) = canonical_info(&kmer, &rkmer);
+    for holder_idx in 0..2 {
+        let holder = &read_pair[holder_idx];
+        for_each_holder_kmer_cpp_n::<N, _>(holder, kmer_len, |kmer| {
+            let rkmer = kmer.revcomp(kmer_len);
+            let (_, hashp, hashm) = canonical_info_n(&kmer, &rkmer);
 
-                let result = bloom.insert(hashp, hashm);
-                match result {
-                    InsertResult::NewKmer => {
-                        estimated_uniq += 1;
-                    }
-                    InsertResult::AboveThreshold => {
-                        estimated_above += 1;
-                        estimated_uniq += 1;
-                    }
-                    InsertResult::Existing => {}
+            let result = bloom.insert(hashp, hashm);
+            match result {
+                InsertResult::NewKmer => {
+                    estimated_uniq += 1;
                 }
-
-                ki.advance();
+                InsertResult::AboveThreshold => {
+                    estimated_above += 1;
+                }
+                InsertResult::Existing => {}
             }
+        });
+    }
+
+    (estimated_above, estimated_uniq)
+}
+
+fn bloom_filter_pass_n<const N: usize>(
+    reads: &[ReadPair],
+    kmer_len: usize,
+    bloom: ConcurrentBlockedBloomFilter,
+    ncores: usize,
+) -> (ConcurrentBlockedBloomFilter, usize, usize) {
+    let mut estimated_above = 0usize;
+    let mut estimated_uniq = 0usize;
+    let ncores = ncores.max(1);
+
+    if ncores == 1 {
+        for read_pair in reads {
+            if read_pair[0].read_num() == 0 && read_pair[1].read_num() == 0 {
+                continue;
+            }
+            let (above, uniq) = bloom_filter_read_pair_n::<N>(read_pair, kmer_len, &bloom);
+            estimated_above += above;
+            estimated_uniq += uniq;
+        }
+    } else {
+        let next_job = AtomicUsize::new(0);
+        let totals = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..ncores {
+                handles.push(scope.spawn(|| {
+                    let mut above = 0usize;
+                    let mut uniq = 0usize;
+                    loop {
+                        let job_idx = next_job.fetch_add(1, Ordering::Relaxed);
+                        if job_idx >= reads.len() {
+                            break;
+                        }
+                        let read_pair = &reads[job_idx];
+                        if read_pair[0].read_num() == 0 && read_pair[1].read_num() == 0 {
+                            continue;
+                        }
+                        let (job_above, job_uniq) =
+                            bloom_filter_read_pair_n::<N>(read_pair, kmer_len, &bloom);
+                        above += job_above;
+                        uniq += job_uniq;
+                    }
+                    (above, uniq)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (above, uniq) in totals {
+            estimated_above += above;
+            estimated_uniq += uniq;
         }
     }
 
@@ -179,6 +357,7 @@ fn bloom_false_positive_rate(
 
 /// Get canonical k-mer info: (is_plus, hashp, hashm)
 /// is_plus = true when kmer < revcomp (the stored kmer is the "plus" strand)
+#[cfg(test)]
 fn canonical_info(kmer: &Kmer, rkmer: &Kmer) -> (bool, u64, u64) {
     if kmer < rkmer {
         (true, kmer.oahash(), rkmer.oahash())
@@ -187,48 +366,204 @@ fn canonical_info(kmer: &Kmer, rkmer: &Kmer) -> (bool, u64, u64) {
     }
 }
 
-/// Count k-mers from a single ReadHolder into the hash table
-fn count_kmers_in_holder(
+fn canonical_info_n<const N: usize>(kmer: &KmerN<N>, rkmer: &KmerN<N>) -> (bool, u64, u64) {
+    if kmer < rkmer {
+        (true, kmer.oahash(), rkmer.oahash())
+    } else {
+        (false, rkmer.oahash(), kmer.oahash())
+    }
+}
+
+fn kmer_from_packed_read_n<const N: usize>(
+    read_buf: &[u64],
+    kmer_len: usize,
+    nt_offset: usize,
+) -> KmerN<N> {
+    let bit_offset = 2 * nt_offset;
+    let word_idx = bit_offset / 64;
+    let word_shift = bit_offset % 64;
+    let num_words = (2 * kmer_len).div_ceil(64);
+    debug_assert_eq!(num_words, N);
+
+    let mut words = [0u64; N];
+    for (dst, i) in words.iter_mut().take(num_words).zip(0..) {
+        let src = word_idx + i;
+        let mut value = read_buf.get(src).copied().unwrap_or(0) >> word_shift;
+        if word_shift > 0 {
+            value |= read_buf.get(src + 1).copied().unwrap_or(0) << (64 - word_shift);
+        }
+        *dst = value;
+    }
+
+    let partial_bits = (2 * kmer_len) % 64;
+    if partial_bits > 0 {
+        words[num_words - 1] &= (1u64 << partial_bits) - 1;
+    }
+
+    KmerN::from_words(&words)
+}
+
+fn for_each_holder_kmer_cpp_n<const N: usize, F: FnMut(KmerN<N>)>(
     holder: &ReadHolder,
+    kmer_len: usize,
+    mut f: F,
+) {
+    let mut read = holder.string_iter();
+    while !read.at_end() {
+        let read_len = read.read_len();
+        if read_len >= kmer_len {
+            let buf_size = (2 * read_len).div_ceil(64) + 1;
+            let mut read_buf = vec![0u64; buf_size];
+            for shift in 0..4 {
+                if read_len - shift < kmer_len {
+                    break;
+                }
+                read_buf.fill(0);
+                read.b_seq(shift, &mut read_buf);
+                for k in (0..=read_len - shift - kmer_len).step_by(4) {
+                    f(kmer_from_packed_read_n::<N>(&read_buf, kmer_len, k));
+                }
+            }
+        }
+        read.advance();
+    }
+}
+
+fn count_kmers_in_read_n<const N: usize>(
+    read: &StringIterator<'_>,
     kmer_len: usize,
     min_count: usize,
     bloom: Option<&ConcurrentBlockedBloomFilter>,
     hash_table: &KmerHashCount,
-    kmer_num_raw: &mut usize,
-    kmer_count: &mut usize,
+) -> usize {
+    let read_len = read.read_len();
+    if read_len < kmer_len {
+        return 0;
+    }
+
+    let mut new_kmers = 0usize;
+    let buf_size = (2 * read_len).div_ceil(64) + 1;
+    let mut read_buf = vec![0u64; buf_size];
+    for shift in 0..4 {
+        if read_len - shift < kmer_len {
+            break;
+        }
+        read_buf.fill(0);
+        read.b_seq(shift, &mut read_buf);
+        for k in (0..=read_len - shift - kmer_len).step_by(4) {
+            let kmer = kmer_from_packed_read_n::<N>(&read_buf, kmer_len, k);
+            let rkmer = kmer.revcomp(kmer_len);
+
+            let is_plus = kmer < rkmer;
+            let canonical = if is_plus { &kmer } else { &rkmer };
+            let hashp = canonical.oahash();
+            let hashm = if is_plus {
+                rkmer.oahash()
+            } else {
+                kmer.oahash()
+            };
+
+            let was_new =
+                if let Some(was_new) = hash_table.increment_if_present_n::<N>(canonical, is_plus) {
+                    was_new
+                } else {
+                    // C++ gates only missing k-mers through Bloom after checking the
+                    // target hash bucket for an existing counter.
+                    if let Some(bf) = bloom {
+                        if min_count > 1 {
+                            let bf_count = bf.test(hashp, hashm);
+                            if bf_count < min_count.min(bf.max_element() as usize) as u64 {
+                                continue;
+                            }
+                        }
+                    }
+
+                    hash_table.update_count_n::<N>(canonical, is_plus)
+                };
+
+            if was_new {
+                new_kmers += 1;
+            }
+        }
+    }
+
+    new_kmers
+}
+
+fn count_kmers_job_n<const N: usize>(
+    read_pair: &ReadPair,
+    start: &mut CountStart,
+    kmer_len: usize,
+    min_count: usize,
+    bloom: Option<&ConcurrentBlockedBloomFilter>,
+    hash_table: &KmerHashCount,
+    shared: &CountShared,
+    kmer_step: usize,
 ) {
-    let mut ki = holder.kmer_iter(kmer_len);
-    while !ki.at_end() {
-        let kmer = ki.get();
-        let rkmer = kmer.revcomp(kmer_len);
+    let mut local_new = 0usize;
+    let mut local_count = 0usize;
 
-        let is_plus = kmer < rkmer;
-        let canonical = if is_plus { &kmer } else { &rkmer };
-        let hashp = canonical.oahash();
-        let hashm = if is_plus {
-            rkmer.oahash()
+    for holder_idx in start.holder_idx..2 {
+        let holder = &read_pair[holder_idx];
+        let mut read = if holder_idx == start.holder_idx {
+            holder.string_iter_at(start.read_idx)
         } else {
-            kmer.oahash()
+            holder.string_iter()
         };
+        while !read.at_end() {
+            let read_len = read.read_len();
+            if read_len >= kmer_len {
+                local_count += read_len - kmer_len + 1;
+                local_new +=
+                    count_kmers_in_read_n::<N>(&read, kmer_len, min_count, bloom, hash_table);
+            }
+            read.advance();
 
-        // Check bloom filter gate
-        if let Some(bf) = bloom {
-            if min_count > 1 {
-                let bf_count = bf.test(hashp, hashm);
-                if bf_count < min_count.min(bf.max_element() as usize) as u64 {
-                    ki.advance();
-                    continue;
+            if local_new >= kmer_step {
+                if flush_count_job(&mut local_new, &mut local_count, hash_table, shared) {
+                    start.holder_idx = holder_idx;
+                    start.read_idx = read.read_index();
+                    return;
                 }
             }
         }
+        start.read_idx = 0;
+    }
 
-        let was_new = hash_table.update_count(canonical, is_plus);
-        if was_new {
-            *kmer_num_raw += 1;
+    flush_count_job(&mut local_new, &mut local_count, hash_table, shared);
+    start.holder_idx = 2;
+    start.read_idx = 0;
+}
+
+#[cfg(test)]
+fn count_kmers_in_holder_n<const N: usize>(
+    holder: &ReadHolder,
+    kmer_len: usize,
+    min_count: usize,
+    bloom: Option<&ConcurrentBlockedBloomFilter>,
+    hash_table: &mut KmerHashCount,
+    kmer_num_raw: &mut usize,
+    kmer_count: &mut usize,
+) {
+    let mut read = holder.string_iter();
+    while !read.at_end() {
+        let read_len = read.read_len();
+        if read_len < kmer_len {
+            read.advance();
+            continue;
         }
-        *kmer_count += 1;
+        *kmer_count += read_len - kmer_len + 1;
 
-        ki.advance();
+        let new_kmers = count_kmers_in_read_n::<N>(&read, kmer_len, min_count, bloom, hash_table);
+        for _ in 0..new_kmers {
+            *kmer_num_raw += 1;
+            if *kmer_num_raw > hash_table.table_size() {
+                let new_size = hash_table.table_size() * 2;
+                eprintln!("Rehash new size: {new_size}");
+                hash_table.rehash(new_size);
+            }
+        }
+        read.advance();
     }
 }
 
@@ -280,6 +615,167 @@ mod tests {
         let hash_table = count_kmers(&reads, 21, 2, 100_000_000, true, true);
         // Without bloom filter, we should still get k-mers
         assert!(hash_table.size() > 0);
+    }
+
+    #[test]
+    fn test_count_kmers_small_estimate_rehashes_like_cpp_overload_path() {
+        let reads = make_test_reads();
+        let hash_table = count_kmers(&reads, 21, 1, 1, true, true);
+        assert!(hash_table.size() > 8);
+        assert!(
+            hash_table.table_size() >= hash_table.size(),
+            "rehash growth should keep retained k-mers within table capacity"
+        );
+    }
+
+    #[test]
+    fn test_count_kmers_zero_estimate_skips_counting_like_cpp() {
+        let reads = make_test_reads();
+        let hash_table = count_kmers_with_ncores(&reads, 21, 1, 0, true, true, 4);
+        assert_eq!(hash_table.table_size(), 0);
+        assert_eq!(hash_table.size(), 0);
+    }
+
+    #[test]
+    fn test_count_kmers_with_ncores_matches_single_core_results() {
+        let reads = make_test_reads();
+        let single = count_kmers(&reads, 21, 2, 100_000_000, true, false);
+        let multi = count_kmers_with_ncores(&reads, 21, 2, 100_000_000, true, false, 4);
+
+        let mut single_rows = Vec::new();
+        single.for_each_raw(|words, raw| single_rows.push((words.to_vec(), raw)));
+        single_rows.sort();
+
+        let mut multi_rows = Vec::new();
+        multi.for_each_raw(|words, raw| multi_rows.push((words.to_vec(), raw)));
+        multi_rows.sort();
+
+        assert_eq!(multi_rows, single_rows);
+    }
+
+    #[test]
+    fn test_count_kmers_with_ncores_rehashes_like_single_core() {
+        let reads = make_test_reads();
+        let single = count_kmers(&reads, 21, 1, 1, true, true);
+        let multi = count_kmers_with_ncores(&reads, 21, 1, 1, true, true, 4);
+
+        let mut single_rows = Vec::new();
+        single.for_each_raw(|words, raw| single_rows.push((words.to_vec(), raw)));
+        single_rows.sort();
+
+        let mut multi_rows = Vec::new();
+        multi.for_each_raw(|words, raw| multi_rows.push((words.to_vec(), raw)));
+        multi_rows.sort();
+
+        assert_eq!(multi_rows, single_rows);
+        assert!(
+            multi.table_size() >= multi.size(),
+            "threaded rehash growth should keep retained k-mers within table capacity"
+        );
+    }
+
+    #[test]
+    fn test_count_kmers_increments_existing_before_bloom_gate_like_cpp() {
+        let seq = "ACGTACGTACGTACGTACGTA";
+        let mut holder = ReadHolder::new(false);
+        holder.push_back_str(seq);
+
+        let kmer = KmerN::<1>::from_kmer_str(seq);
+        let rkmer = kmer.revcomp(21);
+        let (canonical, is_plus) = if kmer < rkmer {
+            (kmer, true)
+        } else {
+            (rkmer, false)
+        };
+
+        let mut hash_table = KmerHashCount::new(21, 8);
+        assert!(hash_table.update_count_n::<1>(&canonical, is_plus));
+
+        let bloom = ConcurrentBlockedBloomFilter::new(1024, 2, 6, 2);
+        let mut kmer_num_raw = 0;
+        let mut kmer_count = 0;
+        count_kmers_in_holder_n::<1>(
+            &holder,
+            21,
+            2,
+            Some(&bloom),
+            &mut hash_table,
+            &mut kmer_num_raw,
+            &mut kmer_count,
+        );
+
+        assert_eq!(hash_table.find_count_n::<1>(&canonical), Some(2));
+        assert_eq!(kmer_num_raw, 0);
+        assert_eq!(kmer_count, 1);
+    }
+
+    #[test]
+    fn test_cpp_four_shift_enumerator_covers_same_kmers_as_iterator() {
+        let mut holder = ReadHolder::new(false);
+        holder.push_back_str("ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTA");
+        holder.push_back_str("TTTTCCCCAAAAGGGGTTTTCCCCAAAAGGGGTTTTCCCC");
+
+        let mut expected = Vec::new();
+        let mut ki = holder.kmer_iter(21);
+        while !ki.at_end() {
+            expected.push(ki.get_n::<1>().to_kmer_string(21));
+            ki.advance();
+        }
+        expected.sort();
+
+        let mut actual = Vec::new();
+        for_each_holder_kmer_cpp_n::<1, _>(&holder, 21, |kmer| {
+            actual.push(kmer.to_kmer_string(21));
+        });
+        actual.sort();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_bloom_pass_counts_above_threshold_separately_from_unique_like_cpp() {
+        let mut holder = ReadHolder::new(false);
+        holder.push_back_str("ACGTACGTACGTACGTACGTA");
+        holder.push_back_str("ACGTACGTACGTACGTACGTA");
+        let reads = vec![[holder, ReadHolder::new(false)]];
+        let bloom = ConcurrentBlockedBloomFilter::new(1024, 2, 6, 2);
+
+        let (_, above, uniq) = bloom_filter_pass_n::<1>(&reads, 21, bloom, 1);
+
+        assert_eq!(above, 1);
+        assert_eq!(uniq, 1);
+    }
+
+    #[test]
+    fn test_count_kmers_in_holder_accounts_all_read_positions_like_cpp_job() {
+        let mut holder = ReadHolder::new(false);
+        let read1 = "ACGTACGTACGTACGTACGTACGTACGT";
+        let read2 = "ACGT";
+        let read3 = "TTTTCCCCAAAAGGGGTTTTCCCCAAAA";
+        holder.push_back_str(read1);
+        holder.push_back_str(read2);
+        holder.push_back_str(read3);
+
+        let mut hash_table = KmerHashCount::new(21, 64);
+        let mut kmer_num_raw = 0;
+        let mut kmer_count = 0;
+        count_kmers_in_holder_n::<1>(
+            &holder,
+            21,
+            1,
+            None,
+            &mut hash_table,
+            &mut kmer_num_raw,
+            &mut kmer_count,
+        );
+
+        let expected = [read1, read2, read3]
+            .into_iter()
+            .filter(|read| read.len() >= 21)
+            .map(|read| read.len() - 21 + 1)
+            .sum::<usize>();
+        assert_eq!(kmer_count, expected);
+        assert_eq!(hash_table.size(), kmer_num_raw);
     }
 
     #[test]

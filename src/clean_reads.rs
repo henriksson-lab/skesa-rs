@@ -1,6 +1,7 @@
 use crate::assembler::{build_same_k_node_state, NODE_STATE_MULTI_CONTIG};
 use crate::contig::ContigSequence;
 use crate::counter::KmerCount;
+use crate::kmer::KmerN;
 use crate::read_holder::{ReadHolder, StringIterator};
 use crate::reads_getter::ReadPair;
 /// Read cleaning: remove reads that fully map inside assembled contigs.
@@ -13,10 +14,10 @@ use crate::reads_getter::ReadPair;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CleanupKmerKey {
     Flat(u64),
-    Words(Box<[u64]>),
+    Words { words: [u64; 16], len: usize },
 }
 
 /// Information about where a k-mer appears in a contig
@@ -42,6 +43,23 @@ pub struct PairConnectionCleanup {
     pub internal_reads: ReadHolder,
 }
 
+#[cfg(test)]
+fn cleanup_key_from_canonical(canonical: crate::kmer::Kmer, precision: usize) -> CleanupKmerKey {
+    let words = canonical.as_words();
+    if precision == 1 {
+        CleanupKmerKey::Flat(canonical.get_val())
+    } else {
+        debug_assert!(precision <= 16);
+        let mut inline_words = [0; 16];
+        inline_words[..precision].copy_from_slice(&words[..precision]);
+        CleanupKmerKey::Words {
+            words: inline_words,
+            len: precision,
+        }
+    }
+}
+
+#[cfg(test)]
 fn canonical_kmer_key(kmer: crate::kmer::Kmer, kmer_len: usize) -> CleanupKmerKey {
     let precision = kmer_len.div_ceil(32);
     let rkmer = kmer.revcomp(kmer_len);
@@ -49,16 +67,45 @@ fn canonical_kmer_key(kmer: crate::kmer::Kmer, kmer_len: usize) -> CleanupKmerKe
     cleanup_key_from_canonical(canonical, precision)
 }
 
-fn cleanup_key_from_canonical(canonical: crate::kmer::Kmer, precision: usize) -> CleanupKmerKey {
-    let words = canonical.as_words();
-    if precision == 1 {
+fn cleanup_key_from_canonical_n<const N: usize>(canonical: KmerN<N>) -> CleanupKmerKey {
+    if N == 1 {
         CleanupKmerKey::Flat(canonical.get_val())
     } else {
-        CleanupKmerKey::Words(words[..precision].to_vec().into_boxed_slice())
+        debug_assert!(N <= 16);
+        let mut inline_words = [0; 16];
+        inline_words[..N].copy_from_slice(canonical.as_words());
+        CleanupKmerKey::Words {
+            words: inline_words,
+            len: N,
+        }
     }
 }
 
+fn canonical_kmer_key_n<const N: usize>(
+    kmer: KmerN<N>,
+    kmer_len: usize,
+) -> (CleanupKmerKey, KmerN<N>, bool) {
+    let rkmer = kmer.revcomp(kmer_len);
+    let is_direct = kmer <= rkmer;
+    let canonical = if is_direct { kmer } else { rkmer };
+    (
+        cleanup_key_from_canonical_n(canonical),
+        canonical,
+        is_direct,
+    )
+}
+
 fn collect_sequence_kmers(seq: &[char], kmer_len: usize, out: &mut HashSet<CleanupKmerKey>) {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        collect_sequence_kmers_n::<N>(seq, kmer_len, out)
+    })
+}
+
+fn collect_sequence_kmers_n<const N: usize>(
+    seq: &[char],
+    kmer_len: usize,
+    out: &mut HashSet<CleanupKmerKey>,
+) {
     if seq.len() < kmer_len {
         return;
     }
@@ -66,7 +113,8 @@ fn collect_sequence_kmers(seq: &[char], kmer_len: usize, out: &mut HashSet<Clean
     rh.push_back_chars(seq);
     let mut ki = rh.kmer_iter(kmer_len);
     while !ki.at_end() {
-        out.insert(canonical_kmer_key(ki.get(), kmer_len));
+        let (key, _, _) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
+        out.insert(key);
         ki.advance();
     }
 }
@@ -177,9 +225,28 @@ fn build_kmer_to_contig_map(
     unique_only: bool,
     graph: Option<CleanupGraphParams<'_>>,
 ) -> HashMap<CleanupKmerKey, KmerPosition> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        build_kmer_to_contig_map_n::<N>(
+            contigs,
+            seed_contigs,
+            kmer_len,
+            min_contig_len,
+            unique_only,
+            graph,
+        )
+    })
+}
+
+fn build_kmer_to_contig_map_n<const N: usize>(
+    contigs: &[ContigSequence],
+    seed_contigs: &[ContigSequence],
+    kmer_len: usize,
+    min_contig_len: usize,
+    unique_only: bool,
+    graph: Option<CleanupGraphParams<'_>>,
+) -> HashMap<CleanupKmerKey, KmerPosition> {
     use rayon::prelude::*;
 
-    let precision = kmer_len.div_ceil(32);
     let mut eligible_contigs = Vec::with_capacity(contigs.len());
     let seed_kmers = build_seed_kmer_set(seed_contigs, kmer_len);
 
@@ -222,14 +289,10 @@ fn build_kmer_to_contig_map(
             let mut found_repeat = false;
 
             while !ki.at_end() {
-                let kmer = ki.get();
-                let rkmer = kmer.revcomp(kmer_len);
-                let is_direct = kmer <= rkmer;
-                let canonical = if is_direct { kmer } else { rkmer };
-                let key = cleanup_key_from_canonical(canonical, precision);
+                let (key, canonical, is_direct) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
 
                 if let Some(graph_params) = graph {
-                    let idx = graph_params.kmers.find(&canonical);
+                    let idx = graph_params.kmers.find_n(&canonical);
                     if idx < graph_params.kmers.size() {
                         let abundance = (graph_params.kmers.get_count(idx) & 0xFFFF_FFFF) as f64;
                         if abundance * graph_params.fraction > graph_params.average_count {
@@ -330,12 +393,22 @@ fn find_read_position_iter(
     map: &HashMap<CleanupKmerKey, KmerPosition>,
     contigs: &[ContigSequence],
 ) -> Option<(i32, i32, usize)> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        find_read_position_iter_n::<N>(read, kmer_len, map, contigs)
+    })
+}
+
+fn find_read_position_iter_n<const N: usize>(
+    read: &StringIterator<'_>,
+    kmer_len: usize,
+    map: &HashMap<CleanupKmerKey, KmerPosition>,
+    contigs: &[ContigSequence],
+) -> Option<(i32, i32, usize)> {
     let read_len = read.read_len();
     if read_len < kmer_len {
         return None;
     }
 
-    let precision = kmer_len.div_ceil(32);
     let mut ki = read.kmers_for_read(kmer_len);
     let num_kmers = read_len - kmer_len + 1;
     // Mirrors C++'s for-loop post-decrement at assembler.hpp:498-537: at the
@@ -344,11 +417,7 @@ fn find_read_position_iter(
 
     for _ in 0..num_kmers {
         knum -= 1;
-        let kmer = ki.get();
-        let rkmer = kmer.revcomp(kmer_len);
-        let is_direct = kmer <= rkmer;
-        let canonical = if is_direct { kmer } else { rkmer };
-        let key = cleanup_key_from_canonical(canonical, precision);
+        let (key, _, is_direct) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
 
         if let Some(pos_info) = map.get(&key) {
             if pos_info.position < 0 {
@@ -408,6 +477,17 @@ pub fn check_and_clip_read_lite(
     kmer_len: usize,
     low_count: usize,
 ) -> Option<String> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        check_and_clip_read_lite_n::<N>(read, kmers, kmer_len, low_count)
+    })
+}
+
+fn check_and_clip_read_lite_n<const N: usize>(
+    read: &str,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    low_count: usize,
+) -> Option<String> {
     if read.len() < kmer_len {
         return None;
     }
@@ -415,10 +495,9 @@ pub fn check_and_clip_read_lite(
     let num_kmers = read.len() - kmer_len + 1;
     let mut good_node_at: Vec<bool> = Vec::with_capacity(num_kmers);
     for ek in 0..num_kmers {
-        let kmer = crate::kmer::Kmer::from_kmer_str(&read[ek..ek + kmer_len]);
-        let rkmer = kmer.revcomp(kmer_len);
-        let canonical = if kmer < rkmer { kmer } else { rkmer };
-        let idx = kmers.find(&canonical);
+        let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[ek..ek + kmer_len]);
+        let (_, canonical, _) = canonical_kmer_key_n(kmer, kmer_len);
+        let idx = kmers.find_n(&canonical);
         let good = if idx >= kmers.size() {
             false
         } else {
@@ -1010,6 +1089,23 @@ mod tests {
         let contigs = vec![contig];
         let map = build_kmer_to_contig_map(&contigs, &[], 21, 0, false, None);
         assert!(!map.is_empty(), "Map should have entries for contig k-mers");
+    }
+
+    #[test]
+    fn test_cleanup_kmer_key_precision_two_uses_inline_words_and_len_identity() {
+        let one_word = cleanup_key_from_canonical(crate::kmer::Kmer::from_kmer_str("ACGT"), 1);
+        assert!(matches!(one_word, CleanupKmerKey::Flat(_)));
+
+        let long_kmer = crate::kmer::Kmer::from_kmer_str("ACGTACGTACGTACGTACGTACGTACGTACGTACGT");
+        let key = cleanup_key_from_canonical(long_kmer, 2);
+        let CleanupKmerKey::Words { words, len } = key else {
+            panic!("precision-two cleanup key should use inline multiword storage");
+        };
+        assert_eq!(len, 2);
+        assert_eq!(words[2..], [0; 14]);
+
+        let same_prefix = CleanupKmerKey::Words { words, len: 1 };
+        assert_ne!(cleanup_key_from_canonical(long_kmer, 2), same_prefix);
     }
 
     #[test]

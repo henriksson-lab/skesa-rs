@@ -6,8 +6,9 @@
 /// connecting each mate pair by traversing the graph from one mate to the other.
 /// Successfully connected pairs produce longer reads that improve assembly.
 use crate::counter::KmerCount;
-use crate::db_graph::{DBGraph, SortedDbGraph};
+use crate::db_graph::{DBGraph, SortedDbGraph, SortedNode};
 use crate::histogram::Bins;
+use crate::kmer::{Kmer, KmerN, KmerNHashMap};
 use crate::model::reverse_complement;
 use crate::output::{RunOutput, StdioOutput};
 use crate::read_holder::ReadHolder;
@@ -53,8 +54,8 @@ impl MinstdRand0 {
     }
 }
 #[derive(Clone, Copy)]
-struct PairSuccessor {
-    kmer: crate::kmer::Kmer,
+struct PairSuccessor<K = Kmer> {
+    kmer: K,
     nt: char,
     abundance: u32,
     plus_fraction: f64,
@@ -117,9 +118,9 @@ enum CppConnection {
     Ambiguous,
 }
 
-fn debug_connect_two_nodes_target(
-    first_node: crate::kmer::Kmer,
-    last_node: crate::kmer::Kmer,
+fn debug_connect_two_nodes_target_n<const N: usize>(
+    first_node: KmerN<N>,
+    last_node: KmerN<N>,
     kmer_len: usize,
 ) -> bool {
     let Some(start) = std::env::var_os("SKESA_DEBUG_CONNECT_TWO_NODES_START") else {
@@ -181,7 +182,6 @@ impl PairHasher {
     }
 }
 
-type PairNodeMap<V> = HashMap<crate::kmer::Kmer, V, BuildHasherDefault<PairHasher>>;
 type FlatPairNodeMap<V> = HashMap<u64, V, BuildHasherDefault<PairHasher>>;
 
 fn pair_graph<'a>(kmers: &'a KmerCount, is_stranded: bool) -> SortedDbGraph<'a> {
@@ -204,6 +204,12 @@ fn nt_byte_to_bin(c: u8) -> u64 {
 struct FlatGraphNode {
     node: crate::db_graph::SortedNode,
     val: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CompactGraphNode<const N: usize> {
+    node: SortedNode,
+    kmer: KmerN<N>,
 }
 
 fn flat_graph_node_values_from_seq(
@@ -235,6 +241,32 @@ fn flat_graph_node_values_from_seq(
     nodes
 }
 
+fn compact_graph_node_values_from_seq_n<const N: usize>(
+    seq: &str,
+    kmers: &KmerCount,
+    kmer_len: usize,
+) -> Vec<CompactGraphNode<N>> {
+    if seq.len() < kmer_len {
+        return Vec::new();
+    }
+    seq.as_bytes()
+        .windows(kmer_len)
+        .map(|window| {
+            let kmer = KmerN::<N>::from_ascii_bytes(window);
+            let rkmer = kmer.revcomp(kmer_len);
+            let is_minus = rkmer < kmer;
+            let canonical = if is_minus { rkmer } else { kmer };
+            let idx = kmers.find_n(&canonical);
+            let node = if idx >= kmers.size() {
+                SortedNode::invalid()
+            } else {
+                SortedNode::from_index(idx, is_minus)
+            };
+            CompactGraphNode { node, kmer }
+        })
+        .collect()
+}
+
 fn graph_successors(
     node: crate::kmer::Kmer,
     kmers: &KmerCount,
@@ -258,20 +290,31 @@ fn fill_graph_successors(
     // expansions) and returns the oriented next kmer directly instead of
     // round-tripping through Successor->Node->get_node_kmer.
     out.clear();
-    if kmer_len <= 32 {
-        fill_graph_successors_flat(
-            node.get_val(),
-            kmers.flat_entries(),
-            kmer_len,
-            is_stranded,
-            out,
-        );
-        return;
-    }
+    assert!(
+        kmer_len <= 32,
+        "long-k paired-read callers must dispatch to fill_graph_successors_n"
+    );
+    fill_graph_successors_flat(
+        node.get_val(),
+        kmers.flat_entries(),
+        kmer_len,
+        is_stranded,
+        out,
+    );
+}
+
+fn fill_graph_successors_n<const N: usize>(
+    node: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    is_stranded: bool,
+    out: &mut Vec<PairSuccessor<KmerN<N>>>,
+) {
+    out.clear();
     let node_rc = node.revcomp(kmer_len);
     let is_minus = node_rc < node;
     let canonical = if is_minus { node_rc } else { node };
-    let node_idx = kmers.find(&canonical);
+    let node_idx = kmers.find_n(&canonical);
     if node_idx >= kmers.size() {
         return;
     }
@@ -285,21 +328,21 @@ fn fill_graph_successors(
     if bits == 0 {
         return;
     }
-    let max_kmer = crate::kmer::Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
-    let shifted = node.shl(2) & max_kmer;
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
+    let shifted = node.shl(2).bitand(&max_kmer);
     const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
     for nt in 0..4u64 {
         if bits & (1 << nt) == 0 {
             continue;
         }
-        let next_kmer = shifted + nt;
+        let next_kmer = shifted.add_u64(nt);
         let next_rc = next_kmer.revcomp(kmer_len);
         let next_canonical = if next_rc < next_kmer {
             next_rc
         } else {
             next_kmer
         };
-        let next_idx = kmers.find(&next_canonical);
+        let next_idx = kmers.find_n(&next_canonical);
         if next_idx >= kmers.size() {
             continue;
         }
@@ -497,7 +540,7 @@ fn fill_flat_successors_from_index(
     }
 }
 
-fn filter_successors(successors: &mut Vec<PairSuccessor>, fraction: f64, low_count: usize) {
+fn filter_successors<K>(successors: &mut Vec<PairSuccessor<K>>, fraction: f64, low_count: usize) {
     if successors.len() <= 1 {
         return;
     }
@@ -526,6 +569,11 @@ fn kmer_ends_with_ggt(kmer: crate::kmer::Kmer) -> bool {
 }
 
 #[inline]
+fn kmer_n_ends_with_ggt<const N: usize>(kmer: KmerN<N>) -> bool {
+    kmer.codon(0) == (2 | (3 << 2) | (3 << 4))
+}
+
+#[inline]
 fn kmer_val_ends_with_ggt(kmer: u64) -> bool {
     (kmer & 0x3F) == (2 | (3 << 2) | (3 << 4))
 }
@@ -549,6 +597,29 @@ fn most_likely_extension_matches(
     let mut successors = Vec::with_capacity(4);
     for &expected in pattern {
         fill_graph_successors(node, kmers, kmer_len, is_stranded, &mut successors);
+        if successors.is_empty() {
+            return false;
+        }
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
+        let successor = successors[0];
+        if successor.nt != expected {
+            return false;
+        }
+        node = successor.kmer;
+    }
+    true
+}
+
+fn most_likely_extension_matches_n<const N: usize>(
+    mut node: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    pattern: &[char],
+    is_stranded: bool,
+) -> bool {
+    let mut successors = Vec::with_capacity(4);
+    for &expected in pattern {
+        fill_graph_successors_n(node, kmers, kmer_len, is_stranded, &mut successors);
         if successors.is_empty() {
             return false;
         }
@@ -691,6 +762,65 @@ fn filter_successors_connect_two_nodes(
     }
 }
 
+fn filter_successors_connect_two_nodes_n<const N: usize>(
+    successors: &mut Vec<PairSuccessor<KmerN<N>>>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) {
+    const FACTOR: f64 = 0.1;
+    filter_successors(successors, fraction, low_count);
+    if successors.len() <= 1 || !is_stranded {
+        return;
+    }
+
+    let stranded_fraction = FACTOR * fraction;
+
+    let target = successors.iter().position(|s| kmer_n_ends_with_ggt(s.kmer));
+    if let Some(target) = target {
+        let abundance = successors[target].abundance;
+        if abundance > 5 {
+            let am = abundance as f64 * (1.0 - successors[target].plus_fraction);
+            successors
+                .retain(|s| s.abundance as f64 * (1.0 - s.plus_fraction) >= stranded_fraction * am);
+        }
+    }
+    if successors.len() <= 1 {
+        return;
+    }
+
+    let target = successors.iter().position(|s| {
+        s.nt == 'A'
+            && most_likely_extension_matches_n(s.kmer, kmers, kmer_len, &['C', 'C'], is_stranded)
+    });
+    if let Some(target) = target {
+        let abundance = successors[target].abundance;
+        if abundance > 5 {
+            let ap = abundance as f64 * successors[target].plus_fraction;
+            successors.retain(|s| s.abundance as f64 * s.plus_fraction >= stranded_fraction * ap);
+        }
+    }
+    if successors.len() <= 1 {
+        return;
+    }
+
+    let strand_balance_fraction = 0.1 * fraction;
+    let has_both = successors.iter().any(|s| {
+        let plusf = s.plus_fraction;
+        let minusf = 1.0 - plusf;
+        s.abundance >= low_count as u32 && plusf.min(minusf) > 0.25
+    });
+    if has_both {
+        successors.retain(|s| {
+            let plusf = s.plus_fraction;
+            let minusf = 1.0 - plusf;
+            s.abundance <= 1 || plusf.min(minusf) >= strand_balance_fraction * plusf.max(minusf)
+        });
+    }
+}
+
 fn filter_flat_successors_connect_two_nodes(
     successors: &mut Vec<FlatSuccessor>,
     kmers: &[(u64, u64)],
@@ -788,18 +918,27 @@ fn filtered_successors(
     successors
 }
 
-fn has_filtered_edge(
-    from: crate::kmer::Kmer,
-    to: crate::kmer::Kmer,
+#[allow(clippy::too_many_arguments)]
+fn has_filtered_edge_n<const N: usize>(
+    from: KmerN<N>,
+    to: KmerN<N>,
     kmers: &KmerCount,
     kmer_len: usize,
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
+    successors: &mut Vec<PairSuccessor<KmerN<N>>>,
 ) -> bool {
-    filtered_successors(from, kmers, kmer_len, fraction, low_count, is_stranded)
-        .iter()
-        .any(|successor| successor.kmer == to)
+    fill_graph_successors_n(from, kmers, kmer_len, is_stranded, successors);
+    filter_successors_connect_two_nodes_n(
+        successors,
+        kmers,
+        kmer_len,
+        fraction,
+        low_count,
+        is_stranded,
+    );
+    successors.iter().any(|successor| successor.kmer == to)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,6 +996,28 @@ fn most_likely_extension_from(
     extension
 }
 
+fn most_likely_extension_from_n<const N: usize>(
+    mut node: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    len: usize,
+    is_stranded: bool,
+) -> String {
+    let mut extension = String::new();
+    let mut successors: Vec<PairSuccessor<KmerN<N>>> = Vec::with_capacity(4);
+    while extension.len() < len {
+        fill_graph_successors_n(node, kmers, kmer_len, is_stranded, &mut successors);
+        if successors.is_empty() {
+            return extension;
+        }
+        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance));
+        let successor = successors[0];
+        extension.push(successor.nt);
+        node = successor.kmer;
+    }
+    extension
+}
+
 fn most_likely_extension_from_flat(
     mut node: u64,
     kmers: &[(u64, u64)],
@@ -904,6 +1065,72 @@ fn stringent_extension_from(
     extension
 }
 
+fn stringent_extension_from_n<const N: usize>(
+    mut node: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    len: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> String {
+    let mut extension = String::new();
+    let mut successors: Vec<PairSuccessor<KmerN<N>>> = Vec::with_capacity(4);
+
+    while extension.len() < len {
+        fill_graph_successors_n(node, kmers, kmer_len, is_stranded, &mut successors);
+        filter_successors_connect_two_nodes_n(
+            &mut successors,
+            kmers,
+            kmer_len,
+            fraction,
+            low_count,
+            is_stranded,
+        );
+        if successors.len() != 1 {
+            return extension;
+        }
+        let successor = successors[0];
+        extension.push(successor.nt);
+        node = successor.kmer;
+    }
+
+    extension
+}
+
+fn stringent_extension_from_dispatch(
+    node: Kmer,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    len: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> String {
+    if kmer_len <= 32 {
+        return stringent_extension_from(
+            node,
+            kmers,
+            kmer_len,
+            len,
+            fraction,
+            low_count,
+            is_stranded,
+        );
+    }
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        stringent_extension_from_n::<N>(
+            KmerN::from_runtime(&node),
+            kmers,
+            kmer_len,
+            len,
+            fraction,
+            low_count,
+            is_stranded,
+        )
+    })
+}
+
 fn clip_read_for_connection(
     read: &str,
     kmers: &KmerCount,
@@ -915,6 +1142,21 @@ fn clip_read_for_connection(
     if read.len() < kmer_len {
         return None;
     }
+    if kmer_len > 32 {
+        return crate::dispatch_kmer_precision!(kmer_len, |N| {
+            clip_read_for_connection_n::<N>(read, kmers, kmer_len, fraction, low_count, is_stranded)
+                .map(|(clipped, nodes)| {
+                    (
+                        clipped,
+                        nodes
+                            .into_iter()
+                            .map(|node| node.into_runtime(kmer_len))
+                            .collect(),
+                    )
+                })
+        });
+    }
+
     let graph = pair_graph(kmers, is_stranded);
 
     let first = crate::kmer::Kmer::from_kmer_str(&read[..kmer_len]);
@@ -930,120 +1172,51 @@ fn clip_read_for_connection(
     let last = crate::kmer::Kmer::from_kmer_str(&read[read.len() - kmer_len..]);
     let right = most_likely_extension_from(last, kmers, kmer_len, kmer_len, is_stranded);
     let extended = format!("{left}{read}{right}");
-    let extended_flat_nodes: Vec<_> = if kmer_len <= 32 {
-        flat_graph_node_values_from_seq(&extended, &graph, kmer_len)
-    } else {
-        Vec::new()
-    };
-    let extended_nodes: Vec<_> = if kmer_len <= 32 {
-        Vec::new()
-    } else if extended.len() < kmer_len {
-        Vec::new()
-    } else {
-        (0..=extended.len() - kmer_len)
-            .map(|pos| {
-                graph.get_node(&crate::kmer::Kmer::from_kmer_str(
-                    &extended[pos..pos + kmer_len],
-                ))
-            })
-            .collect()
-    };
+    let extended_flat_nodes = flat_graph_node_values_from_seq(&extended, &graph, kmer_len);
 
     let mut bases = vec![false; read.len()];
     let mut flat_edge_successors = Vec::with_capacity(4);
     let left_len = left.len();
     let mut kk = 0usize;
     let mut read_pos = kmer_len.saturating_sub(left_len);
-    let node_count = if kmer_len <= 32 {
-        extended_flat_nodes.len()
-    } else {
-        extended_nodes.len()
-    };
-    while left_len + read_pos + 1 < node_count && read_pos < read.len() {
-        if kmer_len <= 32 {
-            let left_graph_node = extended_flat_nodes[kk];
-            let graph_node = extended_flat_nodes[kk + 1];
-            if left_graph_node.node.is_valid()
-                && graph_node.node.is_valid()
-                && graph.abundance(&left_graph_node.node) >= low_count as i32
-                && graph.abundance(&graph_node.node) >= low_count as i32
-            {
-                let forward_edge = has_filtered_edge_flat_reusing(
-                    left_graph_node.val,
-                    graph_node.val,
-                    kmers.flat_entries(),
-                    kmer_len,
-                    fraction,
-                    low_count,
-                    is_stranded,
-                    &mut flat_edge_successors,
-                );
-                if forward_edge {
-                    let right_graph_node = extended_flat_nodes[left_len + read_pos + 1];
-                    let reverse_graph_node = extended_flat_nodes[left_len + read_pos];
-                    if right_graph_node.node.is_valid()
-                        && reverse_graph_node.node.is_valid()
-                        && graph.abundance(&right_graph_node.node) >= low_count as i32
-                        && graph.abundance(&reverse_graph_node.node) >= low_count as i32
-                    {
-                        let reverse_edge = has_filtered_edge_flat_reusing(
-                            revcomp_val(right_graph_node.val, kmer_len),
-                            revcomp_val(reverse_graph_node.val, kmer_len),
-                            kmers.flat_entries(),
-                            kmer_len,
-                            fraction,
-                            low_count,
-                            is_stranded,
-                            &mut flat_edge_successors,
-                        );
-                        if reverse_edge {
-                            bases[read_pos] = true;
-                        }
-                    }
-                }
-            }
-        } else {
-            let left_graph_node = &extended_nodes[kk];
-            let graph_node = &extended_nodes[kk + 1];
-            if left_graph_node.is_valid()
-                && graph_node.is_valid()
-                && graph.abundance(left_graph_node) >= low_count as i32
-                && graph.abundance(graph_node) >= low_count as i32
-            {
-                let left_node = graph.get_node_kmer(left_graph_node);
-                let node = graph.get_node_kmer(graph_node);
-                let forward_edge = has_filtered_edge(
-                    left_node,
-                    node,
-                    kmers,
-                    kmer_len,
-                    fraction,
-                    low_count,
-                    is_stranded,
-                );
-                if forward_edge {
-                    let right_graph_node = &extended_nodes[left_len + read_pos + 1];
-                    let reverse_graph_node = &extended_nodes[left_len + read_pos];
-                    if right_graph_node.is_valid()
-                        && reverse_graph_node.is_valid()
-                        && graph.abundance(right_graph_node) >= low_count as i32
-                        && graph.abundance(reverse_graph_node) >= low_count as i32
-                    {
-                        let right_node = graph.get_node_kmer(right_graph_node).revcomp(kmer_len);
-                        let reverse_node =
-                            graph.get_node_kmer(reverse_graph_node).revcomp(kmer_len);
-                        let reverse_edge = has_filtered_edge(
-                            right_node,
-                            reverse_node,
-                            kmers,
-                            kmer_len,
-                            fraction,
-                            low_count,
-                            is_stranded,
-                        );
-                        if reverse_edge {
-                            bases[read_pos] = true;
-                        }
+    while left_len + read_pos + 1 < extended_flat_nodes.len() && read_pos < read.len() {
+        let left_graph_node = extended_flat_nodes[kk];
+        let graph_node = extended_flat_nodes[kk + 1];
+        if left_graph_node.node.is_valid()
+            && graph_node.node.is_valid()
+            && graph.abundance(&left_graph_node.node) >= low_count as i32
+            && graph.abundance(&graph_node.node) >= low_count as i32
+        {
+            let forward_edge = has_filtered_edge_flat_reusing(
+                left_graph_node.val,
+                graph_node.val,
+                kmers.flat_entries(),
+                kmer_len,
+                fraction,
+                low_count,
+                is_stranded,
+                &mut flat_edge_successors,
+            );
+            if forward_edge {
+                let right_graph_node = extended_flat_nodes[left_len + read_pos + 1];
+                let reverse_graph_node = extended_flat_nodes[left_len + read_pos];
+                if right_graph_node.node.is_valid()
+                    && reverse_graph_node.node.is_valid()
+                    && graph.abundance(&right_graph_node.node) >= low_count as i32
+                    && graph.abundance(&reverse_graph_node.node) >= low_count as i32
+                {
+                    let reverse_edge = has_filtered_edge_flat_reusing(
+                        revcomp_val(right_graph_node.val, kmer_len),
+                        revcomp_val(reverse_graph_node.val, kmer_len),
+                        kmers.flat_entries(),
+                        kmer_len,
+                        fraction,
+                        low_count,
+                        is_stranded,
+                        &mut flat_edge_successors,
+                    );
+                    if reverse_edge {
+                        bases[read_pos] = true;
                     }
                 }
             }
@@ -1081,17 +1254,119 @@ fn clip_read_for_connection(
         // deque (graphdigger.hpp:3376-3377). Every node in this range is also
         // provably valid+good — the bases[read_pos]=true loop only fires after
         // checking these slots — so no filter is needed.
-        let nodes = if kmer_len <= 32 {
-            extended_flat_nodes[start..stop]
-                .iter()
-                .map(|node| crate::kmer::Kmer::from_u64(kmer_len, node.val))
-                .collect()
-        } else {
-            extended_nodes[start..stop]
-                .iter()
-                .map(|node| graph.get_node_kmer(node))
-                .collect()
-        };
+        let nodes = extended_flat_nodes[start..stop]
+            .iter()
+            .map(|node| crate::kmer::Kmer::from_u64(kmer_len, node.val))
+            .collect();
+        Some((clipped, nodes))
+    }
+}
+
+fn clip_read_for_connection_n<const N: usize>(
+    read: &str,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> Option<(String, Vec<KmerN<N>>)> {
+    let graph = pair_graph(kmers, is_stranded);
+
+    let first = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[..kmer_len]);
+    let left_on_reverse = most_likely_extension_from_n(
+        first.revcomp(kmer_len),
+        kmers,
+        kmer_len,
+        kmer_len,
+        is_stranded,
+    );
+    let left = reverse_complement(&left_on_reverse);
+
+    let last = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[read.len() - kmer_len..]);
+    let right = most_likely_extension_from_n(last, kmers, kmer_len, kmer_len, is_stranded);
+    let extended = format!("{left}{read}{right}");
+    let extended_nodes = compact_graph_node_values_from_seq_n::<N>(&extended, kmers, kmer_len);
+
+    let mut bases = vec![false; read.len()];
+    let mut edge_successors: Vec<PairSuccessor<KmerN<N>>> = Vec::with_capacity(4);
+    let left_len = left.len();
+    let mut kk = 0usize;
+    let mut read_pos = kmer_len.saturating_sub(left_len);
+    while left_len + read_pos + 1 < extended_nodes.len() && read_pos < read.len() {
+        let left_graph_node = extended_nodes[kk];
+        let graph_node = extended_nodes[kk + 1];
+        if left_graph_node.node.is_valid()
+            && graph_node.node.is_valid()
+            && graph.abundance(&left_graph_node.node) >= low_count as i32
+            && graph.abundance(&graph_node.node) >= low_count as i32
+        {
+            let forward_edge = has_filtered_edge_n(
+                left_graph_node.kmer,
+                graph_node.kmer,
+                kmers,
+                kmer_len,
+                fraction,
+                low_count,
+                is_stranded,
+                &mut edge_successors,
+            );
+            if forward_edge {
+                let right_graph_node = extended_nodes[left_len + read_pos + 1];
+                let reverse_graph_node = extended_nodes[left_len + read_pos];
+                if right_graph_node.node.is_valid()
+                    && reverse_graph_node.node.is_valid()
+                    && graph.abundance(&right_graph_node.node) >= low_count as i32
+                    && graph.abundance(&reverse_graph_node.node) >= low_count as i32
+                {
+                    let reverse_edge = has_filtered_edge_n(
+                        right_graph_node.kmer.revcomp(kmer_len),
+                        reverse_graph_node.kmer.revcomp(kmer_len),
+                        kmers,
+                        kmer_len,
+                        fraction,
+                        low_count,
+                        is_stranded,
+                        &mut edge_successors,
+                    );
+                    if reverse_edge {
+                        bases[read_pos] = true;
+                    }
+                }
+            }
+        }
+        kk += 1;
+        read_pos += 1;
+    }
+
+    let mut best_left = 0usize;
+    let mut best_len = 0usize;
+    let mut pos = 0usize;
+    while pos < bases.len() {
+        while pos < bases.len() && !bases[pos] {
+            pos += 1;
+        }
+        let current_left = pos;
+        let mut current_len = 0usize;
+        while pos < bases.len() && bases[pos] {
+            pos += 1;
+            current_len += 1;
+        }
+        if current_len > best_len {
+            best_left = current_left;
+            best_len = current_len;
+        }
+    }
+
+    if best_len < kmer_len {
+        None
+    } else {
+        let clipped = read[best_left..best_left + best_len].to_string();
+        let start = left.len() + best_left;
+        let stop = start + best_len - kmer_len + 1;
+        let nodes = extended_nodes[start..stop]
+            .iter()
+            .map(|node| node.kmer)
+            .collect();
         Some((clipped, nodes))
     }
 }
@@ -1106,6 +1381,21 @@ fn extend_connected_read_from_nodes(
     low_count: usize,
     is_stranded: bool,
 ) -> String {
+    if kmer_len > 32 {
+        return crate::dispatch_kmer_precision!(kmer_len, |N| {
+            extend_connected_read_from_nodes_n::<N>(
+                read,
+                KmerN::from_runtime(&first_left_node),
+                KmerN::from_runtime(&last_right_node),
+                kmers,
+                kmer_len,
+                fraction,
+                low_count,
+                is_stranded,
+            )
+        });
+    }
+
     let left_on_reverse = stringent_extension_from(
         first_left_node.revcomp(kmer_len),
         kmers,
@@ -1118,6 +1408,41 @@ fn extend_connected_read_from_nodes(
     let left = reverse_complement(&left_on_reverse);
 
     let right = stringent_extension_from(
+        last_right_node,
+        kmers,
+        kmer_len,
+        kmer_len,
+        fraction,
+        low_count,
+        is_stranded,
+    );
+
+    format!("{left}{read}{right}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_connected_read_from_nodes_n<const N: usize>(
+    read: &str,
+    first_left_node: KmerN<N>,
+    last_right_node: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> String {
+    let left_on_reverse = stringent_extension_from_n(
+        first_left_node.revcomp(kmer_len),
+        kmers,
+        kmer_len,
+        kmer_len,
+        fraction,
+        low_count,
+        is_stranded,
+    );
+    let left = reverse_complement(&left_on_reverse);
+
+    let right = stringent_extension_from_n(
         last_right_node,
         kmers,
         kmer_len,
@@ -1153,20 +1478,52 @@ fn connect_two_nodes_cpp(
         );
     }
 
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        connect_two_nodes_cpp_n::<N>(
+            KmerN::from_runtime(&first_node),
+            KmerN::from_runtime(&last_node),
+            kmers,
+            kmer_len,
+            steps,
+            fraction,
+            low_count,
+            is_stranded,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn connect_two_nodes_cpp_n<const N: usize>(
+    first_node: KmerN<N>,
+    last_node: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    steps: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> CppConnection {
     #[derive(Clone, Copy)]
-    struct Link {
+    struct Link<const N: usize> {
         prev: Option<usize>,
-        suc: PairSuccessor,
+        suc: PairSuccessor<KmerN<N>>,
     }
 
-    let debug_target = debug_connect_two_nodes_target(first_node, last_node, kmer_len);
-    let mut storage: Vec<Link> = Vec::new();
-    let mut current: PairNodeMap<Option<usize>> = PairNodeMap::default();
+    let debug_target = debug_connect_two_nodes_target_n(first_node, last_node, kmer_len);
+    let mut storage: Vec<Link<N>> = Vec::new();
+    let mut current: KmerNHashMap<N, Option<usize>> = KmerNHashMap::default();
     // Reuse a single successor buffer across all BFS expansions so we don't
     // allocate one Vec per node frontier (was 2.10% memmove in the profile).
-    let mut successors: Vec<PairSuccessor> = Vec::with_capacity(4);
-    fill_graph_successors(first_node, kmers, kmer_len, is_stranded, &mut successors);
-    filter_successors_connect_two_nodes(&mut successors, kmers, fraction, low_count, is_stranded);
+    let mut successors: Vec<PairSuccessor<KmerN<N>>> = Vec::with_capacity(4);
+    fill_graph_successors_n(first_node, kmers, kmer_len, is_stranded, &mut successors);
+    filter_successors_connect_two_nodes_n(
+        &mut successors,
+        kmers,
+        kmer_len,
+        fraction,
+        low_count,
+        is_stranded,
+    );
     if debug_target {
         eprintln!(
             "RUST_C2N start={} target={} init_succs={}",
@@ -1190,7 +1547,7 @@ fn connect_two_nodes_cpp(
     }
 
     let mut connection: Option<usize> = None;
-    let mut next_current: PairNodeMap<Option<usize>> = PairNodeMap::default();
+    let mut next_current: KmerNHashMap<N, Option<usize>> = KmerNHashMap::default();
     for step in 1..steps {
         if current.is_empty() {
             break;
@@ -1212,10 +1569,11 @@ fn connect_two_nodes_cpp(
         next_current.clear();
         next_current.reserve(current.len().saturating_mul(2));
         for (node, link) in current.drain() {
-            fill_graph_successors(node, kmers, kmer_len, is_stranded, &mut successors);
-            filter_successors_connect_two_nodes(
+            fill_graph_successors_n(node, kmers, kmer_len, is_stranded, &mut successors);
+            filter_successors_connect_two_nodes_n(
                 &mut successors,
                 kmers,
+                kmer_len,
                 fraction,
                 low_count,
                 is_stranded,
@@ -1542,6 +1900,58 @@ fn validated_merged_read(
     let reverse_start = first_kmer2.revcomp(kmer_len);
     let reverse_target = last_kmer.revcomp(kmer_len);
     let reverse_path = match connect_two_nodes_cpp(
+        reverse_start,
+        reverse_target,
+        kmers,
+        kmer_len,
+        max_steps,
+        fraction,
+        low_count,
+        is_stranded,
+    ) {
+        CppConnection::Success(path) => path,
+        CppConnection::Ambiguous | CppConnection::NoConnection => return None,
+    };
+
+    let reverse_bridge: String = reverse_path.iter().collect();
+    let reverse_bridge = reverse_complement(&reverse_bridge);
+    let reverse = format!(
+        "{}{}{}",
+        &read1[..read1.len() - kmer_len],
+        reverse_bridge,
+        read2_rc
+    );
+
+    if forward == reverse {
+        Some(forward)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validated_merged_read_n<const N: usize>(
+    read1: &str,
+    read2_rc: &str,
+    forward_path: &[char],
+    last_kmer: KmerN<N>,
+    first_kmer2: KmerN<N>,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    max_steps: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> Option<String> {
+    let mut forward = String::from(read1);
+    for c in forward_path {
+        forward.push(*c);
+    }
+    forward.push_str(&read2_rc[kmer_len..]);
+
+    let reverse_start = first_kmer2.revcomp(kmer_len);
+    let reverse_target = last_kmer.revcomp(kmer_len);
+    let reverse_path = match connect_two_nodes_cpp_n(
         reverse_start,
         reverse_target,
         kmers,
@@ -2013,6 +2423,24 @@ fn connect_pairs_one_group(
     is_stranded: bool,
     debug_pair_job: bool,
 ) -> (ConnectionResult, usize) {
+    if kmer_len > 32 {
+        return crate::dispatch_kmer_precision!(kmer_len, |N| {
+            connect_pairs_one_group_n::<N>(
+                read_pair,
+                start_pair,
+                pair_limit,
+                kmers,
+                kmer_len,
+                max_steps,
+                extend_connected,
+                fraction,
+                low_count,
+                is_stranded,
+                debug_pair_job,
+            )
+        });
+    }
+
     let mut connected = ReadHolder::new(false);
     let mut not_connected = ReadHolder::new(true);
     let mut num_connected = 0usize;
@@ -2206,7 +2634,7 @@ fn connect_pairs_one_group(
                     );
                 }
                 num_ambiguous += 1;
-                let left_extension = stringent_extension_from(
+                let left_extension = stringent_extension_from_dispatch(
                     nodes1[0].revcomp(kmer_len),
                     kmers,
                     kmer_len,
@@ -2217,7 +2645,7 @@ fn connect_pairs_one_group(
                 );
                 let left_extension = reverse_complement(&left_extension);
                 let left_read = format!("{left_extension}{read1}");
-                let right_extension = stringent_extension_from(
+                let right_extension = stringent_extension_from_dispatch(
                     *nodes2.last().unwrap(),
                     kmers,
                     kmer_len,
@@ -2255,9 +2683,280 @@ fn connect_pairs_one_group(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn connect_pairs_one_group_n<const N: usize>(
+    read_pair: &ReadPair,
+    start_pair: usize,
+    pair_limit: usize,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    max_steps: usize,
+    extend_connected: bool,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+    debug_pair_job: bool,
+) -> (ConnectionResult, usize) {
+    let mut connected = ReadHolder::new(false);
+    let mut not_connected = ReadHolder::new(true);
+    let mut num_connected = 0usize;
+    let mut num_ambiguous = 0usize;
+    let mut total_pairs = 0usize;
+    {
+        let holder = &read_pair[0];
+        if holder.read_num() < 2 {
+            return (
+                ConnectionResult {
+                    connected,
+                    not_connected,
+                    num_connected,
+                    num_ambiguous,
+                },
+                total_pairs,
+            );
+        }
+
+        let mut si = holder.string_iter_at(start_pair * 2);
+        while !si.at_end() && total_pairs < pair_limit {
+            let read1 = si.get();
+            si.advance();
+            if si.at_end() {
+                break;
+            }
+            let read2 = si.get();
+            si.advance();
+            total_pairs += 1;
+            let pair_idx = start_pair + total_pairs - 1;
+
+            if read1.len() < kmer_len || read2.len() < kmer_len {
+                continue;
+            }
+
+            let read2_rc = reverse_complement(&read2);
+            let debug_pair_clip = std::env::var_os("SKESA_DEBUG_PAIR_CLIP").is_some();
+            let original_read1 = debug_pair_clip.then(|| read1.clone());
+            let original_read2_rc = debug_pair_clip.then(|| read2_rc.clone());
+            let Some((read1, nodes1)) = clip_read_for_connection_n::<N>(
+                &read1,
+                kmers,
+                kmer_len,
+                fraction,
+                low_count,
+                is_stranded,
+            ) else {
+                continue;
+            };
+            let Some((mut read2_rc, nodes2)) = clip_read_for_connection_n::<N>(
+                &read2_rc,
+                kmers,
+                kmer_len,
+                fraction,
+                low_count,
+                is_stranded,
+            ) else {
+                continue;
+            };
+            if debug_pair_clip && num_connected < 5 {
+                eprintln!(
+                    "PAIR_CLIP before_connect pair={} r1 {}->{} off {:?} r2rc {}->{} off {:?} r1_start={} r2_start={}",
+                    total_pairs - 1,
+                    original_read1.as_ref().unwrap().len(),
+                    read1.len(),
+                    original_read1.as_ref().unwrap().find(&read1),
+                    original_read2_rc.as_ref().unwrap().len(),
+                    read2_rc.len(),
+                    original_read2_rc.as_ref().unwrap().find(&read2_rc),
+                    &read1[..read1.len().min(24)],
+                    &read2_rc[..read2_rc.len().min(24)],
+                );
+            }
+            let last_kmer = *nodes1.last().expect("clipped read has at least one k-mer");
+            let first_kmer2 = *nodes2.first().expect("clipped read has at least one k-mer");
+
+            let mut ambiguous = false;
+            let mut merged = String::new();
+
+            let hit = nodes2.iter().position(|&node| node == last_kmer);
+            let overlap = hit.is_some_and(|hit| {
+                hit < nodes1.len().min(nodes2.len())
+                    && nodes2[..hit]
+                        .iter()
+                        .zip(nodes1[nodes1.len() - hit.saturating_add(1)..].iter())
+                        .all(|(a, b)| a == b)
+            });
+            if let Some(hit) = hit.filter(|_| overlap) {
+                match connect_two_nodes_cpp_n(
+                    last_kmer,
+                    last_kmer,
+                    kmers,
+                    kmer_len,
+                    max_steps,
+                    fraction,
+                    low_count,
+                    is_stranded,
+                ) {
+                    CppConnection::NoConnection => {
+                        merged = format!("{}{}", read1, &read2_rc[hit + kmer_len..]);
+                    }
+                    CppConnection::Success(_) | CppConnection::Ambiguous => {
+                        ambiguous = true;
+                    }
+                }
+            } else {
+                match connect_two_nodes_cpp_n(
+                    last_kmer,
+                    first_kmer2,
+                    kmers,
+                    kmer_len,
+                    max_steps,
+                    fraction,
+                    low_count,
+                    is_stranded,
+                ) {
+                    CppConnection::Ambiguous => {
+                        ambiguous = true;
+                    }
+                    CppConnection::NoConnection => {}
+                    CppConnection::Success(forward_path) => {
+                        if let Some(candidate) = validated_merged_read_n(
+                            &read1,
+                            &read2_rc,
+                            &forward_path,
+                            last_kmer,
+                            first_kmer2,
+                            kmers,
+                            kmer_len,
+                            max_steps,
+                            fraction,
+                            low_count,
+                            is_stranded,
+                        ) {
+                            merged = candidate;
+                        } else {
+                            ambiguous = true;
+                        }
+                    }
+                }
+            }
+
+            if !merged.is_empty() {
+                let merged_before_extension_len = merged.len();
+                let merged = if extend_connected {
+                    extend_connected_read_from_nodes_n(
+                        &merged,
+                        nodes1[0],
+                        *nodes2.last().unwrap(),
+                        kmers,
+                        kmer_len,
+                        fraction,
+                        low_count,
+                        is_stranded,
+                    )
+                } else {
+                    merged
+                };
+                if debug_pair_clip && num_connected < 5 {
+                    eprintln!(
+                        "PAIR_CLIP connected pair={} merged {}->{} start={} end={}",
+                        total_pairs - 1,
+                        merged_before_extension_len,
+                        merged.len(),
+                        &merged[..merged.len().min(24)],
+                        &merged[merged.len().saturating_sub(24)..],
+                    );
+                }
+                if debug_pair_job && pair_idx < 25 {
+                    eprintln!(
+                        "RUST_PAIR idx={} status=connected r1_len={} r2_len={} merged_len={} last={} first2={}",
+                        pair_idx,
+                        read1.len(),
+                        read2_rc.len(),
+                        merged.len(),
+                        last_kmer.to_kmer_string(kmer_len),
+                        first_kmer2.to_kmer_string(kmer_len),
+                    );
+                }
+                connected.push_back_str(&merged);
+                num_connected += 1;
+            } else if ambiguous {
+                if debug_pair_job && pair_idx < 25 {
+                    eprintln!(
+                        "RUST_PAIR idx={} status=ambiguous r1_len={} r2_len={} last={} first2={}",
+                        pair_idx,
+                        read1.len(),
+                        read2_rc.len(),
+                        last_kmer.to_kmer_string(kmer_len),
+                        first_kmer2.to_kmer_string(kmer_len),
+                    );
+                }
+                num_ambiguous += 1;
+                let left_extension = stringent_extension_from_n(
+                    nodes1[0].revcomp(kmer_len),
+                    kmers,
+                    kmer_len,
+                    kmer_len,
+                    fraction,
+                    low_count,
+                    is_stranded,
+                );
+                let left_extension = reverse_complement(&left_extension);
+                let left_read = format!("{left_extension}{read1}");
+                let right_extension = stringent_extension_from_n(
+                    *nodes2.last().unwrap(),
+                    kmers,
+                    kmer_len,
+                    kmer_len,
+                    fraction,
+                    low_count,
+                    is_stranded,
+                );
+                read2_rc.push_str(&right_extension);
+                let right_read = reverse_complement(&read2_rc);
+                not_connected.push_back_str(&left_read);
+                not_connected.push_back_str(&right_read);
+            } else if debug_pair_job && pair_idx < 25 {
+                eprintln!(
+                    "RUST_PAIR idx={} status=none r1_len={} r2_len={} last={} first2={}",
+                    pair_idx,
+                    read1.len(),
+                    read2_rc.len(),
+                    last_kmer.to_kmer_string(kmer_len),
+                    first_kmer2.to_kmer_string(kmer_len),
+                );
+            }
+        }
+    }
+    (
+        ConnectionResult {
+            connected,
+            not_connected,
+            num_connected,
+            num_ambiguous,
+        },
+        total_pairs,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pseudo_random_dna(len: usize) -> String {
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            out.push(match (state >> 62) & 3 {
+                0 => 'A',
+                1 => 'C',
+                2 => 'T',
+                _ => 'G',
+            });
+        }
+        out
+    }
 
     #[test]
     fn test_estimate_insert_size_no_pairs() {
@@ -2307,5 +3006,65 @@ mod tests {
         assert_eq!(result.num_connected, 0);
         assert_eq!(result.num_ambiguous, 0);
         assert_eq!(result.not_connected.read_num(), 0);
+    }
+
+    #[test]
+    fn test_connect_two_nodes_precision_two_uses_compact_path() {
+        let k = 33;
+        let sequence = "AAAACCCCGGGGTTTTAAAACCCCGGGGTTTTACGT";
+        let mut holder = ReadHolder::new(false);
+        holder.push_back_str(sequence);
+        let reads = vec![[ReadHolder::new(true), holder]];
+        let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, k, 1, 32);
+        crate::sorted_counter::get_branches(&mut kmers, k);
+
+        let first = Kmer::from_kmer_str(&sequence[0..k]);
+        let target = Kmer::from_kmer_str(&sequence[2..2 + k]);
+        let result = connect_two_nodes_cpp(first, target, &kmers, k, 4, 0.1, 1, false);
+        assert_eq!(result, CppConnection::Success(vec!['C', 'G']));
+    }
+
+    #[test]
+    fn test_connect_pairs_precision_two_group_path_handles_unconnected_pair() {
+        let k = 33;
+        let genome = pseudo_random_dna(96);
+        let read1 = &genome[4..44];
+        let read2_rc = &genome[11..51];
+        let read2 = reverse_complement(read2_rc);
+
+        let mut paired = ReadHolder::new(true);
+        paired.push_back_str(read1);
+        paired.push_back_str(&read2);
+
+        let mut bridge_reads = ReadHolder::new(false);
+        bridge_reads.push_back_str(&genome);
+        let reads = vec![[paired, bridge_reads]];
+        let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, k, 1, 32);
+        crate::sorted_counter::get_branches(&mut kmers, k);
+
+        let result = connect_pairs_full(&reads, &kmers, k, 4, 0.1, 1, false);
+        assert_eq!(result.num_connected, 0);
+        assert_eq!(result.num_ambiguous, 0);
+    }
+
+    #[test]
+    fn test_precision_two_extension_helpers_use_compact_path() {
+        let k = 33;
+        let sequence = "AAAACCCCGGGGTTTTAAAACCCCGGGGTTTTACGTAC";
+        let mut holder = ReadHolder::new(false);
+        holder.push_back_str(sequence);
+        let reads = vec![[ReadHolder::new(true), holder]];
+        let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, k, 1, 32);
+        crate::sorted_counter::get_branches(&mut kmers, k);
+
+        let first = KmerN::<2>::from_ascii_bytes(&sequence.as_bytes()[0..k]);
+        assert_eq!(
+            most_likely_extension_from_n(first, &kmers, k, 4, false),
+            sequence[k..k + 4]
+        );
+        assert_eq!(
+            stringent_extension_from_n(first, &kmers, k, 4, 0.1, 1, false),
+            sequence[k..k + 4]
+        );
     }
 }

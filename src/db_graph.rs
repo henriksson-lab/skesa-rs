@@ -9,7 +9,7 @@
 /// - GetNodeSuccessors: get de Bruijn graph neighbors
 /// - Visited state management
 use crate::histogram::Bins;
-use crate::kmer::Kmer;
+use crate::kmer::{Kmer, KmerN};
 use crate::model::BIN2NT;
 
 /// Node in the sorted-counter de Bruijn graph (CDBGraph).
@@ -188,7 +188,6 @@ pub struct SortedDbGraph<'a> {
     bins: &'a Bins,
     is_stranded: bool,
     average_count: f64,
-    max_kmer: Kmer,
 }
 
 impl<'a> SortedDbGraph<'a> {
@@ -198,13 +197,11 @@ impl<'a> SortedDbGraph<'a> {
         is_stranded: bool,
         average_count: f64,
     ) -> Self {
-        let kmer_len = kmers.kmer_len();
         Self {
             kmers,
             bins,
             is_stranded,
             average_count,
-            max_kmer: Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len)),
         }
     }
 
@@ -228,6 +225,52 @@ impl<'a> SortedDbGraph<'a> {
                 SortedNode(2 * (idx + 1) + 1)
             }
         }
+    }
+
+    fn get_node_successors_n<const N: usize>(
+        &self,
+        node: &SortedNode,
+    ) -> Vec<Successor<SortedNode>> {
+        if !node.is_valid() {
+            return Vec::new();
+        }
+        let kmer_len = self.kmers.kmer_len();
+        let branch_bits = ((self.kmers.get_count(node.index()) >> 32) & 0xFF) as u8;
+        let bits = if node.is_minus() {
+            branch_bits >> 4
+        } else {
+            branch_bits & 0x0F
+        };
+        if bits == 0 {
+            return Vec::new();
+        }
+
+        let (stored_kmer, _) = self.kmers.get_kmer_count_n::<N>(node.index());
+        let oriented_kmer = if node.is_plus() {
+            stored_kmer
+        } else {
+            stored_kmer.revcomp(kmer_len)
+        };
+        let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
+        let shifted = oriented_kmer.shl(2).bitand(&max_kmer);
+        let mut successors = Vec::new();
+        for nt in 0..4u64 {
+            if bits & (1 << nt) == 0 {
+                continue;
+            }
+            let next_kmer = shifted.add_u64(nt);
+            let next_rc = next_kmer.revcomp(kmer_len);
+            let next_is_minus = next_rc <= next_kmer;
+            let next_canonical = if next_is_minus { next_rc } else { next_kmer };
+            let next_idx = self.kmers.find_n(&next_canonical);
+            if next_idx != self.kmers.size() {
+                successors.push(Successor {
+                    node: SortedNode::from_index(next_idx, next_is_minus),
+                    nt: BIN2NT[nt as usize],
+                });
+            }
+        }
+        successors
     }
 }
 
@@ -292,31 +335,9 @@ impl DBGraph for SortedDbGraph<'_> {
     }
 
     fn get_node_successors(&self, node: &Self::Node) -> Vec<Successor<Self::Node>> {
-        if !node.is_valid() {
-            return Vec::new();
-        }
-        let branch_bits = ((self.kmers.get_count(node.index()) >> 32) & 0xFF) as u8;
-        let bits = if node.is_minus() {
-            branch_bits >> 4
-        } else {
-            branch_bits & 0x0F
-        };
-        let shifted = (self.get_node_kmer(node).shl(2)) & self.max_kmer;
-        let mut successors = Vec::new();
-        for nt in 0..4u64 {
-            if bits & (1 << nt) == 0 {
-                continue;
-            }
-            let next_kmer = shifted + nt;
-            let next_node = self.get_node(&next_kmer);
-            if next_node.is_valid() {
-                successors.push(Successor {
-                    node: next_node,
-                    nt: BIN2NT[nt as usize],
-                });
-            }
-        }
-        successors
+        crate::dispatch_kmer_precision!(self.kmers.kmer_len(), |N| {
+            self.get_node_successors_n::<N>(node)
+        })
     }
 
     fn kmer_len(&self) -> usize {

@@ -14,7 +14,7 @@
 ///    RightConnectingNode/LeftConnectingNode, merging with AddToRight/AddToLeft
 use crate::contig::ContigSequence;
 use crate::counter::KmerCount;
-use crate::kmer::Kmer;
+use crate::kmer::{Kmer, KmerN};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 fn debug_connect_fragments_enabled() -> bool {
@@ -567,20 +567,28 @@ impl LinkedContig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct OrientedKmerKeyN<const N: usize> {
+    canonical: KmerN<N>,
+    minus: bool,
+}
+
 /// Graph-node-like key for a k-mer: canonical sequence plus a strand bit.
-/// This mirrors C++ `DBGraph::GetNode(kmer)` semantics closely enough for
-/// `ConnectFragments`, where equality is on graph `Node`, not raw sequence.
-fn oriented_kmer_key(kmer: &Kmer, kmer_len: usize) -> Vec<u64> {
-    let precision = kmer_len.div_ceil(32);
+/// This mirrors C++ `DBGraph::GetNode(kmer)` semantics for `ConnectFragments`,
+/// where equality is on graph `Node`, not raw sequence.
+fn oriented_kmer_key_n<const N: usize>(kmer: &Kmer, kmer_len: usize) -> OrientedKmerKeyN<N> {
     let rk = kmer.revcomp(kmer_len);
-    let (canonical, minus) = if *kmer < rk {
-        (kmer.as_words()[..precision].to_vec(), 0u64)
+    if *kmer < rk {
+        OrientedKmerKeyN {
+            canonical: KmerN::from_runtime(kmer),
+            minus: false,
+        }
     } else {
-        (rk.as_words()[..precision].to_vec(), 1u64)
-    };
-    let mut key = canonical;
-    key.push(minus);
-    key
+        OrientedKmerKeyN {
+            canonical: KmerN::from_runtime(&rk),
+            minus: true,
+        }
+    }
 }
 
 /// Connect fragments using denied-node matching and chain walking.
@@ -600,7 +608,7 @@ pub fn connect_fragments_with_graph(contigs: &mut Vec<LinkedContig>, kmers: &Kme
     connect_fragments_impl(contigs, Some(kmers));
 }
 
-fn graph_checked_kmer(
+fn graph_checked_kmer_n<const N: usize>(
     kmer: Option<Kmer>,
     kmers: Option<&KmerCount>,
     kmer_len: usize,
@@ -609,9 +617,10 @@ fn graph_checked_kmer(
     let Some(kmers) = kmers else {
         return Some(kmer);
     };
-    let rk = kmer.revcomp(kmer_len);
-    let canonical = if kmer < rk { kmer } else { rk };
-    let idx = kmers.find(&canonical);
+    let compact = KmerN::<N>::from_runtime(&kmer);
+    let rk = compact.revcomp(kmer_len);
+    let canonical = if compact < rk { compact } else { rk };
+    let idx = kmers.find_n(&canonical);
     if idx < kmers.size() {
         Some(kmer)
     } else {
@@ -620,13 +629,23 @@ fn graph_checked_kmer(
 }
 
 fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCount>) {
-    use std::collections::HashMap;
-
     if contigs.len() < 2 {
         return;
     }
 
     let kmer_len = contigs[0].kmer_len;
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        connect_fragments_impl_n::<N>(contigs, kmers, kmer_len)
+    });
+}
+
+fn connect_fragments_impl_n<const N: usize>(
+    contigs: &mut Vec<LinkedContig>,
+    kmers: Option<&KmerCount>,
+    kmer_len: usize,
+) {
+    use std::collections::HashMap;
+
     let debug = debug_connect_fragments_enabled();
     let verbose = std::env::var_os("SKESA_DEBUG_CONNECT_FRAGMENTS_VERBOSE").is_some();
     if debug {
@@ -655,9 +674,9 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
 
     // Phase 2: Build denied node maps and handle collisions
     // We process contigs one by one. On collision, propagate link info.
-    // Key: canonical kmer words -> index in result list
-    let mut denied_left: HashMap<Vec<u64>, usize> = HashMap::new();
-    let mut denied_right: HashMap<Vec<u64>, usize> = HashMap::new();
+    // Key: canonical kmer plus strand bit -> index in result list.
+    let mut denied_left: HashMap<OrientedKmerKeyN<N>, usize> = HashMap::new();
+    let mut denied_right: HashMap<OrientedKmerKeyN<N>, usize> = HashMap::new();
     let mut removed: Vec<bool> = vec![false; contigs.len()];
 
     for i in (0..contigs.len()).rev() {
@@ -667,7 +686,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
 
         // Handle left denied node collision
         if let Some(nl) = contigs[i].next_left {
-            let key = oriented_kmer_key(&nl, kmer_len);
+            let key = oriented_kmer_key_n::<N>(&nl, kmer_len);
             if let Some(&other_idx) = denied_left.get(&key) {
                 if !removed[other_idx] {
                     // Collision: both have the same left denied node
@@ -689,7 +708,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                         contigs[i].left_link_is_parent = contigs[other_idx].left_link_is_parent;
                         // Remove other from denied_right if present
                         if let Some(nr) = contigs[other_idx].next_right {
-                            let rkey = oriented_kmer_key(&nr, kmer_len);
+                            let rkey = oriented_kmer_key_n::<N>(&nr, kmer_len);
                             denied_right.remove(&rkey);
                         }
                         removed[other_idx] = true;
@@ -707,7 +726,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
 
         // Handle right denied node collision
         if let Some(nr) = contigs[i].next_right {
-            let key = oriented_kmer_key(&nr, kmer_len);
+            let key = oriented_kmer_key_n::<N>(&nr, kmer_len);
             if let Some(&other_idx) = denied_right.get(&key) {
                 if !removed[other_idx] {
                     let has_right_link_i = contigs[i].right_link.is_some();
@@ -719,7 +738,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                         contigs[other_idx].right_link = contigs[i].right_link;
                         contigs[other_idx].right_link_is_parent = contigs[i].right_link_is_parent;
                         if let Some(nl) = contigs[i].next_left {
-                            let lkey = oriented_kmer_key(&nl, kmer_len);
+                            let lkey = oriented_kmer_key_n::<N>(&nl, kmer_len);
                             denied_left.remove(&lkey);
                         }
                         removed[i] = true;
@@ -727,7 +746,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                         contigs[i].right_link = contigs[other_idx].right_link;
                         contigs[i].right_link_is_parent = contigs[other_idx].right_link_is_parent;
                         if let Some(nl) = contigs[other_idx].next_left {
-                            let lkey = oriented_kmer_key(&nl, kmer_len);
+                            let lkey = oriented_kmer_key_n::<N>(&nl, kmer_len);
                             denied_left.remove(&lkey);
                         }
                         removed[other_idx] = true;
@@ -749,11 +768,11 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
 
         // Remove this contig's own entries from maps so we don't self-match
         if let Some(nr) = contigs[i].next_right {
-            let key = oriented_kmer_key(&nr, kmer_len);
+            let key = oriented_kmer_key_n::<N>(&nr, kmer_len);
             denied_right.remove(&key);
         }
         if let Some(nl) = contigs[i].next_left {
-            let key = oriented_kmer_key(&nl, kmer_len);
+            let key = oriented_kmer_key_n::<N>(&nl, kmer_len);
             denied_left.remove(&key);
         }
 
@@ -764,9 +783,9 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
             // Try to extend right
             if contigs[i].next_right.is_some() {
                 if let Some(rnode) =
-                    graph_checked_kmer(contigs[i].right_connecting_kmer(), kmers, kmer_len)
+                    graph_checked_kmer_n::<N>(contigs[i].right_connecting_kmer(), kmers, kmer_len)
                 {
-                    let rkey = oriented_kmer_key(&rnode, kmer_len);
+                    let rkey = oriented_kmer_key_n::<N>(&rnode, kmer_len);
                     // Check denied_left_nodes for a match
                     if let Some(&j) = denied_left.get(&rkey) {
                         if !removed[j] && j != i {
@@ -785,7 +804,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                             keep_doing = true;
                             // Remove j's right entry from map
                             if let Some(nr) = contigs[j].next_right {
-                                denied_right.remove(&oriented_kmer_key(&nr, kmer_len));
+                                denied_right.remove(&oriented_kmer_key_n::<N>(&nr, kmer_len));
                             }
                             let other = contigs[j].clone();
                             contigs[i].add_to_right(&other);
@@ -796,7 +815,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                     }
                     // Also check reverse complement in denied_right
                     let rc_rnode = rnode.revcomp(kmer_len);
-                    let rc_key = oriented_kmer_key(&rc_rnode, kmer_len);
+                    let rc_key = oriented_kmer_key_n::<N>(&rc_rnode, kmer_len);
                     if let Some(&j) = denied_right.get(&rc_key) {
                         if !removed[j] && j != i {
                             if verbose {
@@ -810,7 +829,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                             }
                             keep_doing = true;
                             if let Some(nl) = contigs[j].next_left {
-                                denied_left.remove(&oriented_kmer_key(&nl, kmer_len));
+                                denied_left.remove(&oriented_kmer_key_n::<N>(&nl, kmer_len));
                             }
                             contigs[j].reverse_complement();
                             let other = contigs[j].clone();
@@ -826,9 +845,9 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
             // Try to extend left
             if contigs[i].next_left.is_some() {
                 if let Some(lnode) =
-                    graph_checked_kmer(contigs[i].left_connecting_kmer(), kmers, kmer_len)
+                    graph_checked_kmer_n::<N>(contigs[i].left_connecting_kmer(), kmers, kmer_len)
                 {
-                    let lkey = oriented_kmer_key(&lnode, kmer_len);
+                    let lkey = oriented_kmer_key_n::<N>(&lnode, kmer_len);
                     // Check denied_right_nodes for match
                     if let Some(&j) = denied_right.get(&lkey) {
                         if !removed[j] && j != i {
@@ -843,7 +862,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                             }
                             keep_doing = true;
                             if let Some(nl) = contigs[j].next_left {
-                                denied_left.remove(&oriented_kmer_key(&nl, kmer_len));
+                                denied_left.remove(&oriented_kmer_key_n::<N>(&nl, kmer_len));
                             }
                             let other = contigs[j].clone();
                             contigs[i].add_to_left(&other);
@@ -854,7 +873,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                     }
                     // Also check reverse complement in denied_left
                     let rc_lnode = lnode.revcomp(kmer_len);
-                    let rc_key = oriented_kmer_key(&rc_lnode, kmer_len);
+                    let rc_key = oriented_kmer_key_n::<N>(&rc_lnode, kmer_len);
                     if let Some(&j) = denied_left.get(&rc_key) {
                         if !removed[j] && j != i {
                             if verbose {
@@ -868,7 +887,7 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
                             }
                             keep_doing = true;
                             if let Some(nr) = contigs[j].next_right {
-                                denied_right.remove(&oriented_kmer_key(&nr, kmer_len));
+                                denied_right.remove(&oriented_kmer_key_n::<N>(&nr, kmer_len));
                             }
                             contigs[j].reverse_complement();
                             let other = contigs[j].clone();
@@ -885,10 +904,10 @@ fn connect_fragments_impl(contigs: &mut Vec<LinkedContig>, kmers: Option<&KmerCo
         // Check for circular contigs
         if let (Some(nr), Some(_nl)) = (contigs[i].next_right, contigs[i].next_left) {
             if let Some(lck) =
-                graph_checked_kmer(contigs[i].left_connecting_kmer(), kmers, kmer_len)
+                graph_checked_kmer_n::<N>(contigs[i].left_connecting_kmer(), kmers, kmer_len)
             {
-                let nr_key = oriented_kmer_key(&nr, kmer_len);
-                let lc_key = oriented_kmer_key(&lck, kmer_len);
+                let nr_key = oriented_kmer_key_n::<N>(&nr, kmer_len);
+                let lc_key = oriented_kmer_key_n::<N>(&lck, kmer_len);
                 if nr_key == lc_key && contigs[i].len_max() >= 2 * kmer_len - 1 {
                     contigs[i].seq.circular = true;
                     crate::assembler::rotate_circular_contig_to_min_kmer(
@@ -1226,6 +1245,35 @@ mod tests {
             1,
             "Should merge into 1 contig, got {}",
             contigs.len()
+        );
+    }
+
+    #[test]
+    fn test_graph_checked_kmer_precision_two_uses_compact_lookup() {
+        let kmer_len = 33;
+        let present = Kmer::from_kmer_str("ACGTACGTACGTACGTACGTACGTACGTACGTA");
+        let missing = Kmer::from_kmer_str("TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT");
+        let canonical = {
+            let kmer = KmerN::<2>::from_runtime(&present);
+            let rkmer = kmer.revcomp(kmer_len);
+            if kmer < rkmer {
+                kmer
+            } else {
+                rkmer
+            }
+        };
+        let mut kmers = KmerCount::new(kmer_len);
+        kmers.push_back(&canonical.into_runtime(kmer_len), 1);
+        kmers.sort_and_uniq(0);
+        kmers.build_hash_index();
+
+        assert_eq!(
+            graph_checked_kmer_n::<2>(Some(present), Some(&kmers), kmer_len),
+            Some(present)
+        );
+        assert_eq!(
+            graph_checked_kmer_n::<2>(Some(missing), Some(&kmers), kmer_len),
+            None
         );
     }
 

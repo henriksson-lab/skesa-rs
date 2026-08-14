@@ -1,8 +1,10 @@
 use std::process::Command;
 
+use skesa_rs::genetic_code::GeneticCode;
 use skesa_rs::glb_align::{band_align, glb_align, lcl_align, vari_band_align, SMatrix};
 use skesa_rs::graph_io::{read_hash_graph_entries, HashGraphEntry};
 use skesa_rs::kmer::Kmer;
+use skesa_rs::nuc_prot_align::lcl_align_na_to_aa;
 use skesa_rs::read_holder::ReadHolder;
 
 fn cargo_bin() -> std::path::PathBuf {
@@ -4966,6 +4968,139 @@ fn cpp_alignment_exhaustive_short_sequence_probe_matches_rust() {
 
 #[test]
 #[ignore = "requires c++ compiler executable"]
+fn cpp_nuc_prot_align_probe_matches_rust() {
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let probe_src = manifest.join("tests/cpp/nuc_prot_align_probe.cpp");
+    let probe_bin = unique_temp_path("cpp_nuc_prot_align_probe", "bin");
+
+    let compile = Command::new("c++")
+        .args([
+            "-std=c++11",
+            "-D",
+            "NO_NGS",
+            "-I",
+            manifest.join("SKESA").to_str().unwrap(),
+            probe_src.to_str().unwrap(),
+            manifest.join("SKESA/glb_align.cpp").to_str().unwrap(),
+            "-o",
+            probe_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to compile C++ nucleotide-protein alignment probe");
+    assert!(
+        compile.status.success(),
+        "C++ nucleotide-protein alignment probe compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let output = Command::new(&probe_bin)
+        .output()
+        .expect("failed to run C++ nucleotide-protein alignment probe");
+    assert!(
+        output.status.success(),
+        "C++ nucleotide-protein alignment probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let blosum62 = SMatrix::new_blosum62();
+    let mut rows = 0usize;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        rows += 1;
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert_eq!(
+            fields.len(),
+            15,
+            "malformed C++ nucleotide-protein row: {line}"
+        );
+        let name = fields[0];
+        let query = fields[1].as_bytes();
+        let subject = fields[2].as_bytes();
+        let rho: i32 = fields[3].parse().unwrap();
+        let sigma: i32 = fields[4].parse().unwrap();
+        let rhofs: i32 = fields[5].parse().unwrap();
+        let genetic_code = match name {
+            "alt_start_code2" => GeneticCode::new(2).unwrap(),
+            _ => GeneticCode::new(1).unwrap(),
+        };
+
+        let cigar = lcl_align_na_to_aa(
+            query,
+            subject,
+            rho,
+            sigma,
+            rhofs,
+            &blosum62.matrix,
+            &genetic_code,
+        );
+        assert_eq!(
+            cigar.cigar_string_with_soft_clip(0, query.len()),
+            fields[6],
+            "CIGAR mismatch for {line}"
+        );
+        assert_eq!(
+            cigar.query_range(),
+            (
+                fields[7].parse::<i32>().unwrap(),
+                fields[8].parse::<i32>().unwrap()
+            ),
+            "query range mismatch for {line}"
+        );
+        assert_eq!(
+            cigar.subject_range(),
+            (
+                fields[9].parse::<i32>().unwrap(),
+                fields[10].parse::<i32>().unwrap()
+            ),
+            "subject range mismatch for {line}"
+        );
+        let (query_align, subject_align) = cigar.to_align(query, subject);
+        assert_eq!(
+            String::from_utf8(query_align).unwrap(),
+            fields[11],
+            "query alignment mismatch for {line}"
+        );
+        assert_eq!(
+            String::from_utf8(subject_align).unwrap(),
+            fields[12],
+            "subject alignment mismatch for {line}"
+        );
+        assert_eq!(
+            cigar.score(
+                query,
+                subject,
+                rho,
+                sigma,
+                rhofs,
+                &blosum62.matrix,
+                &genetic_code
+            ),
+            fields[13].parse::<i32>().unwrap(),
+            "score mismatch for {line}"
+        );
+
+        let mut printed = Vec::new();
+        cigar
+            .print_align(
+                query,
+                subject,
+                &blosum62.matrix,
+                &genetic_code,
+                &mut printed,
+            )
+            .unwrap();
+        let printed = String::from_utf8(printed)
+            .unwrap()
+            .replace('\n', "\\n")
+            .replace('\t', "\\t");
+        assert_eq!(printed, fields[14], "PrintAlign mismatch for {line}");
+    }
+    assert_eq!(rows, 8);
+
+    let _ = std::fs::remove_file(&probe_bin);
+}
+
+#[test]
+#[ignore = "requires c++ compiler executable"]
 fn cpp_loader_reads_rust_sorted_graph() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let loader_src = manifest.join("tests/cpp/load_sorted_graph.cpp");
@@ -5213,6 +5348,418 @@ fn skesa_accepts_cpp_fasta_fastq_input_spellings() {
         );
         let _ = std::fs::remove_file(&tmp_out);
     }
+}
+
+#[test]
+fn saute_cli_runs_translated_first_pass_instead_of_stub() {
+    let bin = cargo_bin();
+    let reads = unique_temp_path("rust_saute_smoke_reads", "fasta");
+    let targets = unique_temp_path("rust_saute_smoke_targets", "fasta");
+    let gfa = unique_temp_path("rust_saute_smoke", "gfa");
+    let all = unique_temp_path("rust_saute_smoke_all", "fasta");
+    let selected = unique_temp_path("rust_saute_smoke_selected", "fasta");
+
+    std::fs::write(&reads, ">r1\nACGTGG\n>r2\nACGTGG\n>r3\nACGTGG\n").unwrap();
+    std::fs::write(&targets, ">target1\nACGTGGACGTGG\n").unwrap();
+
+    let output = Command::new(&bin)
+        .args([
+            "saute",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--gfa",
+            gfa.to_str().unwrap(),
+            "--all_variants",
+            all.to_str().unwrap(),
+            "--selected_variants",
+            selected.to_str().unwrap(),
+            "--kmer",
+            "3",
+            "--secondary_kmer",
+            "3",
+            "--min_count",
+            "1",
+            "--vector_percent",
+            "1.0",
+            "--cores",
+            "1",
+            "--target_coverage",
+            "0.5",
+            "--no_filter_by_reads",
+            "--no_filter_by_pairs",
+        ])
+        .output()
+        .expect("failed to run Rust saute");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "saute failed: {stderr}");
+    assert!(!stderr.contains("not yet parity-supported"), "{stderr}");
+    assert!(stderr.contains("DONE"), "{stderr}");
+    assert!(gfa.exists());
+    assert!(all.exists());
+    assert!(selected.exists());
+
+    let _ = std::fs::remove_file(reads);
+    let _ = std::fs::remove_file(targets);
+    let _ = std::fs::remove_file(gfa);
+    let _ = std::fs::remove_file(all);
+    let _ = std::fs::remove_file(selected);
+}
+
+#[test]
+fn saute_prot_cli_runs_translated_first_pass_instead_of_stub() {
+    let bin = cargo_bin();
+    let reads = unique_temp_path("rust_saute_prot_smoke_reads", "fasta");
+    let targets = unique_temp_path("rust_saute_prot_smoke_targets", "fasta");
+    let gfa = unique_temp_path("rust_saute_prot_smoke", "gfa");
+    let all = unique_temp_path("rust_saute_prot_smoke_all", "fasta");
+    let selected = unique_temp_path("rust_saute_prot_smoke_selected", "fasta");
+
+    std::fs::write(&reads, ">r1\nATGGCT\n>r2\nATGGCT\n>r3\nATGGCT\n").unwrap();
+    std::fs::write(&targets, ">target1\nMA\n").unwrap();
+
+    let output = Command::new(&bin)
+        .args([
+            "saute-prot",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--gfa",
+            gfa.to_str().unwrap(),
+            "--all_variants",
+            all.to_str().unwrap(),
+            "--selected_variants",
+            selected.to_str().unwrap(),
+            "--genetic_code",
+            "1",
+            "--kmer",
+            "3",
+            "--secondary_kmer",
+            "3",
+            "--min_count",
+            "1",
+            "--vector_percent",
+            "1.0",
+            "--cores",
+            "1",
+            "--target_coverage",
+            "0.5",
+            "--no_filter_by_reads",
+            "--no_filter_by_pairs",
+        ])
+        .output()
+        .expect("failed to run Rust saute-prot");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "saute-prot failed: {stderr}");
+    assert!(!stderr.contains("not yet parity-supported"), "{stderr}");
+    assert!(stderr.contains("DONE"), "{stderr}");
+    assert!(gfa.exists());
+    assert!(all.exists());
+    assert!(selected.exists());
+
+    let _ = std::fs::remove_file(reads);
+    let _ = std::fs::remove_file(targets);
+    let _ = std::fs::remove_file(gfa);
+    let _ = std::fs::remove_file(all);
+    let _ = std::fs::remove_file(selected);
+}
+
+fn assert_rust_saute_fixture(
+    case_name: &str,
+    reads_name: &str,
+    targets_name: &str,
+    expected_prefix: &str,
+    extra_args: &[&str],
+) {
+    let bin = cargo_bin();
+    let data = test_data_dir();
+    let reads = data.join(reads_name);
+    let targets = data.join(targets_name);
+    let expected_gfa = data.join(format!("expected_{expected_prefix}.gfa"));
+    let expected_all = data.join(format!("expected_{expected_prefix}_all_variants.fasta"));
+    let expected_selected = data.join(format!(
+        "expected_{expected_prefix}_selected_variants.fasta"
+    ));
+
+    let tmp_gfa = unique_temp_path(case_name, "gfa");
+    let tmp_all = unique_temp_path(&format!("{case_name}_all"), "fasta");
+    let tmp_selected = unique_temp_path(&format!("{case_name}_selected"), "fasta");
+
+    let mut command = Command::new(&bin);
+    command
+        .arg("saute")
+        .arg("--reads")
+        .arg(&reads)
+        .arg("--targets")
+        .arg(&targets)
+        .arg("--gfa")
+        .arg(&tmp_gfa)
+        .arg("--all_variants")
+        .arg(&tmp_all)
+        .arg("--selected_variants")
+        .arg(&tmp_selected)
+        .args([
+            "--kmer",
+            "21",
+            "--secondary_kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "100",
+            "--cores",
+            "1",
+            "--target_coverage",
+            "0.5",
+        ])
+        .args(extra_args);
+
+    let output = command.output().expect("failed to run Rust saute");
+    assert!(
+        output.status.success(),
+        "Rust saute failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_gfa).expect("failed to read gfa"),
+        std::fs::read_to_string(&expected_gfa).expect("failed to read expected gfa")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_all).expect("failed to read all variants"),
+        std::fs::read_to_string(&expected_all).expect("failed to read expected all variants")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_selected).expect("failed to read selected variants"),
+        std::fs::read_to_string(&expected_selected)
+            .expect("failed to read expected selected variants")
+    );
+
+    let _ = std::fs::remove_file(&tmp_gfa);
+    let _ = std::fs::remove_file(&tmp_all);
+    let _ = std::fs::remove_file(&tmp_selected);
+}
+
+#[test]
+fn rust_saute_exact_target_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_exact",
+        "saute_exact_reads.fasta",
+        "saute_exact_targets.fasta",
+        "saute_exact",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_snp_target_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_snp_target",
+        "saute_snp_target_reads.fasta",
+        "saute_snp_target_targets.fasta",
+        "saute_snp_target",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_indel_target_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_indel_target",
+        "saute_indel_target_reads.fasta",
+        "saute_indel_target_targets.fasta",
+        "saute_indel_target",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_multiple_targets_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_multi_targets",
+        "saute_multi_targets_reads.fasta",
+        "saute_multi_targets_targets.fasta",
+        "saute_multi_targets",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_extend_ends_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_extend_ends",
+        "saute_extend_ends_reads.fasta",
+        "saute_extend_ends_targets.fasta",
+        "saute_extend_ends",
+        &["--extend_ends"],
+    );
+}
+
+#[test]
+fn rust_saute_keep_subgraphs_flag_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_keep_subgraphs",
+        "saute_multi_targets_reads.fasta",
+        "saute_multi_targets_targets.fasta",
+        "saute_multi_targets",
+        &["--keep_subgraphs"],
+    );
+}
+
+#[test]
+fn rust_saute_protect_reference_ends_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_fixture(
+        "rust_saute_protect_reference_ends",
+        "saute_extend_ends_reads.fasta",
+        "saute_extend_ends_targets.fasta",
+        "saute_protect_reference_ends",
+        &["--protect_reference_ends"],
+    );
+}
+
+fn assert_rust_saute_prot_fixture(
+    case_name: &str,
+    reads_name: &str,
+    targets_name: &str,
+    expected_prefix: &str,
+    genetic_code: &str,
+    extra_args: &[&str],
+) {
+    let bin = cargo_bin();
+    let data = test_data_dir();
+    let reads = data.join(reads_name);
+    let targets = data.join(targets_name);
+    let expected_gfa = data.join(format!("expected_{expected_prefix}.gfa"));
+    let expected_all = data.join(format!("expected_{expected_prefix}_all_variants.fasta"));
+    let expected_selected = data.join(format!(
+        "expected_{expected_prefix}_selected_variants.fasta"
+    ));
+
+    let tmp_gfa = unique_temp_path(case_name, "gfa");
+    let tmp_all = unique_temp_path(&format!("{case_name}_all"), "fasta");
+    let tmp_selected = unique_temp_path(&format!("{case_name}_selected"), "fasta");
+
+    let mut command = Command::new(&bin);
+    command
+        .arg("saute-prot")
+        .arg("--reads")
+        .arg(&reads)
+        .arg("--targets")
+        .arg(&targets)
+        .arg("--gfa")
+        .arg(&tmp_gfa)
+        .arg("--all_variants")
+        .arg(&tmp_all)
+        .arg("--selected_variants")
+        .arg(&tmp_selected)
+        .args([
+            "--kmer",
+            "21",
+            "--secondary_kmer",
+            "21",
+            "--min_count",
+            "2",
+            "--vector_percent",
+            "1.0",
+            "--estimated_kmers",
+            "100",
+            "--cores",
+            "1",
+            "--target_coverage",
+            "0.5",
+            "--genetic_code",
+            genetic_code,
+        ])
+        .args(extra_args);
+
+    let output = command.output().expect("failed to run Rust saute-prot");
+    assert!(
+        output.status.success(),
+        "Rust saute-prot failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_gfa).expect("failed to read gfa"),
+        std::fs::read_to_string(&expected_gfa).expect("failed to read expected gfa")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_all).expect("failed to read all variants"),
+        std::fs::read_to_string(&expected_all).expect("failed to read expected all variants")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmp_selected).expect("failed to read selected variants"),
+        std::fs::read_to_string(&expected_selected)
+            .expect("failed to read expected selected variants")
+    );
+
+    let _ = std::fs::remove_file(&tmp_gfa);
+    let _ = std::fs::remove_file(&tmp_all);
+    let _ = std::fs::remove_file(&tmp_selected);
+}
+
+#[test]
+fn rust_saute_prot_standard_code_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_prot_fixture(
+        "rust_saute_prot_standard",
+        "saute_prot_standard_reads.fasta",
+        "saute_prot_standard_targets.fasta",
+        "saute_prot_standard",
+        "1",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_prot_alternate_code_na_target_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_prot_fixture(
+        "rust_saute_prot_alt_code",
+        "saute_prot_alt_code_reads.fasta",
+        "saute_prot_alt_code_targets.fasta",
+        "saute_prot_alt_code",
+        "2",
+        &["--na_targets"],
+    );
+}
+
+#[test]
+fn rust_saute_prot_stop_codon_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_prot_fixture(
+        "rust_saute_prot_stop",
+        "saute_prot_stop_reads.fasta",
+        "saute_prot_stop_targets.fasta",
+        "saute_prot_stop",
+        "1",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_prot_blosum_mismatch_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_prot_fixture(
+        "rust_saute_prot_blosum",
+        "saute_prot_blosum_reads.fasta",
+        "saute_prot_blosum_targets.fasta",
+        "saute_prot_blosum",
+        "1",
+        &[],
+    );
+}
+
+#[test]
+fn rust_saute_prot_frameshift_like_path_fixture_matches_cpp_golden_output() {
+    assert_rust_saute_prot_fixture(
+        "rust_saute_prot_frameshift",
+        "saute_prot_frameshift_reads.fasta",
+        "saute_prot_frameshift_targets.fasta",
+        "saute_prot_frameshift",
+        "1",
+        &["--allow_frameshifts"],
+    );
 }
 
 #[test]

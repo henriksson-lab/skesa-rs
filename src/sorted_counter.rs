@@ -8,7 +8,7 @@
 use crate::counter::{find_val_in, KmerCount};
 use crate::flat_counter::FlatKmerCount;
 use crate::histogram::Bins;
-use crate::kmer::Kmer;
+use crate::kmer::KmerN;
 use crate::large_int::{oahash64, LargeInt};
 use crate::output::{RunOutput, StdioOutput};
 use crate::read_holder::ReadHolder;
@@ -619,37 +619,9 @@ pub fn get_branches_with_output(kmers: &mut KmerCount, kmer_len: usize, output: 
                 }
             });
     } else {
-        let max_kmer = Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
-        let kmers_ref = &*kmers;
-        branches
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(index, branch_byte)| {
-                let (kmer, _count) = kmers_ref.get_kmer_count(index);
-
-                let shifted = (kmer.shl(2)) & max_kmer;
-                for nt in 0..4u64 {
-                    let k = shifted + nt;
-                    let rk = k.revcomp(kmer_len);
-                    let canonical = if k < rk { k } else { rk };
-                    let new_index = kmers_ref.find(&canonical);
-                    if new_index != size && new_index != index {
-                        *branch_byte |= 1 << nt;
-                    }
-                }
-
-                let rkmer = kmer.revcomp(kmer_len);
-                let shifted_r = (rkmer.shl(2)) & max_kmer;
-                for nt in 0..4u64 {
-                    let k = shifted_r + nt;
-                    let rk = k.revcomp(kmer_len);
-                    let canonical = if k < rk { k } else { rk };
-                    let new_index = kmers_ref.find(&canonical);
-                    if new_index != size && new_index != index {
-                        *branch_byte |= 1 << (nt + 4);
-                    }
-                }
-            });
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            get_branches_multiword_n::<N>(kmers, kmer_len, size, &mut branches)
+        });
     }
 
     // Update counts with branch info and plus-strand fraction
@@ -668,6 +640,44 @@ pub fn get_branches_with_output(kmers: &mut KmerCount, kmer_len: usize, output: 
     }
 
     eprintln!("Kmers branching computed for {} kmers", size);
+}
+
+fn get_branches_multiword_n<const N: usize>(
+    kmers: &KmerCount,
+    kmer_len: usize,
+    size: usize,
+    branches: &mut [u8],
+) {
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
+    branches
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(index, branch_byte)| {
+            let (kmer, _count) = kmers.get_kmer_count_n::<N>(index);
+
+            let shifted = kmer.shl(2).bitand(&max_kmer);
+            for nt in 0..4u64 {
+                let k = shifted.add_u64(nt);
+                let rk = k.revcomp(kmer_len);
+                let canonical = if k < rk { k } else { rk };
+                let new_index = kmers.find_n(&canonical);
+                if new_index != size && new_index != index {
+                    *branch_byte |= 1 << nt;
+                }
+            }
+
+            let rkmer = kmer.revcomp(kmer_len);
+            let shifted_r = rkmer.shl(2).bitand(&max_kmer);
+            for nt in 0..4u64 {
+                let k = shifted_r.add_u64(nt);
+                let rk = k.revcomp(kmer_len);
+                let canonical = if k < rk { k } else { rk };
+                let new_index = kmers.find_n(&canonical);
+                if new_index != size && new_index != index {
+                    *branch_byte |= 1 << (nt + 4);
+                }
+            }
+        });
 }
 
 /// Get histogram bins from a sorted k-mer counter

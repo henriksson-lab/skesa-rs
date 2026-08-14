@@ -918,10 +918,11 @@ impl SMatrix {
     /// mismatch_penalty: positive penalty for mismatching bases (e.g., 3)
     pub fn new_dna(match_score: i8, mismatch_penalty: i8) -> Self {
         let mut matrix = [[-mismatch_penalty; 256]; 256];
-        // Set matching scores for all nucleotides (case insensitive, excluding N)
+        // C++ `SMatrix(int,int)` treats any identical uppercase byte except
+        // `N` as a DNA match; this preserves IUPAC ambiguity parity.
         for i in 0..256u16 {
             let c = (i as u8 as char).to_ascii_uppercase() as u8;
-            if c == b'A' || c == b'C' || c == b'G' || c == b'T' {
+            if c != b'N' {
                 for j in 0..256u16 {
                     let d = (j as u8 as char).to_ascii_uppercase() as u8;
                     if c == d {
@@ -1008,6 +1009,8 @@ mod tests {
         let m = SMatrix::new_dna(1, 1);
         assert_eq!(m.matrix[b'A' as usize][b'A' as usize], 1);
         assert_eq!(m.matrix[b'A' as usize][b'C' as usize], -1);
+        assert_eq!(m.matrix[b'Y' as usize][b'y' as usize], 1);
+        assert_eq!(m.matrix[b'N' as usize][b'N' as usize], -1);
     }
 
     fn assert_cpp_alignment_fixture(

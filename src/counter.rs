@@ -17,14 +17,15 @@
 /// accumulated with ordinary wrapping `u64` addition and are assumed not to
 /// exceed `u32::MAX` per k-mer; spilling out of the low 32 bits would carry into
 /// the plus-strand/branching field just as it does in C++.
-use crate::kmer::Kmer;
+use crate::kmer::{Kmer, KmerN};
 
 use rayon::slice::ParallelSliceMut;
 use std::io::{Read, Write};
 
 /// Internal storage. C++ stores `pair<large_t, count>` inline in a sorted
-/// vector; the fixed-array variants preserve that cache behavior for common
-/// k-mer precisions. The boxed fallback keeps unusual precisions correct.
+/// vector; the fixed-array variants preserve that cache behavior for all
+/// supported SKESA k-mer precisions. The boxed fallback is only for unsupported
+/// precision above the translated `Kmer` range.
 enum Storage {
     Flat(Vec<(u64, u64)>),
     Words2(Vec<([u64; 2], u64)>),
@@ -34,6 +35,14 @@ enum Storage {
     Words6(Vec<([u64; 6], u64)>),
     Words7(Vec<([u64; 7], u64)>),
     Words8(Vec<([u64; 8], u64)>),
+    Words9(Vec<([u64; 9], u64)>),
+    Words10(Vec<([u64; 10], u64)>),
+    Words11(Vec<([u64; 11], u64)>),
+    Words12(Vec<([u64; 12], u64)>),
+    Words13(Vec<([u64; 13], u64)>),
+    Words14(Vec<([u64; 14], u64)>),
+    Words15(Vec<([u64; 15], u64)>),
+    Words16(Vec<([u64; 16], u64)>),
     General(Vec<(Box<[u64]>, u64)>),
 }
 
@@ -48,6 +57,14 @@ macro_rules! storage_match {
             Storage::Words6($v) => $body,
             Storage::Words7($v) => $body,
             Storage::Words8($v) => $body,
+            Storage::Words9($v) => $body,
+            Storage::Words10($v) => $body,
+            Storage::Words11($v) => $body,
+            Storage::Words12($v) => $body,
+            Storage::Words13($v) => $body,
+            Storage::Words14($v) => $body,
+            Storage::Words15($v) => $body,
+            Storage::Words16($v) => $body,
             Storage::General($v) => $body,
         }
     };
@@ -83,6 +100,14 @@ pub(crate) fn find_val_in(v: &[(u64, u64)], val: u64) -> usize {
 fn find_inline<const N: usize>(v: &[([u64; N], u64)], kmer: &Kmer) -> usize {
     let key = copy_words::<N>(kmer.as_words());
     match v.binary_search_by_key(&key, |e| e.0) {
+        Ok(idx) => idx,
+        Err(_) => v.len(),
+    }
+}
+
+#[inline(always)]
+fn find_inline_words<const N: usize>(v: &[([u64; N], u64)], key: &[u64]) -> usize {
+    match v.binary_search_by(|e| e.0.as_slice().cmp(key)) {
         Ok(idx) => idx,
         Err(_) => v.len(),
     }
@@ -220,6 +245,14 @@ impl KmerCount {
             6 => Storage::Words6(Vec::new()),
             7 => Storage::Words7(Vec::new()),
             8 => Storage::Words8(Vec::new()),
+            9 => Storage::Words9(Vec::new()),
+            10 => Storage::Words10(Vec::new()),
+            11 => Storage::Words11(Vec::new()),
+            12 => Storage::Words12(Vec::new()),
+            13 => Storage::Words13(Vec::new()),
+            14 => Storage::Words14(Vec::new()),
+            15 => Storage::Words15(Vec::new()),
+            16 => Storage::Words16(Vec::new()),
             _ => Storage::General(Vec::new()),
         };
         KmerCount {
@@ -268,33 +301,59 @@ impl KmerCount {
         size_hint: usize,
     ) -> Self {
         let precision = kmer_len.div_ceil(32);
-        if precision == 1 {
-            let mut entries = Vec::with_capacity(size_hint);
-            entries.extend(iter);
-            KmerCount {
-                storage: Storage::Flat(entries),
-                kmer_len,
-                precision,
+        macro_rules! from_flat_inline {
+            ($n:literal, $variant:ident, $iter:expr) => {{
+                let mut entries = Vec::with_capacity(size_hint);
+                entries.extend($iter.map(|(val, count)| {
+                    let mut key = [0; $n];
+                    key[0] = val;
+                    (key, count)
+                }));
+                KmerCount {
+                    storage: Storage::$variant(entries),
+                    kmer_len,
+                    precision,
+                }
+            }};
+        }
+
+        match precision {
+            1 => {
+                let mut entries = Vec::with_capacity(size_hint);
+                entries.extend(iter);
+                KmerCount {
+                    storage: Storage::Flat(entries),
+                    kmer_len,
+                    precision,
+                }
             }
-        } else if precision == 2 {
-            let mut entries = Vec::with_capacity(size_hint);
-            entries.extend(iter.map(|(val, count)| ([val, 0], count)));
-            KmerCount {
-                storage: Storage::Words2(entries),
-                kmer_len,
-                precision,
-            }
-        } else {
-            let mut entries = Vec::with_capacity(size_hint);
-            for (val, count) in iter {
-                let mut key = vec![0; precision].into_boxed_slice();
-                key[0] = val;
-                entries.push((key, count));
-            }
-            KmerCount {
-                storage: Storage::General(entries),
-                kmer_len,
-                precision,
+            2 => from_flat_inline!(2, Words2, iter),
+            3 => from_flat_inline!(3, Words3, iter),
+            4 => from_flat_inline!(4, Words4, iter),
+            5 => from_flat_inline!(5, Words5, iter),
+            6 => from_flat_inline!(6, Words6, iter),
+            7 => from_flat_inline!(7, Words7, iter),
+            8 => from_flat_inline!(8, Words8, iter),
+            9 => from_flat_inline!(9, Words9, iter),
+            10 => from_flat_inline!(10, Words10, iter),
+            11 => from_flat_inline!(11, Words11, iter),
+            12 => from_flat_inline!(12, Words12, iter),
+            13 => from_flat_inline!(13, Words13, iter),
+            14 => from_flat_inline!(14, Words14, iter),
+            15 => from_flat_inline!(15, Words15, iter),
+            16 => from_flat_inline!(16, Words16, iter),
+            _ => {
+                let mut entries = Vec::with_capacity(size_hint);
+                for (val, count) in iter {
+                    let mut key = vec![0; precision].into_boxed_slice();
+                    key[0] = val;
+                    entries.push((key, count));
+                }
+                KmerCount {
+                    storage: Storage::General(entries),
+                    kmer_len,
+                    precision,
+                }
             }
         }
     }
@@ -310,6 +369,14 @@ impl KmerCount {
             Storage::Words6(v) => v.push((copy_words::<6>(kmer.as_words()), count)),
             Storage::Words7(v) => v.push((copy_words::<7>(kmer.as_words()), count)),
             Storage::Words8(v) => v.push((copy_words::<8>(kmer.as_words()), count)),
+            Storage::Words9(v) => v.push((copy_words::<9>(kmer.as_words()), count)),
+            Storage::Words10(v) => v.push((copy_words::<10>(kmer.as_words()), count)),
+            Storage::Words11(v) => v.push((copy_words::<11>(kmer.as_words()), count)),
+            Storage::Words12(v) => v.push((copy_words::<12>(kmer.as_words()), count)),
+            Storage::Words13(v) => v.push((copy_words::<13>(kmer.as_words()), count)),
+            Storage::Words14(v) => v.push((copy_words::<14>(kmer.as_words()), count)),
+            Storage::Words15(v) => v.push((copy_words::<15>(kmer.as_words()), count)),
+            Storage::Words16(v) => v.push((copy_words::<16>(kmer.as_words()), count)),
             Storage::General(v) => {
                 v.push((
                     kmer.as_words()[..self.precision]
@@ -341,6 +408,14 @@ impl KmerCount {
             (Storage::Words6(a), Storage::Words6(b)) => a.extend_from_slice(b),
             (Storage::Words7(a), Storage::Words7(b)) => a.extend_from_slice(b),
             (Storage::Words8(a), Storage::Words8(b)) => a.extend_from_slice(b),
+            (Storage::Words9(a), Storage::Words9(b)) => a.extend_from_slice(b),
+            (Storage::Words10(a), Storage::Words10(b)) => a.extend_from_slice(b),
+            (Storage::Words11(a), Storage::Words11(b)) => a.extend_from_slice(b),
+            (Storage::Words12(a), Storage::Words12(b)) => a.extend_from_slice(b),
+            (Storage::Words13(a), Storage::Words13(b)) => a.extend_from_slice(b),
+            (Storage::Words14(a), Storage::Words14(b)) => a.extend_from_slice(b),
+            (Storage::Words15(a), Storage::Words15(b)) => a.extend_from_slice(b),
+            (Storage::Words16(a), Storage::Words16(b)) => a.extend_from_slice(b),
             (Storage::General(a), Storage::General(b)) => a.extend_from_slice(b),
             _ => panic!("Cannot push between different storage types"),
         }
@@ -357,6 +432,14 @@ impl KmerCount {
             (Storage::Words6(a), Storage::Words6(b)) => a.append(b),
             (Storage::Words7(a), Storage::Words7(b)) => a.append(b),
             (Storage::Words8(a), Storage::Words8(b)) => a.append(b),
+            (Storage::Words9(a), Storage::Words9(b)) => a.append(b),
+            (Storage::Words10(a), Storage::Words10(b)) => a.append(b),
+            (Storage::Words11(a), Storage::Words11(b)) => a.append(b),
+            (Storage::Words12(a), Storage::Words12(b)) => a.append(b),
+            (Storage::Words13(a), Storage::Words13(b)) => a.append(b),
+            (Storage::Words14(a), Storage::Words14(b)) => a.append(b),
+            (Storage::Words15(a), Storage::Words15(b)) => a.append(b),
+            (Storage::Words16(a), Storage::Words16(b)) => a.append(b),
             (Storage::General(a), Storage::General(b)) => a.append(b),
             _ => panic!("Cannot append between different storage types"),
         }
@@ -389,8 +472,93 @@ impl KmerCount {
             Storage::Words6(v) => find_inline::<6>(v, kmer),
             Storage::Words7(v) => find_inline::<7>(v, kmer),
             Storage::Words8(v) => find_inline::<8>(v, kmer),
+            Storage::Words9(v) => find_inline::<9>(v, kmer),
+            Storage::Words10(v) => find_inline::<10>(v, kmer),
+            Storage::Words11(v) => find_inline::<11>(v, kmer),
+            Storage::Words12(v) => find_inline::<12>(v, kmer),
+            Storage::Words13(v) => find_inline::<13>(v, kmer),
+            Storage::Words14(v) => find_inline::<14>(v, kmer),
+            Storage::Words15(v) => find_inline::<15>(v, kmer),
+            Storage::Words16(v) => find_inline::<16>(v, kmer),
             Storage::General(v) => {
                 let key = &kmer.as_words()[..self.precision];
+                match v.binary_search_by(|e| (*e.0).cmp(key)) {
+                    Ok(idx) => idx,
+                    Err(_) => v.len(),
+                }
+            }
+        }
+    }
+
+    /// Precision-dispatched variant of `find` for hot template-equivalent
+    /// paths that already know the active k-mer precision.
+    #[inline(always)]
+    pub(crate) fn find_n<const N: usize>(&self, kmer: &KmerN<N>) -> usize {
+        debug_assert_eq!(self.precision, N);
+        match &self.storage {
+            Storage::Flat(v) => find_val_in(v, kmer.get_val()),
+            Storage::Words2(v) => {
+                debug_assert_eq!(N, 2);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words3(v) => {
+                debug_assert_eq!(N, 3);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words4(v) => {
+                debug_assert_eq!(N, 4);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words5(v) => {
+                debug_assert_eq!(N, 5);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words6(v) => {
+                debug_assert_eq!(N, 6);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words7(v) => {
+                debug_assert_eq!(N, 7);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words8(v) => {
+                debug_assert_eq!(N, 8);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words9(v) => {
+                debug_assert_eq!(N, 9);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words10(v) => {
+                debug_assert_eq!(N, 10);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words11(v) => {
+                debug_assert_eq!(N, 11);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words12(v) => {
+                debug_assert_eq!(N, 12);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words13(v) => {
+                debug_assert_eq!(N, 13);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words14(v) => {
+                debug_assert_eq!(N, 14);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words15(v) => {
+                debug_assert_eq!(N, 15);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::Words16(v) => {
+                debug_assert_eq!(N, 16);
+                find_inline_words(v, kmer.as_words())
+            }
+            Storage::General(v) => {
+                let key = &kmer.as_words()[..self.precision.min(N)];
                 match v.binary_search_by(|e| (*e.0).cmp(key)) {
                     Ok(idx) => idx,
                     Err(_) => v.len(),
@@ -427,6 +595,14 @@ impl KmerCount {
             Storage::Words6(v) => v[index].1 = count,
             Storage::Words7(v) => v[index].1 = count,
             Storage::Words8(v) => v[index].1 = count,
+            Storage::Words9(v) => v[index].1 = count,
+            Storage::Words10(v) => v[index].1 = count,
+            Storage::Words11(v) => v[index].1 = count,
+            Storage::Words12(v) => v[index].1 = count,
+            Storage::Words13(v) => v[index].1 = count,
+            Storage::Words14(v) => v[index].1 = count,
+            Storage::Words15(v) => v[index].1 = count,
+            Storage::Words16(v) => v[index].1 = count,
             Storage::General(v) => v[index].1 = count,
         }
     }
@@ -443,6 +619,14 @@ impl KmerCount {
             Storage::Words6(v) => v[index].1,
             Storage::Words7(v) => v[index].1,
             Storage::Words8(v) => v[index].1,
+            Storage::Words9(v) => v[index].1,
+            Storage::Words10(v) => v[index].1,
+            Storage::Words11(v) => v[index].1,
+            Storage::Words12(v) => v[index].1,
+            Storage::Words13(v) => v[index].1,
+            Storage::Words14(v) => v[index].1,
+            Storage::Words15(v) => v[index].1,
+            Storage::Words16(v) => v[index].1,
             Storage::General(v) => v[index].1,
         }
     }
@@ -496,11 +680,139 @@ impl KmerCount {
                 kmer.copy_words_from(&key);
                 (kmer, count)
             }
+            Storage::Words9(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words10(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words11(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words12(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words13(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words14(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words15(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
+            Storage::Words16(v) => {
+                let (key, count) = v[index];
+                let mut kmer = Kmer::zero(self.kmer_len);
+                kmer.copy_words_from(&key);
+                (kmer, count)
+            }
             Storage::General(v) => {
                 let (ref key, count) = v[index];
                 let mut kmer = Kmer::zero(self.kmer_len);
                 kmer.copy_words_from(key);
                 (kmer, count)
+            }
+        }
+    }
+
+    /// Get kmer and count at index using precision-specialized storage.
+    ///
+    /// This is the Rust const-generic equivalent of accessing
+    /// `TKmerCount<LargeInt<N>>` entries in C++; callers dispatch once on
+    /// k-mer precision and then avoid inflating every row to the runtime `Kmer`
+    /// enum.
+    pub fn get_kmer_count_n<const N: usize>(&self, index: usize) -> (KmerN<N>, u64) {
+        debug_assert_eq!(self.precision, N);
+        match &self.storage {
+            Storage::Flat(v) => {
+                let (val, count) = v[index];
+                (KmerN::from_words(&[val]), count)
+            }
+            Storage::Words2(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words3(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words4(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words5(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words6(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words7(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words8(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words9(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words10(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words11(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words12(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words13(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words14(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words15(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::Words16(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
+            }
+            Storage::General(v) => {
+                let (key, count) = &v[index];
+                (KmerN::from_words(key), *count)
             }
         }
     }
@@ -522,6 +834,14 @@ impl KmerCount {
             Storage::Words6(v) => sort_inline(v),
             Storage::Words7(v) => sort_inline(v),
             Storage::Words8(v) => sort_inline(v),
+            Storage::Words9(v) => sort_inline(v),
+            Storage::Words10(v) => sort_inline(v),
+            Storage::Words11(v) => sort_inline(v),
+            Storage::Words12(v) => sort_inline(v),
+            Storage::Words13(v) => sort_inline(v),
+            Storage::Words14(v) => sort_inline(v),
+            Storage::Words15(v) => sort_inline(v),
+            Storage::Words16(v) => sort_inline(v),
             Storage::General(v) => {
                 if v.len() > 10000 {
                     v.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -543,6 +863,14 @@ impl KmerCount {
             Storage::Words6(v) => sort_inline_serial(v),
             Storage::Words7(v) => sort_inline_serial(v),
             Storage::Words8(v) => sort_inline_serial(v),
+            Storage::Words9(v) => sort_inline_serial(v),
+            Storage::Words10(v) => sort_inline_serial(v),
+            Storage::Words11(v) => sort_inline_serial(v),
+            Storage::Words12(v) => sort_inline_serial(v),
+            Storage::Words13(v) => sort_inline_serial(v),
+            Storage::Words14(v) => sort_inline_serial(v),
+            Storage::Words15(v) => sort_inline_serial(v),
+            Storage::Words16(v) => sort_inline_serial(v),
             Storage::General(v) => v.sort_unstable_by(|a, b| a.0.cmp(&b.0)),
         }
     }
@@ -559,6 +887,14 @@ impl KmerCount {
             Storage::Words6(v) => sort_and_uniq_inline(v, min_count),
             Storage::Words7(v) => sort_and_uniq_inline(v, min_count),
             Storage::Words8(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words9(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words10(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words11(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words12(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words13(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words14(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words15(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words16(v) => sort_and_uniq_inline(v, min_count),
             Storage::General(v) => sort_and_uniq_general(v, min_count),
         }
     }
@@ -575,6 +911,14 @@ impl KmerCount {
             Storage::Words6(v) => sort_and_uniq_inline(v, min_count),
             Storage::Words7(v) => sort_and_uniq_inline(v, min_count),
             Storage::Words8(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words9(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words10(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words11(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words12(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words13(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words14(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words15(v) => sort_and_uniq_inline(v, min_count),
+            Storage::Words16(v) => sort_and_uniq_inline(v, min_count),
             Storage::General(v) => sort_and_uniq_general(v, min_count),
         }
     }
@@ -590,6 +934,14 @@ impl KmerCount {
             Storage::Words6(v) => v.retain(|e| (e.1 as u32) >= min_count),
             Storage::Words7(v) => v.retain(|e| (e.1 as u32) >= min_count),
             Storage::Words8(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words9(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words10(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words11(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words12(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words13(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words14(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words15(v) => v.retain(|e| (e.1 as u32) >= min_count),
+            Storage::Words16(v) => v.retain(|e| (e.1 as u32) >= min_count),
             Storage::General(v) => v.retain(|e| (e.1 as u32) >= min_count),
         }
     }
@@ -620,6 +972,14 @@ impl KmerCount {
             (Storage::Words6(a), Storage::Words6(b)) => merge_inline(a, b),
             (Storage::Words7(a), Storage::Words7(b)) => merge_inline(a, b),
             (Storage::Words8(a), Storage::Words8(b)) => merge_inline(a, b),
+            (Storage::Words9(a), Storage::Words9(b)) => merge_inline(a, b),
+            (Storage::Words10(a), Storage::Words10(b)) => merge_inline(a, b),
+            (Storage::Words11(a), Storage::Words11(b)) => merge_inline(a, b),
+            (Storage::Words12(a), Storage::Words12(b)) => merge_inline(a, b),
+            (Storage::Words13(a), Storage::Words13(b)) => merge_inline(a, b),
+            (Storage::Words14(a), Storage::Words14(b)) => merge_inline(a, b),
+            (Storage::Words15(a), Storage::Words15(b)) => merge_inline(a, b),
+            (Storage::Words16(a), Storage::Words16(b)) => merge_inline(a, b),
             (Storage::General(a), Storage::General(b)) => {
                 let mut merged = Vec::with_capacity(a.len() + b.len());
                 let (mut i, mut j) = (0, 0);
@@ -667,6 +1027,14 @@ impl KmerCount {
             (Storage::Words6(a), Storage::Words6(b)) => merge_inline_owned(a, b),
             (Storage::Words7(a), Storage::Words7(b)) => merge_inline_owned(a, b),
             (Storage::Words8(a), Storage::Words8(b)) => merge_inline_owned(a, b),
+            (Storage::Words9(a), Storage::Words9(b)) => merge_inline_owned(a, b),
+            (Storage::Words10(a), Storage::Words10(b)) => merge_inline_owned(a, b),
+            (Storage::Words11(a), Storage::Words11(b)) => merge_inline_owned(a, b),
+            (Storage::Words12(a), Storage::Words12(b)) => merge_inline_owned(a, b),
+            (Storage::Words13(a), Storage::Words13(b)) => merge_inline_owned(a, b),
+            (Storage::Words14(a), Storage::Words14(b)) => merge_inline_owned(a, b),
+            (Storage::Words15(a), Storage::Words15(b)) => merge_inline_owned(a, b),
+            (Storage::Words16(a), Storage::Words16(b)) => merge_inline_owned(a, b),
             (Storage::General(a), Storage::General(b)) => {
                 let a_old = std::mem::take(a);
                 let mut a_iter = a_old.into_iter().peekable();
@@ -715,6 +1083,14 @@ impl KmerCount {
             Storage::Words6(v) => save_inline(out, v)?,
             Storage::Words7(v) => save_inline(out, v)?,
             Storage::Words8(v) => save_inline(out, v)?,
+            Storage::Words9(v) => save_inline(out, v)?,
+            Storage::Words10(v) => save_inline(out, v)?,
+            Storage::Words11(v) => save_inline(out, v)?,
+            Storage::Words12(v) => save_inline(out, v)?,
+            Storage::Words13(v) => save_inline(out, v)?,
+            Storage::Words14(v) => save_inline(out, v)?,
+            Storage::Words15(v) => save_inline(out, v)?,
+            Storage::Words16(v) => save_inline(out, v)?,
             Storage::General(v) => {
                 for (key, count) in v {
                     for word in key {
@@ -757,6 +1133,14 @@ impl KmerCount {
             6 => Storage::Words6(load_inline(reader, num)?),
             7 => Storage::Words7(load_inline(reader, num)?),
             8 => Storage::Words8(load_inline(reader, num)?),
+            9 => Storage::Words9(load_inline(reader, num)?),
+            10 => Storage::Words10(load_inline(reader, num)?),
+            11 => Storage::Words11(load_inline(reader, num)?),
+            12 => Storage::Words12(load_inline(reader, num)?),
+            13 => Storage::Words13(load_inline(reader, num)?),
+            14 => Storage::Words14(load_inline(reader, num)?),
+            15 => Storage::Words15(load_inline(reader, num)?),
+            16 => Storage::Words16(load_inline(reader, num)?),
             _ => {
                 let mut entries = Vec::with_capacity(num);
                 for _ in 0..num {
@@ -796,6 +1180,14 @@ impl KmerCount {
             Storage::Words6(v) => iter_inline(self.kmer_len, v),
             Storage::Words7(v) => iter_inline(self.kmer_len, v),
             Storage::Words8(v) => iter_inline(self.kmer_len, v),
+            Storage::Words9(v) => iter_inline(self.kmer_len, v),
+            Storage::Words10(v) => iter_inline(self.kmer_len, v),
+            Storage::Words11(v) => iter_inline(self.kmer_len, v),
+            Storage::Words12(v) => iter_inline(self.kmer_len, v),
+            Storage::Words13(v) => iter_inline(self.kmer_len, v),
+            Storage::Words14(v) => iter_inline(self.kmer_len, v),
+            Storage::Words15(v) => iter_inline(self.kmer_len, v),
+            Storage::Words16(v) => iter_inline(self.kmer_len, v),
             Storage::General(v) => {
                 let kmer_len = self.kmer_len;
                 Box::new(v.iter().map(move |(key, count)| {
@@ -862,6 +1254,69 @@ fn sort_and_uniq_general(v: &mut Vec<(Box<[u64]>, u64)>, min_count: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_supported_storage_variant(kmer_len: usize, expected_precision: usize) {
+        let kc = KmerCount::new(kmer_len);
+        assert_eq!(kc.precision, expected_precision);
+        match (expected_precision, &kc.storage) {
+            (1, Storage::Flat(_)) => {}
+            (2, Storage::Words2(_)) => {}
+            (3, Storage::Words3(_)) => {}
+            (4, Storage::Words4(_)) => {}
+            (5, Storage::Words5(_)) => {}
+            (6, Storage::Words6(_)) => {}
+            (7, Storage::Words7(_)) => {}
+            (8, Storage::Words8(_)) => {}
+            (9, Storage::Words9(_)) => {}
+            (10, Storage::Words10(_)) => {}
+            (11, Storage::Words11(_)) => {}
+            (12, Storage::Words12(_)) => {}
+            (13, Storage::Words13(_)) => {}
+            (14, Storage::Words14(_)) => {}
+            (15, Storage::Words15(_)) => {}
+            (16, Storage::Words16(_)) => {}
+            (_, Storage::General(_)) => {
+                panic!("supported precision {expected_precision} used boxed General storage")
+            }
+            _ => panic!("wrong storage variant for precision {expected_precision}"),
+        }
+    }
+
+    fn assert_loaded_storage_variant(kmer_len: usize, expected_precision: usize) {
+        let mut kc = KmerCount::new(kmer_len);
+        let kmer = Kmer::from_kmer_str(&"A".repeat(kmer_len));
+        kc.push_back(&kmer, 11);
+        kc.sort();
+        let mut bytes = Vec::new();
+        kc.save(&mut bytes).unwrap();
+
+        let loaded = KmerCount::load(&mut &bytes[..]).unwrap();
+        assert_eq!(loaded.precision, expected_precision);
+        assert_eq!(loaded.size(), 1);
+        assert_eq!(loaded.get_count(0), 11);
+        match (expected_precision, &loaded.storage) {
+            (1, Storage::Flat(_)) => {}
+            (2, Storage::Words2(_)) => {}
+            (3, Storage::Words3(_)) => {}
+            (4, Storage::Words4(_)) => {}
+            (5, Storage::Words5(_)) => {}
+            (6, Storage::Words6(_)) => {}
+            (7, Storage::Words7(_)) => {}
+            (8, Storage::Words8(_)) => {}
+            (9, Storage::Words9(_)) => {}
+            (10, Storage::Words10(_)) => {}
+            (11, Storage::Words11(_)) => {}
+            (12, Storage::Words12(_)) => {}
+            (13, Storage::Words13(_)) => {}
+            (14, Storage::Words14(_)) => {}
+            (15, Storage::Words15(_)) => {}
+            (16, Storage::Words16(_)) => {}
+            (_, Storage::General(_)) => {
+                panic!("supported precision {expected_precision} loaded boxed General storage")
+            }
+            _ => panic!("wrong loaded storage variant for precision {expected_precision}"),
+        }
+    }
 
     #[test]
     fn test_push_and_find() {
@@ -969,5 +1424,67 @@ mod tests {
 
         let kc2 = KmerCount::new(33); // precision=2
         assert!(matches!(kc2.storage, Storage::Words2(_)));
+    }
+
+    #[test]
+    fn test_supported_precisions_use_inline_storage() {
+        for precision in 1..=16 {
+            let kmer_len = (precision - 1) * 32 + 1;
+            assert_supported_storage_variant(kmer_len, precision);
+        }
+    }
+
+    #[test]
+    fn test_supported_precisions_load_inline_storage() {
+        for precision in 1..=16 {
+            let kmer_len = (precision - 1) * 32 + 1;
+            assert_loaded_storage_variant(kmer_len, precision);
+        }
+    }
+
+    #[test]
+    fn test_unsupported_precision_uses_boxed_general_fallback() {
+        let kc = KmerCount::new(513);
+        assert_eq!(kc.precision, 17);
+        assert!(matches!(kc.storage, Storage::General(_)));
+    }
+
+    #[test]
+    fn test_precision_16_roundtrip_and_compact_access() {
+        let kmer_len = 512;
+        let mut kc = KmerCount::new(kmer_len);
+        let first = Kmer::from_kmer_str(&"A".repeat(kmer_len));
+        let second = Kmer::from_kmer_str(&"C".repeat(kmer_len));
+
+        kc.push_back(&second, 17);
+        kc.push_back(&first, 11);
+        kc.sort();
+
+        let first_idx = kc.find(&first);
+        let second_idx = kc.find(&second);
+        assert_ne!(first_idx, kc.size());
+        assert_ne!(second_idx, kc.size());
+        assert_eq!(kc.get_count(first_idx), 11);
+        assert_eq!(kc.get_count(second_idx), 17);
+
+        let (runtime, count) = kc.get_kmer_count(first_idx);
+        assert_eq!(runtime, first);
+        assert_eq!(count, 11);
+        let (compact, compact_count) = kc.get_kmer_count_n::<16>(first_idx);
+        assert_eq!(compact.into_runtime(kmer_len), first);
+        assert_eq!(compact_count, 11);
+    }
+
+    #[test]
+    fn test_get_kmer_count_n_uses_precision_specific_key() {
+        let mut kc = KmerCount::new(21);
+        let runtime = Kmer::from_kmer_str("ACGTACGTACGTACGTACGTA");
+        kc.push_back(&runtime, 7);
+
+        let (compact, count) = kc.get_kmer_count_n::<1>(0);
+
+        assert_eq!(compact.to_kmer_string(21), "ACGTACGTACGTACGTACGTA");
+        assert_eq!(compact.into_runtime(21), runtime);
+        assert_eq!(count, 7);
     }
 }

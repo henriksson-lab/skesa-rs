@@ -8,6 +8,7 @@
 ///
 /// Counter sizes can be 2, 4, or 8 bits. Counters saturate at their max value.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Cache-line aligned block of counters
 #[repr(C, align(64))]
@@ -39,6 +40,7 @@ const BITS_IN_CELL_LOG: u32 = 6;
 
 pub struct ConcurrentBlockedBloomFilter {
     count_table: Vec<BloomBlock<BLOOM_BLOCK_WORDS>>,
+    block_status: Vec<Mutex<()>>,
     counter_bit_size: usize,
     hash_num: usize,
     min_count: usize,
@@ -73,12 +75,15 @@ impl ConcurrentBlockedBloomFilter {
         let actual_table_size = blocks * elements_in_block;
 
         let mut count_table = Vec::with_capacity(blocks);
+        let mut block_status = Vec::with_capacity(blocks);
         for _ in 0..blocks {
             count_table.push(BloomBlock::new());
+            block_status.push(Mutex::new(()));
         }
 
         ConcurrentBlockedBloomFilter {
             count_table,
+            block_status,
             counter_bit_size,
             hash_num,
             min_count: min_count.min(max_element as usize),
@@ -98,6 +103,12 @@ impl ConcurrentBlockedBloomFilter {
         }
 
         let block_idx = (hashp as usize) % self.blocks;
+        let _guard = self.block_status[block_idx].lock().unwrap();
+        let count = self.test(hashp, hashm);
+        if count >= self.min_count as u64 {
+            return InsertResult::Existing;
+        }
+
         let block = &self.count_table[block_idx];
 
         // Mirror C++ `for(int h = 1; h < m_hash_num; ++h)` at
@@ -111,22 +122,11 @@ impl ConcurrentBlockedBloomFilter {
             let bit_offset = position & (BITS_IN_CELL - 1);
             let mask = self.max_element << bit_offset;
 
-            loop {
-                let val = block.data[cell_idx].load(Ordering::Relaxed);
-                let cell_count = (val >> bit_offset) & self.max_element;
-
-                if cell_count <= count && cell_count < self.max_element {
-                    let new_val = (val & !mask) | ((cell_count + 1) << bit_offset);
-                    if block.data[cell_idx]
-                        .compare_exchange_weak(val, new_val, Ordering::Relaxed, Ordering::Relaxed)
-                        .is_ok()
-                    {
-                        break;
-                    }
-                    // CAS failed, retry
-                } else {
-                    break;
-                }
+            let val = block.data[cell_idx].load(Ordering::Relaxed);
+            let cell_count = (val >> bit_offset) & self.max_element;
+            if cell_count <= count && cell_count < self.max_element {
+                let new_val = (val & !mask) | ((cell_count + 1) << bit_offset);
+                block.data[cell_idx].store(new_val, Ordering::Relaxed);
             }
         }
 
@@ -248,6 +248,33 @@ mod tests {
         assert_eq!(bf.insert(hashp, hashm), InsertResult::AboveThreshold);
         assert_eq!(bf.test(hashp, hashm), 2);
         assert_eq!(bf.insert(hashp, hashm), InsertResult::Existing);
+        assert_eq!(bf.test(hashp, hashm), 2);
+    }
+
+    #[test]
+    fn test_concurrent_duplicate_insert_reports_coherent_threshold_crossing() {
+        let bf = ConcurrentBlockedBloomFilter::new(1024, 4, 6, 2);
+        let hashp = oahash64(77);
+        let hashm = oahash64(78);
+        let barrier = std::sync::Barrier::new(2);
+
+        let mut results = std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                barrier.wait();
+                bf.insert(hashp, hashm)
+            });
+            let right = scope.spawn(|| {
+                barrier.wait();
+                bf.insert(hashp, hashm)
+            });
+            vec![left.join().unwrap(), right.join().unwrap()]
+        });
+
+        results.sort_by_key(|result| *result as u8);
+        assert_eq!(
+            results,
+            vec![InsertResult::NewKmer, InsertResult::AboveThreshold]
+        );
         assert_eq!(bf.test(hashp, hashm), 2);
     }
 

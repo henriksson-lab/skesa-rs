@@ -179,47 +179,22 @@ fn kmercounter_mixed_short_and_long_reads_match_cpp() {
 }
 
 #[test]
-fn advanced_tools_are_rejected_until_parity_supported() {
+fn gfa_connector_is_rejected_until_parity_supported() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
-    let targets = data_dir.join("seed_small.fasta");
     let contigs = data_dir.join("expected_contigs_min1.fasta");
 
-    let cases: Vec<(&str, Vec<String>, &str)> = vec![
-        (
-            "saute",
-            vec![
-                "saute".to_string(),
-                "--reads".to_string(),
-                reads.to_str().unwrap().to_string(),
-                "--targets".to_string(),
-                targets.to_str().unwrap().to_string(),
-            ],
-            "saute is not yet parity-supported",
-        ),
-        (
-            "saute-prot",
-            vec![
-                "saute-prot".to_string(),
-                "--reads".to_string(),
-                reads.to_str().unwrap().to_string(),
-                "--targets".to_string(),
-                targets.to_str().unwrap().to_string(),
-            ],
-            "saute_prot is not yet parity-supported",
-        ),
-        (
-            "gfa-connector",
-            vec![
-                "gfa-connector".to_string(),
-                "--reads".to_string(),
-                reads.to_str().unwrap().to_string(),
-                "--contigs".to_string(),
-                contigs.to_str().unwrap().to_string(),
-            ],
-            "gfa_connector is not yet parity-supported",
-        ),
-    ];
+    let cases: Vec<(&str, Vec<String>, &str)> = vec![(
+        "gfa-connector",
+        vec![
+            "gfa-connector".to_string(),
+            "--reads".to_string(),
+            reads.to_str().unwrap().to_string(),
+            "--contigs".to_string(),
+            contigs.to_str().unwrap().to_string(),
+        ],
+        "gfa_connector is not yet parity-supported",
+    )];
 
     for (name, args, expected) in cases {
         let output = Command::new(cargo_bin())
@@ -233,6 +208,249 @@ fn advanced_tools_are_rejected_until_parity_supported() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn saute_prot_missing_genetic_code_lists_accepted_codes() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+    let targets = data_dir.join("seed_small.fasta");
+
+    let output = Command::new(cargo_bin())
+        .args([
+            "saute-prot",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--gfa",
+            "/tmp/skesa_rs_saute_prot_missing_code.gfa",
+        ])
+        .output()
+        .expect("failed to run");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("Provide genetic code"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("Accepted genetic codes:"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("      1 Standard Code"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn saute_prot_invalid_genetic_code_lists_accepted_codes() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+    let targets = data_dir.join("seed_small.fasta");
+
+    let output = Command::new(cargo_bin())
+        .args([
+            "saute-prot",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--targets",
+            targets.to_str().unwrap(),
+            "--gfa",
+            "/tmp/skesa_rs_saute_prot_invalid_code.gfa",
+            "--genetic_code",
+            "999",
+        ])
+        .output()
+        .expect("failed to run");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("Unknown genetic code"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("Accepted genetic codes:"),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        stderr.contains("      33 Cephalodiscidae Mitochondrial UAA-Tyr Code"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn saute_missing_required_args_print_help_in_cpp_order() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+    let targets = data_dir.join("seed_small.fasta");
+
+    let missing_gfa = Command::new(cargo_bin())
+        .args(["saute", "--reads", reads.to_str().unwrap()])
+        .output()
+        .expect("failed to run");
+    let missing_gfa_stderr = String::from_utf8_lossy(&missing_gfa.stderr);
+    assert!(!missing_gfa.status.success());
+    assert!(
+        missing_gfa_stderr.contains("Provide file for GFA graph"),
+        "stderr was: {missing_gfa_stderr}"
+    );
+    assert!(
+        missing_gfa_stderr.contains("Usage: saute [OPTIONS]"),
+        "stderr was: {missing_gfa_stderr}"
+    );
+
+    let missing_reads = Command::new(cargo_bin())
+        .args([
+            "saute",
+            "--gfa",
+            "/tmp/skesa_rs_saute_missing_reads.gfa",
+            "--targets",
+            targets.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+    let missing_reads_stderr = String::from_utf8_lossy(&missing_reads.stderr);
+    assert!(!missing_reads.status.success());
+    assert!(
+        missing_reads_stderr.contains("Provide some input reads"),
+        "stderr was: {missing_reads_stderr}"
+    );
+    assert!(
+        missing_reads_stderr.contains("Usage: saute [OPTIONS]"),
+        "stderr was: {missing_reads_stderr}"
+    );
+}
+
+#[test]
+fn saute_opens_variant_outputs_before_targets_like_cpp() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+    let gfa = std::env::temp_dir().join("skesa_rs_saute_output_order.gfa");
+    let bad_all = std::env::temp_dir()
+        .join("skesa_rs_missing_saute_output_dir")
+        .join("all.fasta");
+    let _ = std::fs::remove_file(&gfa);
+
+    let output = Command::new(cargo_bin())
+        .args([
+            "saute",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--gfa",
+            gfa.to_str().unwrap(),
+            "--all_variants",
+            bad_all.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(!output.status.success());
+    assert!(stderr.contains("Can't open file"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains(bad_all.to_str().unwrap()),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Provide target sequences"),
+        "stderr was: {stderr}"
+    );
+
+    let _ = std::fs::remove_file(&gfa);
+}
+
+#[test]
+fn saute_prot_missing_required_args_print_help_in_cpp_order() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+
+    let missing_gfa = Command::new(cargo_bin())
+        .args([
+            "saute-prot",
+            "--genetic_code",
+            "1",
+            "--reads",
+            reads.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+    let missing_gfa_stderr = String::from_utf8_lossy(&missing_gfa.stderr);
+    assert!(!missing_gfa.status.success());
+    assert!(
+        missing_gfa_stderr.contains("Provide file for GFA graph"),
+        "stderr was: {missing_gfa_stderr}"
+    );
+    assert!(
+        missing_gfa_stderr.contains("Usage: saute-prot [OPTIONS]"),
+        "stderr was: {missing_gfa_stderr}"
+    );
+
+    let missing_targets = Command::new(cargo_bin())
+        .args([
+            "saute-prot",
+            "--genetic_code",
+            "1",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--gfa",
+            "/tmp/skesa_rs_saute_prot_missing_targets.gfa",
+        ])
+        .output()
+        .expect("failed to run");
+    let missing_targets_stderr = String::from_utf8_lossy(&missing_targets.stderr);
+    assert!(!missing_targets.status.success());
+    assert!(
+        missing_targets_stderr.contains("Provide target sequences"),
+        "stderr was: {missing_targets_stderr}"
+    );
+    assert!(
+        missing_targets_stderr.contains("Usage: saute-prot [OPTIONS]"),
+        "stderr was: {missing_targets_stderr}"
+    );
+}
+
+#[test]
+fn saute_prot_opens_variant_outputs_before_targets_like_cpp() {
+    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let reads = data_dir.join("small_test.fasta");
+    let gfa = std::env::temp_dir().join("skesa_rs_saute_prot_output_order.gfa");
+    let bad_selected = std::env::temp_dir()
+        .join("skesa_rs_missing_saute_prot_output_dir")
+        .join("selected.fasta");
+    let _ = std::fs::remove_file(&gfa);
+
+    let output = Command::new(cargo_bin())
+        .args([
+            "saute-prot",
+            "--genetic_code",
+            "1",
+            "--reads",
+            reads.to_str().unwrap(),
+            "--gfa",
+            gfa.to_str().unwrap(),
+            "--selected_variants",
+            bad_selected.to_str().unwrap(),
+        ])
+        .output()
+        .expect("failed to run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(!output.status.success());
+    assert!(stderr.contains("Can't open file"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains(bad_selected.to_str().unwrap()),
+        "stderr was: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Provide target sequences"),
+        "stderr was: {stderr}"
+    );
+
+    let _ = std::fs::remove_file(&gfa);
 }
 
 #[test]
@@ -274,76 +492,39 @@ fn advanced_tools_without_options_print_rust_cli_help_smoke() {
             "{command} stdout was: {}",
             String::from_utf8_lossy(&output.stdout)
         );
+        if command == "saute-prot" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("Accepted genetic codes:"));
+            assert!(stdout.contains("      1 Standard Code"));
+        }
     }
 }
 
 #[test]
-fn advanced_tool_upstream_options_reach_unsupported_stub() {
+fn gfa_connector_upstream_options_reach_unsupported_stub() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
-    let targets = data_dir.join("seed_small.fasta");
     let contigs = data_dir.join("expected_contigs_min1.fasta");
 
-    let cases: Vec<(Vec<String>, &str)> = vec![
-        (
-            vec![
-                "saute".to_string(),
-                "--reads".to_string(),
-                reads.to_str().unwrap().to_string(),
-                "--targets".to_string(),
-                targets.to_str().unwrap().to_string(),
-                "--gfa".to_string(),
-                "/tmp/skesa_rs_saute_stub.gfa".to_string(),
-                "--secondary_kmer".to_string(),
-                "21".to_string(),
-                "--all_variants".to_string(),
-                "/tmp/skesa_rs_saute_stub_all.fa".to_string(),
-                "--fraction".to_string(),
-                "0.05".to_string(),
-                "--use_ambiguous_na".to_string(),
-            ],
-            "saute is not yet parity-supported",
-        ),
-        (
-            vec![
-                "saute-prot".to_string(),
-                "--reads".to_string(),
-                reads.to_str().unwrap().to_string(),
-                "--targets".to_string(),
-                targets.to_str().unwrap().to_string(),
-                "--gfa".to_string(),
-                "/tmp/skesa_rs_saute_prot_stub.gfa".to_string(),
-                "--genetic_code".to_string(),
-                "1".to_string(),
-                "--allow_frameshifts".to_string(),
-                "--fs_open".to_string(),
-                "25".to_string(),
-                "--na_targets".to_string(),
-                "--selected_variants".to_string(),
-                "/tmp/skesa_rs_saute_prot_stub_selected.fa".to_string(),
-            ],
-            "saute_prot is not yet parity-supported",
-        ),
-        (
-            vec![
-                "gfa-connector".to_string(),
-                "--reads".to_string(),
-                reads.to_str().unwrap().to_string(),
-                "--contigs".to_string(),
-                contigs.to_str().unwrap().to_string(),
-                "--gfa".to_string(),
-                "/tmp/skesa_rs_gfa_connector_stub.gfa".to_string(),
-                "--csv".to_string(),
-                "/tmp/skesa_rs_gfa_connector_stub.csv".to_string(),
-                "--dbg".to_string(),
-                "/tmp/skesa_rs_gfa_connector_stub.dbg".to_string(),
-                "--connector_color".to_string(),
-                "Green".to_string(),
-                "--no_filter_by_pairs".to_string(),
-            ],
-            "gfa_connector is not yet parity-supported",
-        ),
-    ];
+    let cases: Vec<(Vec<String>, &str)> = vec![(
+        vec![
+            "gfa-connector".to_string(),
+            "--reads".to_string(),
+            reads.to_str().unwrap().to_string(),
+            "--contigs".to_string(),
+            contigs.to_str().unwrap().to_string(),
+            "--gfa".to_string(),
+            "/tmp/skesa_rs_gfa_connector_stub.gfa".to_string(),
+            "--csv".to_string(),
+            "/tmp/skesa_rs_gfa_connector_stub.csv".to_string(),
+            "--dbg".to_string(),
+            "/tmp/skesa_rs_gfa_connector_stub.dbg".to_string(),
+            "--connector_color".to_string(),
+            "Green".to_string(),
+            "--no_filter_by_pairs".to_string(),
+        ],
+        "gfa_connector is not yet parity-supported",
+    )];
 
     for (args, expected) in cases {
         let output = Command::new(cargo_bin())

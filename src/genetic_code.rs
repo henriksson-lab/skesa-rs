@@ -27,6 +27,7 @@ const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
 /// assert_eq!(gc.translate_codon("ATG"), 'M');
 /// assert_eq!(gc.translate("ATGGCTAAA", false), "MAK");
 /// ```
+#[derive(Clone, Debug)]
 pub struct GeneticCode {
     table_idx: usize,
     skesa_translation: Vec<char>,

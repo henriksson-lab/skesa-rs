@@ -45,7 +45,7 @@
 //!   4. Strand-balance filter: gated on `is_stranded`.
 use crate::contig::Variation;
 use crate::counter::KmerCount;
-use crate::kmer::{Kmer, KmerHashMap};
+use crate::kmer::{Kmer, KmerN, KmerNHashMap};
 use std::collections::BTreeSet;
 
 /// Maximum number of live branches before giving up. Mirrors C++ `m_max_branch`
@@ -55,22 +55,20 @@ const MAX_BRANCH: usize = 200;
 const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
 
 #[derive(Clone, Copy, Debug)]
-struct PathBase {
+struct PathBaseN<const N: usize> {
     nt: char,
-    kmer: Kmer,
+    kmer: KmerN<N>,
 }
 
-/// Successor candidate carrying enough metadata to run the full
-/// `FilterNeighbors` chain (abundance + plus-fraction lookup).
 #[derive(Clone, Copy, Debug)]
-struct FilterCandidate {
+struct FilterCandidateN<const N: usize> {
     nt: char,
-    kmer: Kmer,
+    kmer: KmerN<N>,
     idx: usize,
     abundance: u32,
 }
 
-impl FilterCandidate {
+impl<const N: usize> FilterCandidateN<N> {
     fn plus_fraction(&self, kmers: &KmerCount) -> f64 {
         let count = kmers.get_count(self.idx);
         ((count >> 48) as u16) as f64 / u16::MAX as f64
@@ -94,20 +92,20 @@ pub struct SnpResult {
     pub diff_len: usize,
 }
 
-fn raw_successors(
+fn raw_successors_n<const N: usize>(
     kmers: &KmerCount,
-    current: &Kmer,
+    current: &KmerN<N>,
     kmer_len: usize,
-    max_kmer: &Kmer,
+    max_kmer: &KmerN<N>,
     low_count: usize,
-) -> Vec<FilterCandidate> {
-    let shifted = (current.shl(2)) & *max_kmer;
+) -> Vec<FilterCandidateN<N>> {
+    let shifted = current.shl(2).bitand(max_kmer);
     let mut out = Vec::new();
     for nt in 0..4u64 {
-        let next = shifted + nt;
+        let next = shifted.add_u64(nt);
         let rnext = next.revcomp(kmer_len);
         let canonical = if next < rnext { next } else { rnext };
-        let idx = kmers.find(&canonical);
+        let idx = kmers.find_n(&canonical);
         if idx >= kmers.size() {
             continue;
         }
@@ -115,7 +113,7 @@ fn raw_successors(
         if abundance < low_count as u32 {
             continue;
         }
-        out.push(FilterCandidate {
+        out.push(FilterCandidateN {
             nt: BIN2NT[nt as usize],
             kmer: next,
             idx,
@@ -128,7 +126,7 @@ fn raw_successors(
 /// Mirrors abundance / fraction half of C++ `FilterLowAbundanceNeighbors`
 /// (graphdigger.hpp:1924-1946). Sort descending by abundance with `nt` as
 /// the tiebreaker, then drop any successor at or below `fraction × total`.
-fn filter_low_abundance(succs: &mut Vec<FilterCandidate>, fraction: f64) {
+fn filter_low_abundance_n<const N: usize>(succs: &mut Vec<FilterCandidateN<N>>, fraction: f64) {
     if succs.len() <= 1 {
         return;
     }
@@ -143,24 +141,24 @@ fn filter_low_abundance(succs: &mut Vec<FilterCandidate>, fraction: f64) {
 /// `kmer_len`-th base, verify that the reverse strand can step back to us
 /// through `complement(initial.nt)`; if not, abandon that branch. Memoize
 /// the deepest depth reached at each visited node to prune redundant work.
-fn extendable_successor(
-    initial: FilterCandidate,
+fn extendable_successor_compact_n<const N: usize>(
+    initial: FilterCandidateN<N>,
     kmers: &KmerCount,
     kmer_len: usize,
-    max_kmer: &Kmer,
+    max_kmer: &KmerN<N>,
     fraction: f64,
     low_count: usize,
 ) -> bool {
     let total_len = kmer_len.max(100);
-    let mut node_len: KmerHashMap<usize> = KmerHashMap::default();
+    let mut node_len: KmerNHashMap<N, usize> = KmerNHashMap::default();
     node_len.insert(initial.kmer, 0);
-    let mut stack: Vec<(Kmer, usize)> = vec![(initial.kmer, 0)];
+    let mut stack: Vec<(KmerN<N>, usize)> = vec![(initial.kmer, 0)];
 
     while let Some((node, len)) = stack.pop() {
         if len == kmer_len {
             let rc = node.revcomp(kmer_len);
-            let mut step_back = raw_successors(kmers, &rc, kmer_len, max_kmer, low_count);
-            filter_low_abundance(&mut step_back, fraction);
+            let mut step_back = raw_successors_n(kmers, &rc, kmer_len, max_kmer, low_count);
+            filter_low_abundance_n(&mut step_back, fraction);
             let needed = crate::model::complement(initial.nt);
             if !step_back.iter().any(|s| s.nt == needed) {
                 continue;
@@ -177,8 +175,8 @@ fn extendable_successor(
                 continue;
             }
         }
-        let mut succs = raw_successors(kmers, &node, kmer_len, max_kmer, low_count);
-        filter_low_abundance(&mut succs, fraction);
+        let mut succs = raw_successors_n(kmers, &node, kmer_len, max_kmer, low_count);
+        filter_low_abundance_n(&mut succs, fraction);
         // C++ pushes in reverse order so iteration pops in original order.
         for s in succs.into_iter().rev() {
             stack.push((s.kmer, len + 1));
@@ -189,28 +187,26 @@ fn extendable_successor(
 
 /// Faithful port of `FilterNeighbors(successors, check_extension=true)`
 /// (graphdigger.hpp:1974-2042) for the SNP-discovery extension path.
-fn filter_neighbors_check_extension(
-    succs: &mut Vec<FilterCandidate>,
+fn filter_neighbors_check_extension_n<const N: usize>(
+    succs: &mut Vec<FilterCandidateN<N>>,
     kmers: &KmerCount,
     kmer_len: usize,
-    max_kmer: &Kmer,
+    max_kmer: &KmerN<N>,
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
 ) {
     const FACTOR: f64 = 0.1;
 
-    filter_low_abundance(succs, fraction);
+    filter_low_abundance_n(succs, fraction);
     if succs.len() <= 1 {
         return;
     }
 
-    // ExtendableSuccessor — only when high abundance.
-    // C++ tracks `keep_fork_info` here for callers that want to remember
-    // that a fork was filtered (graphdigger.hpp:1981-1990), but no Rust
-    // caller consumes that signal so we just retain.
     if succs[0].abundance > 5 {
-        succs.retain(|c| extendable_successor(*c, kmers, kmer_len, max_kmer, fraction, low_count));
+        succs.retain(|c| {
+            extendable_successor_compact_n(*c, kmers, kmer_len, max_kmer, fraction, low_count)
+        });
         if succs.len() <= 1 {
             return;
         }
@@ -220,18 +216,14 @@ fn filter_neighbors_check_extension(
         return;
     }
 
-    // ACC filter: only when low abundance (graphdigger.hpp:1993 condition
-    // `(!check_extension || abundance <= 5)`; for check_extension=true this
-    // collapses to abundance <= 5).
     if succs[0].abundance <= 5 {
         let stranded_fraction = FACTOR * fraction;
         let target = succs.iter().position(|s| {
             let mut probe = String::with_capacity(3);
             probe.push(s.nt);
-            // 2-base most-likely extension from s.kmer
             let mut node = s.kmer;
             for _ in 0..2 {
-                let mut next = raw_successors(kmers, &node, kmer_len, max_kmer, low_count);
+                let mut next = raw_successors_n(kmers, &node, kmer_len, max_kmer, low_count);
                 if next.is_empty() {
                     break;
                 }
@@ -253,7 +245,6 @@ fn filter_neighbors_check_extension(
         }
     }
 
-    // Strand balance.
     let strand_balance_fraction = 0.1 * fraction;
     let has_both = succs.iter().any(|s| {
         let plusf = s.plus_fraction(kmers);
@@ -269,10 +260,15 @@ fn filter_neighbors_check_extension(
     }
 }
 
-fn good_node(kmers: &KmerCount, kmer: &Kmer, kmer_len: usize, low_count: usize) -> bool {
+fn good_node_n<const N: usize>(
+    kmers: &KmerCount,
+    kmer: &KmerN<N>,
+    kmer_len: usize,
+    low_count: usize,
+) -> bool {
     let rkmer = kmer.revcomp(kmer_len);
     let canonical = if *kmer < rkmer { *kmer } else { rkmer };
-    let idx = kmers.find(&canonical);
+    let idx = kmers.find_n(&canonical);
     if idx >= kmers.size() {
         return false;
     }
@@ -280,9 +276,9 @@ fn good_node(kmers: &KmerCount, kmer: &Kmer, kmer_len: usize, low_count: usize) 
     abundance >= low_count as u32
 }
 
-fn register_links(
-    links: &mut KmerHashMap<Vec<(usize, usize)>>,
-    sequences: &[Vec<PathBase>],
+fn register_links_n<const N: usize>(
+    links: &mut KmerNHashMap<N, Vec<(usize, usize)>>,
+    sequences: &[Vec<PathBaseN<N>>],
     seq_idx: usize,
     range_start: usize,
 ) {
@@ -304,24 +300,24 @@ fn register_links(
 /// Returns `false` if a circular extension is detected (and clears
 /// caller-visible state to mirror C++ which clears `branch` and `sequences`
 /// before returning).
-fn one_step_branch_extend(
-    branch: &mut KmerHashMap<Vec<usize>>,
-    sequences: &mut Vec<Vec<PathBase>>,
-    links: &mut KmerHashMap<Vec<(usize, usize)>>,
+fn one_step_branch_extend_n<const N: usize>(
+    branch: &mut KmerNHashMap<N, Vec<usize>>,
+    sequences: &mut Vec<Vec<PathBaseN<N>>>,
+    links: &mut KmerNHashMap<N, Vec<(usize, usize)>>,
     kmers: &KmerCount,
     kmer_len: usize,
-    max_kmer: &Kmer,
+    max_kmer: &KmerN<N>,
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
 ) -> bool {
-    let mut new_branch: KmerHashMap<Vec<usize>> = KmerHashMap::default();
-    let leaves: Vec<(Kmer, Vec<usize>)> = branch.drain().collect();
+    let mut new_branch: KmerNHashMap<N, Vec<usize>> = KmerNHashMap::default();
+    let leaves: Vec<(KmerN<N>, Vec<usize>)> = branch.drain().collect();
 
     // Stage 1: extend each leaf by one base.
-    for (leaf_kmer, leaf_indices) in leaves {
-        let mut succs = raw_successors(kmers, &leaf_kmer, kmer_len, max_kmer, low_count);
-        filter_neighbors_check_extension(
+    for (leaf_key, leaf_indices) in leaves {
+        let mut succs = raw_successors_n(kmers, &leaf_key, kmer_len, max_kmer, low_count);
+        filter_neighbors_check_extension_n(
             &mut succs,
             kmers,
             kmer_len,
@@ -348,17 +344,17 @@ fn one_step_branch_extend(
                     let cloned = sequences[is].clone();
                     sequences.push(cloned);
                     let new_idx = sequences.len() - 1;
-                    register_links(links, sequences, new_idx, 0);
+                    register_links_n(links, sequences, new_idx, 0);
                     new_idx
                 } else {
                     is
                 };
                 let last_pos = sequences[target_idx].len().saturating_sub(1);
                 links
-                    .entry(leaf_kmer)
+                    .entry(leaf_key)
                     .or_default()
                     .push((target_idx, last_pos));
-                sequences[target_idx].push(PathBase {
+                sequences[target_idx].push(PathBaseN {
                     nt: suc.nt,
                     kmer: suc.kmer,
                 });
@@ -369,7 +365,7 @@ fn one_step_branch_extend(
 
     // Stage 2: revisit-merge. For each new endpoint, splice in any tails
     // from sequences that previously passed through this node.
-    let endpoints: Vec<Kmer> = new_branch.keys().copied().collect();
+    let endpoints: Vec<KmerN<N>> = new_branch.keys().copied().collect();
     for endpoint in endpoints {
         // Snapshot links at this endpoint (we'll mutate `links` below).
         let linked = match links.get(&endpoint) {
@@ -381,13 +377,13 @@ fn one_step_branch_extend(
         // tail's nt sequence (kmers are determined by nts in lock-step
         // extension so this is equivalent).
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        let mut tails: Vec<Vec<PathBase>> = Vec::new();
+        let mut tails: Vec<Vec<PathBaseN<N>>> = Vec::new();
         for (seq_idx, pos) in linked {
             if sequences[seq_idx].is_empty() {
                 continue;
             }
-            let last_kmer = sequences[seq_idx].last().unwrap().kmer;
-            if last_kmer == endpoint {
+            let last_key = sequences[seq_idx].last().unwrap().kmer;
+            if last_key == endpoint {
                 // Circular convergence — abandon entirely (C++ clears both
                 // `branch` and `sequences` and returns).
                 new_branch.clear();
@@ -399,7 +395,7 @@ fn one_step_branch_extend(
             if pos + 1 >= sequences[seq_idx].len() {
                 continue;
             }
-            let tail: Vec<PathBase> = sequences[seq_idx][pos + 1..].to_vec();
+            let tail: Vec<PathBaseN<N>> = sequences[seq_idx][pos + 1..].to_vec();
             let key: String = tail.iter().map(|b| b.nt).collect();
             if seen.insert(key) {
                 tails.push(tail);
@@ -419,9 +415,9 @@ fn one_step_branch_extend(
                 cloned.extend_from_slice(tail);
                 sequences.push(cloned);
                 let new_idx = sequences.len() - 1;
-                register_links(links, sequences, new_idx, 0);
-                let last_kmer = sequences[new_idx].last().unwrap().kmer;
-                new_branch.entry(last_kmer).or_default().push(new_idx);
+                register_links_n(links, sequences, new_idx, 0);
+                let last_key = sequences[new_idx].last().unwrap().kmer;
+                new_branch.entry(last_key).or_default().push(new_idx);
             }
             // First tail mutates the original sequence in place.
             let pre_len = sequences[is].len();
@@ -429,9 +425,9 @@ fn one_step_branch_extend(
             // Register links from the splice point (pre_len-1) onward;
             // matches C++ `for(int p = l-1; p < size-1; ++p)`.
             let start = pre_len.saturating_sub(1);
-            register_links(links, sequences, is, start);
-            let last_kmer = sequences[is].last().unwrap().kmer;
-            new_branch.entry(last_kmer).or_default().push(is);
+            register_links_n(links, sequences, is, start);
+            let last_key = sequences[is].last().unwrap().kmer;
+            new_branch.entry(last_key).or_default().push(is);
         }
     }
 
@@ -467,29 +463,76 @@ pub fn discover_snp_full(
     low_count: usize,
     is_stranded: bool,
 ) -> Option<SnpResult> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        discover_snp_full_n::<N>(
+            kmers,
+            successors,
+            kmer_len,
+            max_extent,
+            fraction,
+            low_count,
+            is_stranded,
+        )
+    })
+}
+
+fn discover_snp_full_n<const N: usize>(
+    kmers: &KmerCount,
+    successors: &[(Kmer, u64, char)],
+    kmer_len: usize,
+    max_extent: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> Option<SnpResult> {
+    let successors: Vec<_> = successors
+        .iter()
+        .map(|(kmer, abundance, nt)| (KmerN::from_runtime(kmer), *abundance, *nt))
+        .collect();
+    discover_snp_full_from_n::<N>(
+        kmers,
+        &successors,
+        kmer_len,
+        max_extent,
+        fraction,
+        low_count,
+        is_stranded,
+    )
+}
+
+fn discover_snp_full_from_n<const N: usize>(
+    kmers: &KmerCount,
+    successors: &[(KmerN<N>, u64, char)],
+    kmer_len: usize,
+    max_extent: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> Option<SnpResult> {
     if max_extent == 0 || successors.is_empty() {
         return None;
     }
 
-    let max_kmer = Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
 
-    let mut sequences: Vec<Vec<PathBase>> = Vec::with_capacity(successors.len());
-    let mut branch: KmerHashMap<Vec<usize>> = KmerHashMap::default();
-    let mut links: KmerHashMap<Vec<(usize, usize)>> = KmerHashMap::default();
+    let mut sequences: Vec<Vec<PathBaseN<N>>> = Vec::with_capacity(successors.len());
+    let mut branch: KmerNHashMap<N, Vec<usize>> = KmerNHashMap::default();
+    let mut links: KmerNHashMap<N, Vec<(usize, usize)>> = KmerNHashMap::default();
     for (suc_kmer, _, suc_nt) in successors {
-        sequences.push(vec![PathBase {
+        let suc_key = *suc_kmer;
+        sequences.push(vec![PathBaseN {
             nt: *suc_nt,
-            kmer: *suc_kmer,
+            kmer: suc_key,
         }]);
         let idx = sequences.len() - 1;
-        branch.entry(*suc_kmer).or_default().push(idx);
+        branch.entry(suc_key).or_default().push(idx);
     }
 
     let mut max_len = 1usize;
     let mut min_len = 1usize;
     let mut seq_num = sequences.len();
     while seq_num < MAX_BRANCH && max_len < max_extent {
-        let alive = one_step_branch_extend(
+        let alive = one_step_branch_extend_n(
             &mut branch,
             &mut sequences,
             &mut links,
@@ -526,7 +569,7 @@ pub fn discover_snp_full(
     }
 
     // Drop dead sequences and gather first-base diversity.
-    let mut live: Vec<Vec<PathBase>> = Vec::new();
+    let mut live: Vec<Vec<PathBaseN<N>>> = Vec::new();
     let mut first_bases: BTreeSet<char> = BTreeSet::new();
     for seq in sequences.into_iter() {
         if !seq.is_empty() {
@@ -565,13 +608,13 @@ pub fn discover_snp_full(
     // GoodNode check on every path node (graphdigger.hpp:2321-2327).
     for seq in &live {
         for base in seq {
-            if !good_node(kmers, &base.kmer, kmer_len, low_count) {
+            if !good_node_n(kmers, &base.kmer, kmer_len, low_count) {
                 return None;
             }
         }
     }
 
-    let convergence_kmer = live[0].last().map(|b| b.kmer);
+    let convergence_kmer = live[0].last().map(|b| b.kmer.into_runtime(kmer_len));
 
     // Empty-variant repeat case (graphdigger.hpp:2329-2376). This only
     // looks at trailing bases within the variants themselves; the full
@@ -614,7 +657,7 @@ pub fn discover_snp_full(
     // first variant (one base earlier than the convergence kmer per shift base).
     let intrusion_node = if shift > 0 && !live.is_empty() && live[0].len() > shift {
         let idx = live[0].len() - 1 - shift;
-        Some(live[0][idx].kmer)
+        Some(live[0][idx].kmer.into_runtime(kmer_len))
     } else {
         None
     };
@@ -660,14 +703,40 @@ pub fn discover_snp_cluster_full(
     low_count: usize,
     is_stranded: bool,
 ) -> Option<SnpResult> {
-    let max_kmer = Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        let initial_successors: Vec<_> = initial_successors
+            .iter()
+            .map(|(kmer, abundance, nt)| (KmerN::from_runtime(kmer), *abundance, *nt))
+            .collect();
+        discover_snp_cluster_full_n::<N>(
+            kmers,
+            &initial_successors,
+            kmer_len,
+            max_extent,
+            fraction,
+            low_count,
+            is_stranded,
+        )
+    })
+}
+
+fn discover_snp_cluster_full_n<const N: usize>(
+    kmers: &KmerCount,
+    initial_successors: &[(KmerN<N>, u64, char)],
+    kmer_len: usize,
+    max_extent: usize,
+    fraction: f64,
+    low_count: usize,
+    is_stranded: bool,
+) -> Option<SnpResult> {
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
 
     let mut rslt: Option<SnpResult> = None;
     let mut dist_to_snp = 0usize;
-    let mut current_successors: Vec<(Kmer, u64, char)> = initial_successors.to_vec();
+    let mut current_successors: Vec<(KmerN<N>, u64, char)> = initial_successors.to_vec();
 
     while dist_to_snp < 2 * kmer_len && !current_successors.is_empty() {
-        let snp_data = match discover_snp_full(
+        let snp_data = match discover_snp_full_from_n(
             kmers,
             &current_successors,
             kmer_len,
@@ -750,13 +819,14 @@ pub fn discover_snp_cluster_full(
         // r.convergence_kmer stays at the actual bubble-convergence kmer
         // unless we re-enter the cluster body for another SNP.
         let r = rslt.as_mut().unwrap();
-        let Some(mut node) = r.convergence_kmer else {
+        let Some(convergence_kmer) = r.convergence_kmer else {
             break;
         };
+        let mut node = KmerN::<N>::from_runtime(&convergence_kmer);
         let mut fork = false;
         while dist_to_snp < 2 * kmer_len {
-            let mut succs = raw_successors(kmers, &node, kmer_len, &max_kmer, low_count);
-            filter_neighbors_check_extension(
+            let mut succs = raw_successors_n(kmers, &node, kmer_len, &max_kmer, low_count);
+            filter_neighbors_check_extension_n(
                 &mut succs,
                 kmers,
                 kmer_len,
@@ -773,7 +843,7 @@ pub fn discover_snp_cluster_full(
                 break;
             }
             // GoodNode check on the next step.
-            if !good_node(kmers, &succs[0].kmer, kmer_len, low_count) {
+            if !good_node_n(kmers, &succs[0].kmer, kmer_len, low_count) {
                 break;
             }
             dist_to_snp += 1;
@@ -790,8 +860,8 @@ pub fn discover_snp_cluster_full(
         }
 
         // Build successors for the next iteration from the fork at `node`.
-        let mut next_succs = raw_successors(kmers, &node, kmer_len, &max_kmer, low_count);
-        filter_neighbors_check_extension(
+        let mut next_succs = raw_successors_n(kmers, &node, kmer_len, &max_kmer, low_count);
+        filter_neighbors_check_extension_n(
             &mut next_succs,
             kmers,
             kmer_len,
@@ -854,6 +924,60 @@ mod tests {
         assert!(result.convergence_kmer.is_some());
         let starts: BTreeSet<char> = result.variants.iter().map(|v| v[0]).collect();
         assert_eq!(starts, ['C', 'G'].iter().copied().collect());
+    }
+
+    #[test]
+    fn test_discover_snp_simple_bubble_precision_two() {
+        let k = 33;
+        let suffix = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let tail = "GATTACAGATTACAGATTACAGATTACAGATTA";
+        let first = format!("A{suffix}");
+        let second = format!("C{suffix}");
+
+        let mut kmers = vec![first.clone(), second.clone()];
+        let merged = format!("{suffix}{tail}");
+        for start in 0..tail.len() {
+            kmers.push(merged[start..start + k].to_string());
+        }
+        let kmer_refs: Vec<&str> = kmers.iter().map(String::as_str).collect();
+        let kmers = build_graph(k, &kmer_refs);
+
+        let successors = [
+            (Kmer::from_kmer_str(&first), 1, 'A'),
+            (Kmer::from_kmer_str(&second), 1, 'C'),
+        ];
+        let result = discover_snp_full(&kmers, &successors, k, 80, 0.1, 1, false)
+            .expect("precision-2 bubble should resolve");
+        assert!(result.convergence_kmer.is_some());
+        let starts: BTreeSet<char> = result.variants.iter().map(|v| v[0]).collect();
+        assert_eq!(starts, ['A', 'C'].iter().copied().collect());
+    }
+
+    #[test]
+    fn test_discover_snp_cluster_precision_two_uses_compact_entry() {
+        let k = 33;
+        let suffix = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let tail = "GATTACAGATTACAGATTACAGATTACAGATTA";
+        let first = format!("A{suffix}");
+        let second = format!("C{suffix}");
+
+        let mut kmers = vec![first.clone(), second.clone()];
+        let merged = format!("{suffix}{tail}");
+        for start in 0..tail.len() {
+            kmers.push(merged[start..start + k].to_string());
+        }
+        let kmer_refs: Vec<&str> = kmers.iter().map(String::as_str).collect();
+        let kmers = build_graph(k, &kmer_refs);
+
+        let successors = [
+            (Kmer::from_kmer_str(&first), 1, 'A'),
+            (Kmer::from_kmer_str(&second), 1, 'C'),
+        ];
+        let result = discover_snp_cluster_full(&kmers, &successors, k, 80, 0.1, 1, false)
+            .expect("precision-2 cluster wrapper should resolve a single bubble");
+        assert!(result.convergence_kmer.is_some());
+        let starts: BTreeSet<char> = result.variants.iter().map(|v| v[0]).collect();
+        assert_eq!(starts, ['A', 'C'].iter().copied().collect());
     }
 
     #[test]

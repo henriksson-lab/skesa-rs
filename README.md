@@ -4,8 +4,8 @@ Pure Rust port of NCBI's [SKESA](https://github.com/ncbi/SKESA) (Strategic K-mer
 
 Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi/SKESA/commit/27caba2ed075c7f44dd5bd4a24332c23b5b2bdaa), 2024-10-11)
 
-**(SAUTE is not yet covered by this translation)**
-
+* 2026-08-14: SAUTE parity but more testing needed. Changing data structures to be closer to original, improving performance
+* 2026-08-13: Initial SAUTE translation
 * 2026-08-11: Larger audit performed
 * 2026-08-11: CI added
 * 2026-05-23: New audit, speed and RSS now on par
@@ -39,7 +39,7 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 
 ## Missing Features
 
-- `saute`, `saute-prot`, and `gfa-connector` full parity
+- `gfa-connector` full parity
 - SRA input is not supported in the Rust port; `--sra_run` / `--sra-run` are rejected with a clear error.
 
 
@@ -192,7 +192,7 @@ probes, not performance benchmarks.
 | `snp_discovery` | SNP/indel detection at fork points |
 | `clean_reads` | Read-to-contig mapping and filtering |
 | `paired_reads` | Paired-end connection + insert size estimation |
-| `guided_path`, `guided_graph` | Simplified target-guided assembly helpers; full SAUTE parity is not yet implemented |
+| `guided_path`, `guided_graph` | Target-guided SAUTE assembly translation |
 | `spider_graph` | Simplified connector-path helper; full `gfa-connector` parity is not yet implemented |
 | `glb_align` | Needleman-Wunsch, Smith-Waterman, BLOSUM62 |
 | `genetic_code` | 25 NCBI genetic code tables |

@@ -134,17 +134,20 @@ pub mod concurrenthash_hpp {
     // ResetChunk / FindOrInsert / IndexGet / InitCell / FindIndex /
     // next_available / …) is a hand-rolled lock-free concurrent hash map.
     //
-    // The Rust port replaces this machinery wholesale with:
-    //   - sharded `Mutex<HashMap<...>>` storage for the concurrent hash table, and
-    //   - `concurrent_hash::KmerHashCount` / `KmerHashCounter` wrappers
-    //     (src/concurrent_hash.rs) that provide the same public API
-    //     (update_count, find_count, get_bins, is_stranded, kmer_len,
-    //     for_each, for_each_raw) against those shards.
+    // The Rust port now represents the live hash counter with
+    // `concurrent_hash::KmerHashCount` / `KmerHashCounter` wrappers
+    // (src/concurrent_hash.rs). Supported SKESA precision uses blocked
+    // `HashBucket<K>` storage with eight inline cells plus spill entries and
+    // concrete `KmerN<N>` keys. Unsupported precision is rejected at
+    // construction rather than falling back to boxed dynamic hash storage.
     //
-    // The C++ internal primitives have no direct Rust equivalents because
-    // the Rust hash table and standard-library collections own the locking,
-    // node allocation, spill-list handling, and resizing. Concrete
-    // architectural divergence, not a missing port.
+    // The C++ internal primitives still have no direct Rust equivalents for
+    // lock state and node allocation: Rust uses per-bucket `Mutex` locking and
+    // append-backed `Vec` spill storage with reverse logical iteration rather
+    // than C++ atomic status words and `CForwardList` nodes. Serial dynamic
+    // rehashing is implemented in `KmerHashCount`; full C++ worker scheduling
+    // remains tracked separately. Concrete architectural divergence, not a
+    // missing port.
 }
 
 /// Stubs ported from `SKESA/counter.hpp`.
@@ -158,305 +161,153 @@ pub mod counter_hpp {
 
 /// Stubs ported from `SKESA/gfa.hpp`.
 pub mod gfa_hpp {
-    /// `ToString` from `gfa.hpp:75` (loc=34).
-    pub fn to_string() {
-        panic!("yet to be translated: gfa.hpp:75 ToString");
-    }
+    // `SVarNum::ToString` is not a standalone Rust method because Rust GFA
+    // variant output currently formats `VarNum` through the graph-printing
+    // helpers that own the output order.
 
-    /// `SegSeq` from `gfa.hpp:140` (loc=4).
-    pub fn seg_seq() {
-        panic!("yet to be translated: gfa.hpp:140 SegSeq");
-    }
+    // C++ `SegBase`/`SegSeq` storage is folded into `GfaSegment` fields:
+    // `seq`, `forks`, `left_kmers`, and `right_kmers`. The k-mer evidence
+    // vectors store typed `GfaKmerEvidence` keys rather than strings. The
+    // corresponding `SegSeq::{RightExtend,LeftExtend,substr,ToString}`
+    // operations live as direct `GfaSegment` vector mutations and path/print
+    // helpers in src/gfa.rs rather than as a separate Rust deque wrapper.
 
-    /// `RightExtend` from `gfa.hpp:146` (loc=5).
-    pub fn right_extend() {
-        panic!("yet to be translated: gfa.hpp:146 RightExtend");
-    }
+    // `Path::CurrentPosition` lives in src/gfa.rs as
+    // `GfaPath::current_position`.
 
-    /// `LeftExtend` from `gfa.hpp:152` (loc=5).
-    pub fn left_extend() {
-        panic!("yet to be translated: gfa.hpp:152 LeftExtend");
-    }
+    // `Path::StepRight` lives in src/gfa.rs as `GfaPath::step_right`.
 
-    /// `substr` from `gfa.hpp:187` (loc=4).
-    pub fn substr() {
-        panic!("yet to be translated: gfa.hpp:187 substr");
-    }
+    // `Path::StepLeft` lives in src/gfa.rs as `GfaPath::step_left`.
 
-    /// `ToString` from `gfa.hpp:201` (loc=5).
-    pub fn to_string_v2() {
-        panic!("yet to be translated: gfa.hpp:201 ToString");
-    }
+    // `Path::JumpToRightEnd` lives in src/gfa.rs as
+    // `GfaPath::jump_to_right_end`.
 
-    /// `CurrentPosition` from `gfa.hpp:285` (loc=5).
-    pub fn current_position() {
-        panic!("yet to be translated: gfa.hpp:285 CurrentPosition");
-    }
+    // `Path::JumpToLeftEnd` lives in src/gfa.rs as
+    // `GfaPath::jump_to_left_end`.
 
-    /// `StepRight` from `gfa.hpp:293` (loc=7).
-    pub fn step_right() {
-        panic!("yet to be translated: gfa.hpp:293 StepRight");
-    }
+    // `Path::Sequence` lives in src/gfa.rs as `GfaPath::sequence`.
 
-    /// `StepLeft` from `gfa.hpp:302` (loc=7).
-    pub fn step_left() {
-        panic!("yet to be translated: gfa.hpp:302 StepLeft");
-    }
+    // `Path::LeftEnd` lives in src/gfa.rs as `GfaPath::left_end`.
 
-    /// `JumpToRightEnd` from `gfa.hpp:311` (loc=7).
-    pub fn jump_to_right_end() {
-        panic!("yet to be translated: gfa.hpp:311 JumpToRightEnd");
-    }
+    // `Path::RightEnd` lives in src/gfa.rs as `GfaPath::right_end`.
 
-    /// `JumpToLeftEnd` from `gfa.hpp:319` (loc=7).
-    pub fn jump_to_left_end() {
-        panic!("yet to be translated: gfa.hpp:319 JumpToLeftEnd");
-    }
+    // `Path::IntactPath` lives in src/gfa.rs as `GfaPath::intact_path`.
 
-    /// `Sequence` from `gfa.hpp:327` (loc=8).
-    pub fn sequence() {
-        panic!("yet to be translated: gfa.hpp:327 Sequence");
-    }
+    // `RecalculateCopyInfo` lives in src/gfa.rs as
+    // `GfaGraph::recalculate_copy_info`.
 
-    /// `LeftEnd` from `gfa.hpp:338` (loc=5).
-    pub fn left_end() {
-        panic!("yet to be translated: gfa.hpp:338 LeftEnd");
-    }
+    // `CutToChunks` lives in src/gfa.rs as `GfaGraph::cut_to_chunks`.
 
-    /// `RightEnd` from `gfa.hpp:344` (loc=5).
-    pub fn right_end() {
-        panic!("yet to be translated: gfa.hpp:344 RightEnd");
-    }
+    // `RemovePath` lives in src/gfa.rs as `GfaGraph::remove_path`.
 
-    /// `IntactPath` from `gfa.hpp:392` (loc=5).
-    pub fn intact_path() {
-        panic!("yet to be translated: gfa.hpp:392 IntactPath");
-    }
+    // `SplitInletsBeforeClip` lives in src/gfa.rs as
+    // `GfaGraph::split_inlets_before_clip`.
 
-    /// `RecalculateCopyInfo` from `gfa.hpp:414` (loc=26).
-    pub fn recalculate_copy_info() {
-        panic!("yet to be translated: gfa.hpp:414 RecalculateCopyInfo");
-    }
+    // `GenerateKmers` lives in src/gfa.rs as `GfaGraph::generate_kmers`.
 
-    /// `CutToChunks` from `gfa.hpp:536` (loc=39).
-    pub fn cut_to_chunks() {
-        panic!("yet to be translated: gfa.hpp:536 CutToChunks");
-    }
+    // `GenerateKmersAndScores` lives in src/gfa.rs as
+    // `GfaGraph::generate_kmers_and_scores`.
 
-    /// `RemovePath` from `gfa.hpp:588` (loc=29).
-    pub fn remove_path() {
-        panic!("yet to be translated: gfa.hpp:588 RemovePath");
-    }
+    // `ExpandEdgeToMax` lives in src/gfa.rs as
+    // `GfaGraph::expand_edge_to_max`.
 
-    /// `SplitInletsBeforeClip` from `gfa.hpp:635` (loc=54).
-    pub fn split_inlets_before_clip() {
-        panic!("yet to be translated: gfa.hpp:635 SplitInletsBeforeClip");
-    }
+    // `ExpandToMax` lives in src/gfa.rs as `GfaGraph::expand_to_max`.
 
-    /// `GenerateKmers` from `gfa.hpp:761` (loc=75).
-    pub fn generate_kmers() {
-        panic!("yet to be translated: gfa.hpp:761 GenerateKmers");
-    }
+    // `ExpandToFork` lives in src/gfa.rs as `GfaGraph::expand_to_fork`.
 
-    /// `GenerateKmersAndScores` from `gfa.hpp:870` (loc=4).
-    pub fn generate_kmers_and_scores() {
-        panic!("yet to be translated: gfa.hpp:870 GenerateKmersAndScores");
-    }
+    // `Expand` lives in src/gfa.rs as `GfaGraph::expand`.
 
-    /// `ExpandEdgeToMax` from `gfa.hpp:876` (loc=56).
-    pub fn expand_edge_to_max() {
-        panic!("yet to be translated: gfa.hpp:876 ExpandEdgeToMax");
-    }
+    // `NumberOfVariants` path counting lives in src/gfa.rs as
+    // `GfaGraph::number_of_variants`.
 
-    /// `ExpandToMax` from `gfa.hpp:956` (loc=55).
-    pub fn expand_to_max() {
-        panic!("yet to be translated: gfa.hpp:956 ExpandToMax");
-    }
+    // `CheckConnections` lives in src/gfa.rs as `GfaGraph::check_connections`.
 
-    /// `ExpandToFork` from `gfa.hpp:1035` (loc=60).
-    pub fn expand_to_fork() {
-        panic!("yet to be translated: gfa.hpp:1035 ExpandToFork");
-    }
+    // `RemoveLinksToSegment` lives in src/gfa.rs as
+    // `GfaGraph::remove_links_to_segment`.
 
-    /// `Expand` from `gfa.hpp:1120` (loc=53).
-    pub fn expand() {
-        panic!("yet to be translated: gfa.hpp:1120 Expand");
-    }
+    // `LinkSegments` lives in src/gfa.rs as `GfaGraph::link_segments`.
 
-    /// `NumberOfVariants` from `gfa.hpp:1208` (loc=15).
-    pub fn number_of_variants() {
-        panic!("yet to be translated: gfa.hpp:1208 NumberOfVariants");
-    }
+    // `UnLinkSegments` lives in src/gfa.rs as `GfaGraph::unlink_segments`.
 
-    /// `CheckConnections` from `gfa.hpp:1233` (loc=9).
-    pub fn check_connections() {
-        panic!("yet to be translated: gfa.hpp:1233 CheckConnections");
-    }
+    // `TransferRightLinks` lives in src/gfa.rs as
+    // `GfaGraph::transfer_right_links`.
 
-    /// `RemoveLinksToSegment` from `gfa.hpp:1248` (loc=5).
-    pub fn remove_links_to_segment() {
-        panic!("yet to be translated: gfa.hpp:1248 RemoveLinksToSegment");
-    }
+    // `TransferLeftLinks` lives in src/gfa.rs as
+    // `GfaGraph::transfer_left_links`.
 
-    /// `LinkSegments` from `gfa.hpp:1254` (loc=3).
-    pub fn link_segments() {
-        panic!("yet to be translated: gfa.hpp:1254 LinkSegments");
-    }
+    // `RemoveSegment` lives in src/gfa.rs as `GfaGraph::remove_segment`.
 
-    /// `UnLinkSegments` from `gfa.hpp:1260` (loc=3).
-    pub fn un_link_segments() {
-        panic!("yet to be translated: gfa.hpp:1260 UnLinkSegments");
-    }
+    // `PushSegmentBack` lives in src/gfa.rs as `GfaGraph::push_segment_back`.
 
-    /// `TransferRightLinks` from `gfa.hpp:1264` (loc=5).
-    pub fn transfer_right_links() {
-        panic!("yet to be translated: gfa.hpp:1264 TransferRightLinks");
-    }
+    // `PushSegmentFront` lives in src/gfa.rs as `GfaGraph::push_segment_front`.
 
-    /// `TransferLeftLinks` from `gfa.hpp:1271` (loc=5).
-    pub fn transfer_left_links() {
-        panic!("yet to be translated: gfa.hpp:1271 TransferLeftLinks");
-    }
+    // First-pass `CalculateChainLength` for the simplified vector-backed GFA
+    // lives in src/gfa.rs as `GfaGraph::calculate_chain_length`.
 
-    /// `RemoveSegment` from `gfa.hpp:1278` (loc=4).
-    pub fn remove_segment() {
-        panic!("yet to be translated: gfa.hpp:1278 RemoveSegment");
-    }
+    // First-pass `ClipToCodons` terminal codon-boundary clipping lives in
+    // src/gfa.rs as `GfaGraph::clip_to_codons`.
 
-    /// `PushSegmentBack` from `gfa.hpp:1283` (loc=5).
-    pub fn push_segment_back() {
-        panic!("yet to be translated: gfa.hpp:1283 PushSegmentBack");
-    }
+    // `TranslateToAA` lives in src/gfa.rs as `GfaGraph::translate_to_aa`.
 
-    /// `PushSegmentFront` from `gfa.hpp:1289` (loc=5).
-    pub fn push_segment_front() {
-        panic!("yet to be translated: gfa.hpp:1289 PushSegmentFront");
-    }
+    // `SnpsToAmbig` lives in src/gfa.rs as `GfaGraph::snps_to_ambig`.
 
-    /// `CalculateChainLength` from `gfa.hpp:1296` (loc=32).
-    pub fn calculate_chain_length() {
-        panic!("yet to be translated: gfa.hpp:1296 CalculateChainLength");
-    }
+    // `RemoveHomopolymerIndels` lives in src/gfa.rs as
+    // `GfaGraph::remove_homopolymer_indels`.
 
-    /// `ClipToCodons` from `gfa.hpp:1341` (loc=21).
-    pub fn clip_to_codons() {
-        panic!("yet to be translated: gfa.hpp:1341 ClipToCodons");
-    }
+    // `RemoveShortChains` lives in src/gfa.rs as
+    // `GfaGraph::remove_short_chains`.
 
-    /// `TranslateToAA` from `gfa.hpp:1374` (loc=84).
-    pub fn translate_to_aa() {
-        panic!("yet to be translated: gfa.hpp:1374 TranslateToAA");
-    }
+    // `MergeRedundantDuplicates` lives in src/gfa.rs as
+    // `GfaGraph::merge_redundant_duplicates`.
 
-    /// `SnpsToAmbig` from `gfa.hpp:1496` (loc=71).
-    pub fn snps_to_ambig() {
-        panic!("yet to be translated: gfa.hpp:1496 SnpsToAmbig");
-    }
+    // `RemoveRedundantPaths` lives in src/gfa.rs as
+    // `GfaGraph::remove_redundant_paths`.
 
-    /// `RemoveHomopolymerIndels` from `gfa.hpp:1702` (loc=86).
-    pub fn remove_homopolymer_indels() {
-        panic!("yet to be translated: gfa.hpp:1702 RemoveHomopolymerIndels");
-    }
+    // First-pass `AssignGroupNumber` and `SplitGroups` for the simplified
+    // vector-backed GFA live in src/gfa.rs as
+    // `GfaGraph::assign_group_number` and `GfaGraph::split_groups`.
 
-    /// `RemoveShortChains` from `gfa.hpp:1827` (loc=16).
-    pub fn remove_short_chains() {
-        panic!("yet to be translated: gfa.hpp:1827 RemoveShortChains");
-    }
+    // First-pass `MergeSimpleLinks` for the simplified vector-backed GFA graph
+    // lives in src/gfa.rs as `GfaGraph::merge_simple_links`.
 
-    /// `MergeRedundantDuplicates` from `gfa.hpp:1850` (loc=31).
-    pub fn merge_redundant_duplicates() {
-        panic!("yet to be translated: gfa.hpp:1850 MergeRedundantDuplicates");
-    }
+    // `MergeForks` lives in src/gfa.rs as `GfaGraph::merge_forks`.
 
-    /// `RemoveRedundantPaths` from `gfa.hpp:1917` (loc=27).
-    pub fn remove_redundant_paths() {
-        panic!("yet to be translated: gfa.hpp:1917 RemoveRedundantPaths");
-    }
+    // First-pass `MergeRedundantLinks` link deduplication plus chain-length
+    // refresh lives in src/gfa.rs as `GfaGraph::merge_redundant_links`.
 
-    /// `AssignGroupNumber` from `gfa.hpp:1983` (loc=17).
-    pub fn assign_group_number() {
-        panic!("yet to be translated: gfa.hpp:1983 AssignGroupNumber");
-    }
+    // `CollapsFreeEnds` shared terminal-base compaction lives in src/gfa.rs as
+    // `GfaGraph::collaps_free_ends`.
 
-    /// `SplitGroups` from `gfa.hpp:2028` (loc=12).
-    pub fn split_groups() {
-        panic!("yet to be translated: gfa.hpp:2028 SplitGroups");
-    }
+    // `LeftBranchSegments` and `RightBranchSegments` closure checks live in
+    // src/gfa.rs as `GfaGraph::left_branch_segments` and
+    // `GfaGraph::right_branch_segments`.
 
-    /// `MergeSimpleLinks` from `gfa.hpp:2048` (loc=13).
-    pub fn merge_simple_links() {
-        panic!("yet to be translated: gfa.hpp:2048 MergeSimpleLinks");
-    }
+    // `RemoveHair` lives in src/gfa.rs as `GfaGraph::remove_hair` and
+    // `GfaGraph::remove_hair_with_successors`.
 
-    /// `MergeForks` from `gfa.hpp:2074` (loc=111).
-    pub fn merge_forks() {
-        panic!("yet to be translated: gfa.hpp:2074 MergeForks");
-    }
+    // `EnumerateSegments` is represented by the private
+    // `GfaGraph::enumerate_segments` helper used by generated k-mer/coverage
+    // methods in src/gfa.rs.
 
-    /// `MergeRedundantLinks` from `gfa.hpp:2268` (loc=3).
-    pub fn merge_redundant_links() {
-        panic!("yet to be translated: gfa.hpp:2268 MergeRedundantLinks");
-    }
+    // `CalculateCoverageAndEnumerateSegments` lives in src/gfa.rs as
+    // `GfaGraph::calculate_coverage_and_enumerate_segments`.
 
-    /// `CollapsFreeEnds` from `gfa.hpp:2273` (loc=35).
-    pub fn collaps_free_ends() {
-        panic!("yet to be translated: gfa.hpp:2273 CollapsFreeEnds");
-    }
+    // `ExtendToFirstFork` lives in src/gfa.rs as
+    // `GfaGraph::extend_to_first_fork`.
 
-    /// `LeftBranchSegments` from `gfa.hpp:2327` (loc=19).
-    pub fn left_branch_segments() {
-        panic!("yet to be translated: gfa.hpp:2327 LeftBranchSegments");
-    }
+    // `PrintGFA` lives in src/gfa.rs as `GfaGraph::print_gfa`.
 
-    /// `RightBranchSegments` from `gfa.hpp:2357` (loc=19).
-    pub fn right_branch_segments() {
-        panic!("yet to be translated: gfa.hpp:2357 RightBranchSegments");
-    }
+    // `PrintAllVariants` lives in src/gfa.rs as
+    // `GfaGraph::print_all_variants`.
 
-    /// `RemoveHair` from `gfa.hpp:2387` (loc=60).
-    pub fn remove_hair() {
-        panic!("yet to be translated: gfa.hpp:2387 RemoveHair");
-    }
+    // `PrintAllTranslatedVariants` lives in src/gfa.rs as
+    // `GfaGraph::print_all_translated_variants`.
 
-    /// `EnumerateSegments` from `gfa.hpp:2481` (loc=5).
-    pub fn enumerate_segments() {
-        panic!("yet to be translated: gfa.hpp:2481 EnumerateSegments");
-    }
+    // `PrintSelectedVariants` lives in src/gfa.rs as
+    // `GfaGraph::print_selected_variants`.
 
-    /// `CalculateCoverageAndEnumerateSegments` from `gfa.hpp:2488` (loc=33).
-    pub fn calculate_coverage_and_enumerate_segments() {
-        panic!("yet to be translated: gfa.hpp:2488 CalculateCoverageAndEnumerateSegments");
-    }
-
-    /// `ExtendToFirstFork` from `gfa.hpp:2535` (loc=61).
-    pub fn extend_to_first_fork() {
-        panic!("yet to be translated: gfa.hpp:2535 ExtendToFirstFork");
-    }
-
-    /// `PrintGFA` from `gfa.hpp:2722` (loc=12).
-    pub fn print_gfa() {
-        panic!("yet to be translated: gfa.hpp:2722 PrintGFA");
-    }
-
-    /// `PrintAllVariants` from `gfa.hpp:2741` (loc=63).
-    pub fn print_all_variants() {
-        panic!("yet to be translated: gfa.hpp:2741 PrintAllVariants");
-    }
-
-    /// `PrintAllTranslatedVariants` from `gfa.hpp:2833` (loc=65).
-    pub fn print_all_translated_variants() {
-        panic!("yet to be translated: gfa.hpp:2833 PrintAllTranslatedVariants");
-    }
-
-    /// `PrintSelectedVariants` from `gfa.hpp:2927` (loc=30).
-    pub fn print_selected_variants() {
-        panic!("yet to be translated: gfa.hpp:2927 PrintSelectedVariants");
-    }
-
-    /// `ScoreGraph` from `gfa.hpp:2974` (loc=15).
-    pub fn score_graph() {
-        panic!("yet to be translated: gfa.hpp:2974 ScoreGraph");
-    }
+    // First-pass `ScoreGraph` target-word scoring lives in src/gfa.rs as
+    // `GfaGraph::score_graph`.
 
     /// `Spider` from `gfa.hpp:3009` (loc=11).
     pub fn spider() {
@@ -553,20 +404,8 @@ pub mod gfa_hpp {
         panic!("yet to be translated: gfa.hpp:3652 UpdateLinks");
     }
 
-    /// `EnumerateCollection` from `gfa.hpp:3695` (loc=7).
-    pub fn enumerate_collection() {
-        panic!("yet to be translated: gfa.hpp:3695 EnumerateCollection");
-    }
-
-    /// `SortCollection` from `gfa.hpp:3706` (loc=38).
-    pub fn sort_collection() {
-        panic!("yet to be translated: gfa.hpp:3706 SortCollection");
-    }
-
-    /// `RemoveRedundantGraphs` from `gfa.hpp:3749` (loc=19).
-    pub fn remove_redundant_graphs() {
-        panic!("yet to be translated: gfa.hpp:3749 RemoveRedundantGraphs");
-    }
+    // `EnumerateCollection`, `SortCollection`, and `RemoveRedundantGraphs`
+    // live in src/guided_assembly.rs as `GuidedAssembler` collection helpers.
 
     /// `RemoveSpiderSubGraphs` from `gfa.hpp:3780` (loc=17).
     pub fn remove_spider_sub_graphs() {
@@ -583,80 +422,21 @@ pub mod gfa_hpp {
         panic!("yet to be translated: gfa.hpp:3817 GetBlock");
     }
 
-    /// `IndexToRead` from `gfa.hpp:3866` (loc=4).
-    pub fn index_to_read() {
-        panic!("yet to be translated: gfa.hpp:3866 IndexToRead");
-    }
+    // `IndexToRead` lives in src/gfa.rs as `GraphCleaner::index_to_read`.
 
-    /// `GraphCleaner` from `gfa.hpp:3876` (loc=43).
-    pub fn graph_cleaner() {
-        panic!("yet to be translated: gfa.hpp:3876 GraphCleaner");
-    }
-
-    /// `EstimateReads` from `gfa.hpp:3937` (loc=42).
-    pub fn estimate_reads() {
-        panic!("yet to be translated: gfa.hpp:3937 EstimateReads");
-    }
-
-    /// `ColorKmers` from `gfa.hpp:3999` (loc=13).
-    pub fn color_kmers() {
-        panic!("yet to be translated: gfa.hpp:3999 ColorKmers");
-    }
-
-    /// `ColorKmersJob` from `gfa.hpp:4017` (loc=7).
-    pub fn color_kmers_job() {
-        panic!("yet to be translated: gfa.hpp:4017 ColorKmersJob");
-    }
-
-    /// `ClipReads` from `gfa.hpp:4030` (loc=17).
-    pub fn clip_reads() {
-        panic!("yet to be translated: gfa.hpp:4030 ClipReads");
-    }
-
-    /// `ClipReadsJob` from `gfa.hpp:4054` (loc=22).
-    pub fn clip_reads_job() {
-        panic!("yet to be translated: gfa.hpp:4054 ClipReadsJob");
-    }
-
-    /// `InitKmerHash` from `gfa.hpp:4082` (loc=13).
-    pub fn init_kmer_hash() {
-        panic!("yet to be translated: gfa.hpp:4082 InitKmerHash");
-    }
-
-    /// `KmerHashJob` from `gfa.hpp:4102` (loc=19).
-    pub fn kmer_hash_job() {
-        panic!("yet to be translated: gfa.hpp:4102 KmerHashJob");
-    }
-
-    /// `IndexReads` from `gfa.hpp:4135` (loc=11).
-    pub fn index_reads() {
-        panic!("yet to be translated: gfa.hpp:4135 IndexReads");
-    }
-
-    /// `IndexReadsJob` from `gfa.hpp:4149` (loc=41).
-    pub fn index_reads_job() {
-        panic!("yet to be translated: gfa.hpp:4149 IndexReadsJob");
-    }
-
-    /// `LengthSupportedByReads` from `gfa.hpp:4209` (loc=91).
-    pub fn length_supported_by_reads() {
-        panic!("yet to be translated: gfa.hpp:4209 LengthSupportedByReads");
-    }
-
-    /// `LengthSupportedByPairs` from `gfa.hpp:4332` (loc=154).
-    pub fn length_supported_by_pairs() {
-        panic!("yet to be translated: gfa.hpp:4332 LengthSupportedByPairs");
-    }
-
-    /// `AlignReads` from `gfa.hpp:4560` (loc=10).
-    pub fn align_reads() {
-        panic!("yet to be translated: gfa.hpp:4560 AlignReads");
-    }
-
-    /// `AlignReadsJob` from `gfa.hpp:4573` (loc=270).
-    pub fn align_reads_job() {
-        panic!("yet to be translated: gfa.hpp:4573 AlignReadsJob");
-    }
+    // First-pass `GraphCleaner` construction through read indexing lives in
+    // src/gfa.rs as `GraphCleaner`. Ported method boundaries include
+    // `estimate_reads`, `color_kmers`, `color_kmers_job`, `clip_reads`,
+    // `clip_reads_job`, `init_kmer_hash`, `kmer_hash_job`, `index_reads`, and
+    // `index_reads_job`, first-pass `length_supported_by_reads`, and
+    // first-pass `length_supported_by_pairs`, `align_reads`, and
+    // `align_reads_job`, including same-pair bubble pruning.
+    // `CheckAndClipReadLite`-style longest colored-span trimming now lives as
+    // `GraphCleaner::check_and_clip_read_lite`; the support pass also has
+    // first-pass unchecked-copy scheduling and calls
+    // `GfaGraph::reduce_graph` with target-derived min length. Exact
+    // `CBlockedIndex` storage/thread scheduling and high-level fixture parity
+    // remain open.
 }
 
 /// Stubs ported from `SKESA/gfa_connector.cpp`.
@@ -735,222 +515,83 @@ pub mod graphdigger_hpp {
 
 /// Stubs ported from `SKESA/guidedassembler.hpp`.
 pub mod guidedassembler_hpp {
-    /// `CGuidedAssembler` from `guidedassembler.hpp:37` (loc=19).
-    pub fn c_guided_assembler() {
-        panic!("yet to be translated: guidedassembler.hpp:37 CGuidedAssembler");
-    }
+    // `PrintRslt` lives in src/guided_assembly.rs as
+    // `GuidedAssembler::print_rslt`.
 
-    /// `PrintRslt` from `guidedassembler.hpp:62` (loc=30).
-    pub fn print_rslt() {
-        panic!("yet to be translated: guidedassembler.hpp:62 PrintRslt");
-    }
+    // `Assemble` lives in src/guided_assembly.rs as
+    // `GuidedAssembler::assemble_with`; Rust passes the C++ virtual target
+    // reader/assembler job behavior as closures.
 
-    /// `AssembleGraphs` from `guidedassembler.hpp:120` (loc=7).
-    pub fn assemble_graphs() {
-        panic!("yet to be translated: guidedassembler.hpp:120 AssembleGraphs");
-    }
+    // First-pass `CGuidedAssembler` constructor state, `CreateGraph`,
+    // `CreateGraphHash` plus its GraphHashJob/GraphHashSortJob workers,
+    // `ClearGraphHash` plus GraphHashClearJob, sequential `AssembleGraphs`
+    // dispatch, and `CheckSeed` now live in src/guided_assembly.rs as
+    // `GuidedAssembler`.
+    // The nucleotide/protein `ReadTargets` parsers live there as
+    // `GuidedAssemblerNa::read_targets_na_from_str` and
+    // `GuidedAssemblerAa::read_targets_aa_from_str`. The shared `Assemble`
+    // workflow, result printing, and `TranslateToAA` are first-pass ports. The
+    // deterministic target-word setup loops at the start of
+    // both `AssemblerJob` implementations are ported as `populate_target_words`
+    // methods; the nucleotide/protein seed discovery and filtering blocks are
+    // ported as graph-hash-backed `find_target_kmers_na`/`select_next_seed_na`
+    // and `find_target_kmers_aa`/`select_next_seed_aa`; the seed boundary
+    // not-aligned/penalty calculations are ported as `score_seed_boundary_na`
+    // and `score_seed_boundary_aa`, with selected-seed extender input setup in
+    // `prepare_seed_extension_na` and `prepare_seed_extension_aa`.
+    // The nucleotide selected-seed extension block is partially ported as
+    // `GuidedAssemblerNa::assemble_seed_na` / `extend_seed_na_side`, including
+    // left/right `GuidedPathNa` traversal and `GuidedGraph` segment insertion.
+    // The protein selected-seed extension block is partially ported as
+    // `GuidedAssemblerAa::assemble_seed_aa`, `extend_seed_aa_side`, and
+    // `extend_seed_fs_side`, including left/right `GuidedPathAa` or
+    // `GuidedPathFs` traversal and codon-scaled seed accounting.
+    // The selected-seed successor lookup now has first-pass secondary-kmer
+    // fallback wiring, `GuidedAssembler::from_reads` counts both primary and
+    // shorter secondary graphs from the same raw reads, and
+    // `GuidedAssembler::print_rslt` writes GFA plus all/selected variant
+    // streams. The NA/AA constructor-time dispatch through shared `Assemble`
+    // now lives in `GuidedAssemblerNa::assemble` and
+    // `GuidedAssemblerAa::assemble`; their first-pass `AssemblerJob` bodies are
+    // shared with the focused per-target helpers as `assemble_targets_na_job`
+    // and `assemble_targets_aa_job`. The selected-seed successor lookup now
+    // propagates C++-shaped `fork_info` and secondary-kmer flags; full
+    // GraphCleaner read/pair support beyond the promoted SAUTE/SAUTE-prot
+    // golden fixtures is still open.
 
-    /// `Assemble` from `guidedassembler.hpp:133` (loc=70).
-    pub fn assemble() {
-        panic!("yet to be translated: guidedassembler.hpp:133 Assemble");
-    }
-
-    /// `CreateGraph` from `guidedassembler.hpp:233` (loc=7).
-    pub fn create_graph() {
-        panic!("yet to be translated: guidedassembler.hpp:233 CreateGraph");
-    }
-
-    /// `CreateGraphHash` from `guidedassembler.hpp:244` (loc=11).
-    pub fn create_graph_hash() {
-        panic!("yet to be translated: guidedassembler.hpp:244 CreateGraphHash");
-    }
-
-    /// `GraphHashSortJob` from `guidedassembler.hpp:281` (loc=4).
-    pub fn graph_hash_sort_job() {
-        panic!("yet to be translated: guidedassembler.hpp:281 GraphHashSortJob");
-    }
-
-    /// `ClearGraphHash` from `guidedassembler.hpp:289` (loc=7).
-    pub fn clear_graph_hash() {
-        panic!("yet to be translated: guidedassembler.hpp:289 ClearGraphHash");
-    }
-
-    /// `GraphHashClearJob` from `guidedassembler.hpp:299` (loc=3).
-    pub fn graph_hash_clear_job() {
-        panic!("yet to be translated: guidedassembler.hpp:299 GraphHashClearJob");
-    }
-
-    /// `CheckSeed` from `guidedassembler.hpp:369` (loc=22).
-    pub fn check_seed() {
-        panic!("yet to be translated: guidedassembler.hpp:369 CheckSeed");
-    }
-
-    /// `CGuidedAssemblerNA` from `guidedassembler.hpp:448` (loc=10).
-    pub fn c_guided_assembler_na() {
-        panic!("yet to be translated: guidedassembler.hpp:448 CGuidedAssemblerNA");
-    }
-
-    /// `AssemblerJob` from `guidedassembler.hpp:490` (loc=313).
-    pub fn assembler_job() {
-        panic!("yet to be translated: guidedassembler.hpp:490 AssemblerJob");
-    }
-
-    /// `CGuidedAssemblerAA` from `guidedassembler.hpp:965` (loc=11).
-    pub fn c_guided_assembler_aa() {
-        panic!("yet to be translated: guidedassembler.hpp:965 CGuidedAssemblerAA");
-    }
-
-    /// `TranslateToAA` from `guidedassembler.hpp:978` (loc=3).
-    pub fn translate_to_aa() {
-        panic!("yet to be translated: guidedassembler.hpp:978 TranslateToAA");
-    }
-
-    /// `AssemblerJob` from `guidedassembler.hpp:1021` (loc=336).
-    pub fn assembler_job_v2() {
-        panic!("yet to be translated: guidedassembler.hpp:1021 AssemblerJob");
-    }
+    // First-pass `CGuidedAssemblerAA::TranslateToAA` behavior lives in
+    // `GuidedAssemblerAa::translate_results_to_aa`, which translates each
+    // returned GFA graph through `GfaGraph::translate_to_aa`.
 }
 
 /// Stubs ported from `SKESA/guidedgraph.hpp`.
 pub mod guidedgraph_hpp {
-    /// `RemoveNotAlignedSegments` from `guidedgraph.hpp:71` (loc=42).
-    pub fn remove_not_aligned_segments() {
-        panic!("yet to be translated: guidedgraph.hpp:71 RemoveNotAlignedSegments");
-    }
-
-    /// `RewindLeftBranch` from `guidedgraph.hpp:128` (loc=29).
-    pub fn rewind_left_branch() {
-        panic!("yet to be translated: guidedgraph.hpp:128 RewindLeftBranch");
-    }
-
-    /// `RewindRightBranch` from `guidedgraph.hpp:168` (loc=29).
-    pub fn rewind_right_branch() {
-        panic!("yet to be translated: guidedgraph.hpp:168 RewindRightBranch");
-    }
-
-    /// `KnownRightAnchor` from `guidedgraph.hpp:212` (loc=7).
-    pub fn known_right_anchor() {
-        panic!("yet to be translated: guidedgraph.hpp:212 KnownRightAnchor");
-    }
-
-    /// `KnownLeftAnchor` from `guidedgraph.hpp:224` (loc=8).
-    pub fn known_left_anchor() {
-        panic!("yet to be translated: guidedgraph.hpp:224 KnownLeftAnchor");
-    }
-
-    /// `GetGFAGraph` from `guidedgraph.hpp:416` (loc=103).
-    pub fn get_gfa_graph() {
-        panic!("yet to be translated: guidedgraph.hpp:416 GetGFAGraph");
-    }
-
-    /// `Total` from `guidedgraph.hpp:574` (loc=5).
-    pub fn total() {
-        panic!("yet to be translated: guidedgraph.hpp:574 Total");
-    }
-
-    /// `StepRight` from `guidedgraph.hpp:592` (loc=9).
-    pub fn step_right() {
-        panic!("yet to be translated: guidedgraph.hpp:592 StepRight");
-    }
-
-    /// `StepLeft` from `guidedgraph.hpp:605` (loc=9).
-    pub fn step_left() {
-        panic!("yet to be translated: guidedgraph.hpp:605 StepLeft");
-    }
+    // First-pass `CGuidedGraph` construction, `StartNewAssembly`,
+    // `RemoveNotAlignedSegments`, `KnownRightAnchor`, `KnownLeftAnchor`,
+    // `KnownRightNotAligned`, `KnownLeftNotAligned`, `CleanBranch`,
+    // `RewindLeftBranch`, `RewindRightBranch`, `AddLeftSegment`,
+    // `AddRightSegment`, `GetGFAGraph`, `Total`, `Size`, `StepRight`, and
+    // `StepLeft` now live in src/guided_graph.rs. Remaining guided graph work
+    // here still includes broader segment/link cleanup integration.
 }
 
 /// Stubs ported from `SKESA/guidedpath_naa.hpp`.
 pub mod guidedpath_naa_hpp {
-    /// `Rotate` from `guidedpath_naa.hpp:60` (loc=3).
-    pub fn rotate() {
-        panic!("yet to be translated: guidedpath_naa.hpp:60 Rotate");
-    }
-
-    /// `CGuidedPath` from `guidedpath_naa.hpp:111` (loc=5).
-    pub fn c_guided_path() {
-        panic!("yet to be translated: guidedpath_naa.hpp:111 CGuidedPath");
-    }
-
-    /// `ProcessNextEdge` from `guidedpath_naa.hpp:117` (loc=81).
-    pub fn process_next_edge() {
-        panic!("yet to be translated: guidedpath_naa.hpp:117 ProcessNextEdge");
-    }
-
-    /// `DeleteNotAlignedForks` from `guidedpath_naa.hpp:228` (loc=14).
-    pub fn delete_not_aligned_forks() {
-        panic!("yet to be translated: guidedpath_naa.hpp:228 DeleteNotAlignedForks");
-    }
-
-    /// `DeleteLastBranch` from `guidedpath_naa.hpp:247` (loc=17).
-    pub fn delete_last_branch() {
-        panic!("yet to be translated: guidedpath_naa.hpp:247 DeleteLastBranch");
-    }
-
-    /// `GetBestPart` from `guidedpath_naa.hpp:272` (loc=9).
-    pub fn get_best_part() {
-        panic!("yet to be translated: guidedpath_naa.hpp:272 GetBestPart");
-    }
-
-    /// `GetLastSegment` from `guidedpath_naa.hpp:284` (loc=9).
-    pub fn get_last_segment() {
-        panic!("yet to be translated: guidedpath_naa.hpp:284 GetLastSegment");
-    }
-
-    /// `SolidKmer` from `guidedpath_naa.hpp:296` (loc=5).
-    pub fn solid_kmer() {
-        panic!("yet to be translated: guidedpath_naa.hpp:296 SolidKmer");
-    }
-
-    /// `NotAligned` from `guidedpath_naa.hpp:307` (loc=5).
-    pub fn not_aligned() {
-        panic!("yet to be translated: guidedpath_naa.hpp:307 NotAligned");
-    }
-
-    /// `CGuidedPathNA` from `guidedpath_naa.hpp:354` (loc=37).
-    pub fn c_guided_path_na() {
-        panic!("yet to be translated: guidedpath_naa.hpp:354 CGuidedPathNA");
-    }
-
-    /// `AddOneBase` from `guidedpath_naa.hpp:406` (loc=7).
-    pub fn add_one_base() {
-        panic!("yet to be translated: guidedpath_naa.hpp:406 AddOneBase");
-    }
-
-    /// `CGuidedPathAA` from `guidedpath_naa.hpp:492` (loc=45).
-    pub fn c_guided_path_aa() {
-        panic!("yet to be translated: guidedpath_naa.hpp:492 CGuidedPathAA");
-    }
-
-    /// `AddOneBase` from `guidedpath_naa.hpp:553` (loc=8).
-    pub fn add_one_base_v2() {
-        panic!("yet to be translated: guidedpath_naa.hpp:553 AddOneBase");
-    }
-
-    /// `CGuidedPathFS` from `guidedpath_naa.hpp:639` (loc=49).
-    pub fn c_guided_path_fs() {
-        panic!("yet to be translated: guidedpath_naa.hpp:639 CGuidedPathFS");
-    }
-
-    /// `AddOneBase` from `guidedpath_naa.hpp:711` (loc=8).
-    pub fn add_one_base_v3() {
-        panic!("yet to be translated: guidedpath_naa.hpp:711 AddOneBase");
-    }
+    // `SBranch`, `SBranchFS`, `SPathBase`, `SPathBaseKmer`, `SPathChunk`, the
+    // shared `CGuidedPath` branch-stack helpers, first-pass `CGuidedPathNA`
+    // nucleotide logic, first-pass `CGuidedPathAA` protein logic, and
+    // first-pass `CGuidedPathFS` frameshift protein logic now live in
+    // src/guided_path.rs. Full graph-successor/secondary-kmer integration is
+    // still completed through the later guided graph/assembler rows.
 }
 
 /// Stubs ported from `SKESA/nuc_prot_align.hpp`.
 pub mod nuc_prot_align_hpp {
-    // The C++ CCigar_NAtoAA class (ToAlign / Score / PrintAlign at
-    // nuc_prot_align.hpp:41/67/111) alongside SRawMemoryNAtoAA (:136) and its
-    // Rotate helper (:160) implement a nucleotide-to-protein alignment with
-    // in-frame and frameshift scoring.
-    //
-    // The Rust port at src/nuc_prot_align.rs takes a simpler approach:
-    // `nuc_prot_align` translates the nucleotide sequence in all three
-    // forward reading frames and runs the standard protein lcl_align on
-    // each, returning the best frame. This sidesteps both the dedicated
-    // CCigar subclass and the frameshift-aware DP; callers that need
-    // frameshift scoring will want the full C++ port when `saute_prot`
-    // parity is added (see DEV-004 / DEV-007).
+    // The main C++ nucleotide-to-protein alignment primitives now have Rust
+    // counterparts in src/nuc_prot_align.rs: `CigarNaToAa`,
+    // `RawMemoryNaToAa`, `backtrack_na_to_aa`, and `lcl_align_na_to_aa`.
+    // `~SRawMemoryNAtoAA` has no explicit Rust stub because the Vec-backed
+    // buffers are released by ordinary Rust drop semantics.
 }
 
 /// Stubs ported from `SKESA/readsgetter.hpp`.

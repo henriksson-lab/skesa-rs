@@ -5,9 +5,15 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::assembler::{self, AssemblerParams};
 use crate::contig_output;
+use crate::genetic_code::GeneticCode;
+use crate::guided_assembly::{
+    GuidedAssembler, GuidedAssemblerAa, GuidedAssemblerConfig, GuidedAssemblerNa,
+};
 use crate::kmer_counter;
 use crate::kmer_output;
 use crate::reads_getter::ReadsGetter;
+
+const SAUTE_ADAPTER_MIN_COUNT: u32 = 15;
 
 fn hardware_threads() -> usize {
     std::thread::available_parallelism()
@@ -704,6 +710,64 @@ fn run_gfa_connector(args: &GfaConnectorArgs, no_subcommand_options: bool) -> i3
     1
 }
 
+fn write_accepted_genetic_codes<W: Write>(mut out: W) {
+    let Ok(gcode) = GeneticCode::new(1) else {
+        return;
+    };
+    let _ = writeln!(out, "Accepted genetic codes:");
+    for info in gcode.all_info() {
+        let _ = writeln!(out, "      {} {}", info.code_number, info.name);
+    }
+}
+
+fn write_command_help_to_stderr<C: CommandFactory>() {
+    let mut command = C::command();
+    let _ = command.write_help(&mut std::io::stderr());
+    eprintln!();
+}
+
+struct SauteOutputWriters {
+    gfa_path: String,
+    gfa_writer: BufWriter<File>,
+    all_variants_writer: Option<(String, BufWriter<File>)>,
+    selected_variants_writer: Option<(String, BufWriter<File>)>,
+}
+
+fn open_saute_outputs(
+    gfa_path: &str,
+    all_variants_path: Option<&str>,
+    selected_variants_path: Option<&str>,
+) -> Result<SauteOutputWriters, ()> {
+    let gfa_file = File::create(gfa_path).map_err(|e| {
+        eprintln!("Can't open file {}: {}", gfa_path, e);
+    })?;
+    let all_variants_writer = match all_variants_path {
+        Some(path) => Some((
+            path.to_string(),
+            BufWriter::new(File::create(path).map_err(|e| {
+                eprintln!("Can't open file {}: {}", path, e);
+            })?),
+        )),
+        None => None,
+    };
+    let selected_variants_writer = match selected_variants_path {
+        Some(path) => Some((
+            path.to_string(),
+            BufWriter::new(File::create(path).map_err(|e| {
+                eprintln!("Can't open file {}: {}", path, e);
+            })?),
+        )),
+        None => None,
+    };
+
+    Ok(SauteOutputWriters {
+        gfa_path: gfa_path.to_string(),
+        gfa_writer: BufWriter::new(gfa_file),
+        all_variants_writer,
+        selected_variants_writer,
+    })
+}
+
 fn run_saute_prot(args: &SauteProtArgs, no_subcommand_options: bool) -> i32 {
     if args.version {
         println!("saute_prot 1.3.0");
@@ -713,10 +777,176 @@ fn run_saute_prot(args: &SauteProtArgs, no_subcommand_options: bool) -> i32 {
         let mut command = SauteProtArgs::command();
         let _ = command.print_help();
         println!();
+        write_accepted_genetic_codes(std::io::stdout());
         return 0;
     }
-    eprintln!("saute_prot is not yet parity-supported in skesa-rs; use the bundled C++ saute_prot for now");
-    1
+
+    let genetic_code_id = match args.genetic_code {
+        Some(id) => id,
+        None => {
+            eprintln!("Provide genetic code");
+            write_command_help_to_stderr::<SauteProtArgs>();
+            write_accepted_genetic_codes(std::io::stderr());
+            return 1;
+        }
+    };
+    let genetic_code = match GeneticCode::new(genetic_code_id) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!();
+            eprintln!("{}", e);
+            eprintln!();
+            write_accepted_genetic_codes(std::io::stderr());
+            return 1;
+        }
+    };
+
+    let Some(gfa_path) = args.gfa.as_deref() else {
+        eprintln!("Provide file for GFA graph");
+        write_command_help_to_stderr::<SauteProtArgs>();
+        return 1;
+    };
+    let mut output_writers = match open_saute_outputs(
+        gfa_path,
+        args.all_variants.as_deref(),
+        args.selected_variants.as_deref(),
+    ) {
+        Ok(writers) => writers,
+        Err(()) => return 1,
+    };
+    let Some(targets_path) = args.targets.as_deref() else {
+        eprintln!("Provide target sequences");
+        write_command_help_to_stderr::<SauteProtArgs>();
+        return 1;
+    };
+    if !args.sra_run.is_empty() {
+        eprintln!("SRA input is not supported; use --reads with local FASTA/FASTQ files");
+        return 1;
+    }
+    let input_files = saute_input_files(&args.reads);
+    if input_files.is_empty() {
+        eprintln!("Provide some input reads");
+        write_command_help_to_stderr::<SauteProtArgs>();
+        return 1;
+    }
+    if let Err(e) = validate_saute_common(
+        args.cores,
+        args.fraction,
+        args.min_count,
+        args.vector_percent,
+        args.target_coverage,
+        args.min_hit_len,
+        args.estimated_kmers,
+    ) {
+        eprintln!("{}", e);
+        return 1;
+    }
+    if args.kmer.is_some() != args.secondary_kmer.is_some() {
+        eprintln!("Either specify both --kmer and --secondary_kmer or use automatic for both");
+        return 1;
+    }
+
+    let ncores = resolve_cores(args.cores);
+    warn_if_cores_reduced(args.cores);
+    let reads = match load_saute_reads(
+        &input_files,
+        args.use_paired_ends,
+        ncores,
+        args.vector_percent,
+        args.estimated_kmers as usize,
+    ) {
+        Ok(reads) => reads,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+
+    let read_len = saute_read_len(&reads);
+    let (kmer, secondary_kmer) = match saute_prot_kmers(args.kmer, args.secondary_kmer, read_len) {
+        Ok(kmers) => kmers,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    eprintln!(
+        "Read length: {} Kmer: {} Secondary kmer: {}",
+        read_len, kmer, secondary_kmer
+    );
+
+    let targets_fasta = match std::fs::read_to_string(targets_path) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("Can't open file {}: {}", targets_path, e);
+            return 1;
+        }
+    };
+    let config = saute_guided_config(
+        kmer,
+        secondary_kmer,
+        args.extend_ends,
+        args.protect_reference_ends,
+        args.keep_subgraphs,
+        args.min_count,
+        args.fraction,
+        saute_prot_word_size(args.word),
+        args.gap_open,
+        args.gap_extend,
+        args.drop_off,
+        args.kmer_complexity,
+        args.max_fork_density,
+        args.buf_length,
+        ncores,
+        args.not_aligned_len,
+        args.not_aligned_count,
+        args.aligned_count,
+        args.max_path,
+        args.target_coverage,
+        args.min_hit_len,
+        args.no_filter_by_reads,
+        args.no_filter_by_pairs,
+        args.secondary_kmer_threshold,
+        args.remove_homopolymer_indels,
+        args.homopolymer_len,
+        args.homopolymer_ratio,
+    );
+    let base = match GuidedAssembler::from_reads_with_estimated_kmers(
+        config,
+        &reads,
+        args.estimated_kmers as usize * 1_000_000,
+        false,
+    ) {
+        Ok(base) => base,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let mut assembler = match GuidedAssemblerAa::new(
+        base,
+        &targets_fasta,
+        genetic_code,
+        args.na_targets,
+        args.fs_open,
+        args.allow_frameshifts,
+    ) {
+        Ok(assembler) => assembler,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    if let Err(e) = assembler.assemble() {
+        eprintln!("{}", e);
+        return 1;
+    }
+    write_saute_outputs(
+        &mut assembler.base,
+        &mut output_writers,
+        args.max_variants.unwrap_or(1000).max(0) as usize,
+        args.use_ambiguous_na,
+    )
 }
 
 fn run_saute(args: &SauteArgs, no_subcommand_options: bool) -> i32 {
@@ -730,8 +960,437 @@ fn run_saute(args: &SauteArgs, no_subcommand_options: bool) -> i32 {
         println!();
         return 0;
     }
-    eprintln!("saute is not yet parity-supported in skesa-rs; use the bundled C++ saute for now");
-    1
+
+    let Some(gfa_path) = args.gfa.as_deref() else {
+        eprintln!("Provide file for GFA graph");
+        write_command_help_to_stderr::<SauteArgs>();
+        return 1;
+    };
+    let mut output_writers = match open_saute_outputs(
+        gfa_path,
+        args.all_variants.as_deref(),
+        args.selected_variants.as_deref(),
+    ) {
+        Ok(writers) => writers,
+        Err(()) => return 1,
+    };
+    let Some(targets_path) = args.targets.as_deref() else {
+        eprintln!("Provide target sequences");
+        write_command_help_to_stderr::<SauteArgs>();
+        return 1;
+    };
+    if !args.sra_run.is_empty() {
+        eprintln!("SRA input is not supported; use --reads with local FASTA/FASTQ files");
+        return 1;
+    }
+    let input_files = saute_input_files(&args.reads);
+    if input_files.is_empty() {
+        eprintln!("Provide some input reads");
+        write_command_help_to_stderr::<SauteArgs>();
+        return 1;
+    }
+    if let Err(e) = validate_saute_common(
+        args.cores,
+        args.fraction,
+        args.min_count,
+        args.vector_percent,
+        args.target_coverage,
+        args.min_hit_len,
+        args.estimated_kmers,
+    ) {
+        eprintln!("{}", e);
+        return 1;
+    }
+    if args.kmer.is_some() != args.secondary_kmer.is_some() {
+        eprintln!("Either specify both --kmer and --secondary_kmer or use automatic for both");
+        return 1;
+    }
+
+    let ncores = resolve_cores(args.cores);
+    warn_if_cores_reduced(args.cores);
+    let reads = match load_saute_reads(
+        &input_files,
+        args.use_paired_ends,
+        ncores,
+        args.vector_percent,
+        args.estimated_kmers as usize,
+    ) {
+        Ok(reads) => reads,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+
+    let read_len = saute_read_len(&reads);
+    let seed_prec = read_len / 10;
+    let (kmer, secondary_kmer) = match saute_na_kmers(args.kmer, args.secondary_kmer, read_len) {
+        Ok(kmers) => kmers,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    eprintln!(
+        "Read length: {} Kmer: {} Secondary kmer: {} Seed precision: {}",
+        read_len, kmer, secondary_kmer, seed_prec
+    );
+
+    let targets_fasta = match std::fs::read_to_string(targets_path) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("Can't open file {}: {}", targets_path, e);
+            return 1;
+        }
+    };
+    let config = saute_guided_config(
+        kmer,
+        secondary_kmer,
+        args.extend_ends,
+        args.protect_reference_ends,
+        args.keep_subgraphs,
+        args.min_count,
+        args.fraction,
+        args.word.min(16),
+        args.gap_open,
+        args.gap_extend,
+        args.drop_off,
+        args.kmer_complexity,
+        args.max_fork_density,
+        args.buf_length,
+        ncores,
+        args.not_aligned_len,
+        args.not_aligned_count,
+        args.aligned_count,
+        args.max_path,
+        args.target_coverage,
+        args.min_hit_len,
+        args.no_filter_by_reads,
+        args.no_filter_by_pairs,
+        args.secondary_kmer_threshold,
+        args.remove_homopolymer_indels,
+        args.homopolymer_len,
+        args.homopolymer_ratio,
+    );
+    let base = match GuidedAssembler::from_reads_with_estimated_kmers(
+        config,
+        &reads,
+        args.estimated_kmers as usize * 1_000_000,
+        false,
+    ) {
+        Ok(base) => base,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let mut assembler = match GuidedAssemblerNa::new(
+        base,
+        &targets_fasta,
+        seed_prec,
+        args.match_score,
+        args.mismatch,
+    ) {
+        Ok(assembler) => assembler,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    if let Err(e) = assembler.assemble() {
+        eprintln!("{}", e);
+        return 1;
+    }
+    write_saute_outputs(
+        &mut assembler.base,
+        &mut output_writers,
+        args.max_variants.unwrap_or(1000).max(0) as usize,
+        args.use_ambiguous_na,
+    )
+}
+
+fn saute_input_files(reads: &[String]) -> Vec<String> {
+    let mut files = reads.to_vec();
+    files.sort();
+    let original_len = files.len();
+    files.dedup();
+    if files.len() != original_len {
+        eprintln!("WARNING: duplicate input entries were removed from file list");
+    }
+    files
+}
+
+fn validate_saute_common(
+    cores: i32,
+    fraction: f64,
+    min_count: i32,
+    vector_percent: f64,
+    target_coverage: f64,
+    min_hit_len: Option<i32>,
+    estimated_kmers: i32,
+) -> Result<(), String> {
+    if cores < 0 {
+        return Err("Value of --cores must be >= 0".to_string());
+    }
+    if fraction >= 1.0 {
+        return Err(
+            "Value of --fraction must be < 1 (more than 0.25 is not recommended)".to_string(),
+        );
+    }
+    if fraction < 0.0 {
+        return Err("Value of --fraction must be >= 0".to_string());
+    }
+    if min_count <= 0 {
+        return Err("Value of --min_count must be > 0".to_string());
+    }
+    if vector_percent > 1.0 {
+        return Err("Value of --vector_percent  must be <= 1".to_string());
+    }
+    if vector_percent <= 0.0 {
+        return Err("Value of --vector_percent  must be > 0".to_string());
+    }
+    if target_coverage > 1.0 {
+        return Err("Value of --target_coverage  must be <= 1".to_string());
+    }
+    if target_coverage <= 0.0 {
+        return Err("Value of --target_coverage  must be > 0".to_string());
+    }
+    if min_hit_len.is_some_and(|min_hit_len| min_hit_len <= 0) {
+        return Err("Value of --min_hit_len must be > 0".to_string());
+    }
+    if estimated_kmers <= 0 {
+        return Err("Value of --estimated_kmers must be > 0".to_string());
+    }
+    Ok(())
+}
+
+fn load_saute_reads(
+    input_files: &[String],
+    use_paired_ends: bool,
+    ncores: usize,
+    vector_percent: f64,
+    estimated_kmers: usize,
+) -> Result<Vec<crate::reads_getter::ReadPair>, String> {
+    let output = crate::output::StdioOutput;
+    let rg =
+        ReadsGetter::new_with_ncores_and_output(input_files, use_paired_ends, ncores, &output)?;
+    let mut reads = rg.reads().to_vec();
+    if vector_percent < 1.0 {
+        crate::reads_getter::clip_adapters_hash_counter_with_output(
+            &mut reads,
+            vector_percent,
+            SAUTE_ADAPTER_MIN_COUNT,
+            estimated_kmers * 1_000_000,
+            false,
+            ncores,
+            &output,
+        );
+    } else {
+        eprintln!("Adapters clip is disabled");
+    }
+    Ok(reads)
+}
+
+fn saute_read_len(reads: &[crate::reads_getter::ReadPair]) -> i32 {
+    let total_seq: usize = reads
+        .iter()
+        .map(|read_pair| read_pair[0].total_seq() + read_pair[1].total_seq())
+        .sum();
+    let total_reads: usize = reads
+        .iter()
+        .map(|read_pair| read_pair[0].read_num() + read_pair[1].read_num())
+        .sum();
+    if total_reads == 0 {
+        0
+    } else {
+        (total_seq as f64 / total_reads as f64 + 0.5) as i32
+    }
+}
+
+fn saute_na_kmers(
+    kmer: Option<i32>,
+    secondary_kmer: Option<i32>,
+    read_len: i32,
+) -> Result<(usize, usize), String> {
+    if let Some(kmer) = kmer {
+        let secondary_kmer = secondary_kmer.expect("checked together");
+        if kmer % 2 == 0 {
+            return Err("Kmer must be an odd number".to_string());
+        }
+        if secondary_kmer > kmer || secondary_kmer % 2 == 0 {
+            return Err("Secondary kmer must be an odd number smaller or equal kmer".to_string());
+        }
+        if kmer <= 0 || secondary_kmer <= 0 {
+            return Err("Kmer lengths must be > 0".to_string());
+        }
+        return Ok((kmer as usize, secondary_kmer as usize));
+    }
+
+    let mut kmer = read_len / 2;
+    if kmer % 2 == 0 {
+        kmer -= 1;
+    }
+    let mut secondary_kmer = read_len / 5;
+    if secondary_kmer % 2 == 0 {
+        secondary_kmer -= 1;
+    }
+    secondary_kmer = secondary_kmer.max(21);
+    if secondary_kmer > kmer {
+        return Err("Automatic kmer selection failed. Use --kmer --secondary_kmer".to_string());
+    }
+    Ok((kmer as usize, secondary_kmer as usize))
+}
+
+fn saute_prot_kmers(
+    kmer: Option<i32>,
+    secondary_kmer: Option<i32>,
+    read_len: i32,
+) -> Result<(usize, usize), String> {
+    if let Some(kmer) = kmer {
+        let secondary_kmer = secondary_kmer.expect("checked together");
+        if kmer % 2 == 0 || kmer % 3 != 0 {
+            return Err("Kmer must be an odd number divisible by 3".to_string());
+        }
+        if secondary_kmer > kmer || secondary_kmer % 2 == 0 || secondary_kmer % 3 != 0 {
+            return Err(
+                "Secondary kmer must be an odd number divisible by 3 smaller or equal kmer"
+                    .to_string(),
+            );
+        }
+        if kmer <= 0 || secondary_kmer <= 0 {
+            return Err("Kmer lengths must be > 0".to_string());
+        }
+        return Ok((kmer as usize, secondary_kmer as usize));
+    }
+
+    let mut kmer = read_len / 2;
+    if kmer % 2 == 0 {
+        kmer -= 1;
+    }
+    while kmer % 3 != 0 && kmer > 3 {
+        kmer -= 2;
+    }
+    let mut secondary_kmer = read_len / 5;
+    if secondary_kmer % 2 == 0 {
+        secondary_kmer -= 1;
+    }
+    while secondary_kmer % 3 != 0 && secondary_kmer > 3 {
+        secondary_kmer -= 2;
+    }
+    secondary_kmer = secondary_kmer.max(21);
+    if secondary_kmer > kmer {
+        return Err("Automatic kmer selection failed. Use --kmer --secondary_kmer".to_string());
+    }
+    Ok((kmer as usize, secondary_kmer as usize))
+}
+
+fn saute_prot_word_size(word: i32) -> i32 {
+    let mut word = word.min(15);
+    word -= word % 3;
+    word
+}
+
+#[allow(clippy::too_many_arguments)]
+fn saute_guided_config(
+    kmer: usize,
+    secondary_kmer: usize,
+    extend_ends: bool,
+    protect_ends: bool,
+    keep_subgraphs: bool,
+    min_count: i32,
+    fraction: f64,
+    word_size: i32,
+    gap_open: i32,
+    gap_extend: i32,
+    drop_off: i32,
+    kmer_complexity: i32,
+    max_fork_density: f64,
+    buf_length: i32,
+    ncores: usize,
+    not_aligned_len: i32,
+    not_aligned_count: i32,
+    aligned_count: i32,
+    maxp: i32,
+    target_coverage: f64,
+    min_hit_len: Option<i32>,
+    no_reads: bool,
+    no_pairs: bool,
+    secondary_kmer_threshold: i32,
+    remove_homopolymer_indels: bool,
+    homopolymer_len: i32,
+    homopolymer_ratio: f64,
+) -> GuidedAssemblerConfig {
+    GuidedAssemblerConfig {
+        kmer_len: kmer,
+        secondary_kmer_len: secondary_kmer,
+        extend_ends,
+        protect_ends,
+        keep_subgraphs,
+        min_count: min_count as u32,
+        fraction,
+        graph_is_stranded: true,
+        word_size: word_size.max(0) as usize,
+        gap_open,
+        gap_extend,
+        drop_off,
+        kmer_complexity: kmer_complexity.max(0) as usize,
+        max_fork_density,
+        buf_length: buf_length.max(0) as usize,
+        ncores,
+        not_aligned_len,
+        not_aligned_count,
+        aligned_count,
+        maxp,
+        target_coverage,
+        min_hit_len: min_hit_len.unwrap_or(i32::MAX).max(1) as usize,
+        no_reads,
+        no_pairs,
+        secondary_kmer_threshold,
+        remove_homopolymer_indels,
+        homopolymer_len: homopolymer_len.max(0) as usize,
+        homopolymer_ratio,
+    }
+}
+
+fn write_saute_outputs(
+    assembler: &mut GuidedAssembler,
+    output_writers: &mut SauteOutputWriters,
+    max_variants: usize,
+    use_ambiguous: bool,
+) -> i32 {
+    let all_variants = output_writers
+        .all_variants_writer
+        .as_mut()
+        .map(|(_, writer)| writer);
+    let selected_variants = output_writers
+        .selected_variants_writer
+        .as_mut()
+        .map(|(_, writer)| writer);
+    if let Err(e) = assembler.print_rslt(
+        &mut output_writers.gfa_writer,
+        all_variants,
+        max_variants,
+        selected_variants,
+        use_ambiguous,
+    ) {
+        eprintln!("Can't write SAUTE output: {}", e);
+        return 1;
+    }
+    if !flush_file_or_report(&mut output_writers.gfa_writer, &output_writers.gfa_path) {
+        return 1;
+    }
+    if let Some((path, writer)) = output_writers.all_variants_writer.as_mut() {
+        if !flush_file_or_report(writer, path) {
+            return 1;
+        }
+    }
+    if let Some((path, writer)) = output_writers.selected_variants_writer.as_mut() {
+        if !flush_file_or_report(writer, path) {
+            return 1;
+        }
+    }
+    eprintln!("DONE");
+    0
 }
 
 fn skesa_input_files(args: &SkesaArgs) -> Vec<String> {
@@ -1221,12 +1880,8 @@ fn run_kmercounter(args: &KmercounterArgs, no_subcommand_options: bool) -> i32 {
     }
 
     // Load reads
-    let rg = match ReadsGetter::new_with_ncores_and_output(
-        &input_files,
-        false,
-        resolve_cores(args.cores),
-        &output,
-    ) {
+    let ncores = resolve_cores(args.cores);
+    let rg = match ReadsGetter::new_with_ncores_and_output(&input_files, false, ncores, &output) {
         Ok(rg) => rg,
         Err(e) => {
             eprintln!("{}", e);
@@ -1255,13 +1910,14 @@ fn run_kmercounter(args: &KmercounterArgs, no_subcommand_options: bool) -> i32 {
 
     // Count k-mers
     let mb: usize = 1_000_000;
-    let hash_table = kmer_counter::count_kmers(
+    let hash_table = kmer_counter::count_kmers_with_ncores(
         reads_ref,
         args.kmer as usize,
         args.min_count as usize,
         args.estimated_kmers as usize * mb,
         true, // is_stranded
         args.skip_bloom_filter,
+        ncores,
     );
 
     // Text output
@@ -1448,4 +2104,34 @@ where
     };
 
     exit_code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_saute_reads_uses_hash_counter_adapter_threshold() {
+        let path = std::env::temp_dir().join(format!(
+            "skesa_rs_saute_adapter_threshold_{}.fasta",
+            std::process::id()
+        ));
+        let adapter = "ACGTACGTACGTACGTACG";
+        let mut fasta = String::new();
+        for idx in 0..20 {
+            fasta.push_str(&format!(">r{idx}\n{adapter}TTTTTTTTTTTTTTTTTTTT\n"));
+        }
+        std::fs::write(&path, fasta).unwrap();
+
+        let reads = load_saute_reads(&[path.to_string_lossy().into_owned()], false, 1, 0.5, 1)
+            .expect("SAUTE reads should load");
+
+        let remaining_reads: usize = reads
+            .iter()
+            .map(|read_pair| read_pair[0].read_num() + read_pair[1].read_num())
+            .sum();
+        assert_eq!(remaining_reads, 0);
+
+        let _ = std::fs::remove_file(path);
+    }
 }

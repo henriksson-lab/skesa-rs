@@ -60,17 +60,15 @@ rust_class = "LargeInt"
 other = "revcomp"
 
 # LargeInt<1>::revcomp64 and LargeInt<2>::revcomp64 — the word-level
-# reverse-complement helper — are inlined into LargeInt::revcomp's N==1
-# specialization (src/large_int.rs:170-204). No standalone Rust fn.
+# reverse-complement helper — map to LargeInt::revcomp64_word, which is used by
+# LargeInt::revcomp's N==1 and N==2 specialization paths.
 [[entries]]
-rust = "revcomp"
+rust = "revcomp64_word"
 rust_class = "LargeInt"
 other = "revcomp64"
 
-# C++ `polynom(data, size, fct)` is the generic ASCII→LargeInt constructor;
-# Rust equivalent is `LargeInt::from_ascii_bytes` (byte-based, fixed mapping).
 [[entries]]
-rust = "from_ascii_bytes"
+rust = "polynom"
 rust_class = "LargeInt"
 other = "polynom"
 
@@ -185,12 +183,20 @@ other = "CreateVariant"
 rust = "KmerOaHasher"
 other = "SKmerHash"
 
+# Compatibility mappings: `KmerHashMap<Kmer, V>` preserves the SKESA
+# hash/equality contract for public and test boundaries, but storage-layout
+# parity for production hot paths is represented by `KmerNHashMap<N, V>` under
+# `dispatch_kmer_precision!`; see DS-004 in `DATA_STRUCTURE_TEMPLATE_REFACTOR_PLAN.md`.
 [[entries]]
 rust = "KmerHashMap"
 other = "TLargeIntMap"
 
 [[entries]]
 rust = "KmerHashMap"
+other = "TKmerMapN"
+
+[[entries]]
+rust = "KmerNHashMap"
 other = "TKmerMapN"
 
 # IntegerTemplate in Integer.hpp is the runtime dispatch layer. Rust's `Kmer`
@@ -381,9 +387,13 @@ rust_class = "Kmer"
 other = "operator^="
 other_path = "Integer.hpp"
 
-# LargeInt<1> and LargeInt<2> specialization headers forward most operations to
-# the same generic Rust `LargeInt<N>` implementation. These path-qualified
-# entries keep ccc-rs from treating specialization wrappers as missing.
+# LargeInt<1> and LargeInt<2> specialization headers map onto Rust's shared
+# const-generic `LargeInt<N>` surface. `LargeInt<2>` now uses internal `u128`
+# fast paths for the native-128 operation surface while preserving `[u64; 2]`
+# word storage. DS-013 remains open because strict C++ `__uint128_t value[1]`
+# object-layout parity is not yet implemented or accepted as a deviation.
+# These path-qualified entries keep ccc-rs from treating the C++ specialization
+# wrappers as missing functions.
 [[entries]]
 rust = "new"
 rust_class = "LargeInt"
@@ -701,10 +711,14 @@ rust = "kmer_len"
 rust_class = "KmerHashCounter"
 other = "KmerLen"
 
-# concurrenthash.hpp internal primitives — architecturally replaced by Rust's
-# sharded `Mutex<HashMap<...>>` implementation. Rust's KmerHashCount /
-# KmerHashCounter expose the same public API; there are no direct counterparts
-# for the hand-rolled node/cell/index primitives.
+# concurrenthash.hpp internal primitives: Rust's KmerHashCount now uses
+# blocked `HashBucket<K>` storage with eight inline cells and spill entries for
+# supported SKESA precision. Spill entries are stored in a Vec tail-to-head and
+# reverse-iterated to preserve C++ push-front traversal, but per-bucket lock
+# state and node allocation still differ (`Mutex` / `Vec` versus C++ atomic
+# status words / `CForwardList`).
+# KmerHashCount / KmerHashCounter expose the same public API; there are no
+# direct one-symbol counterparts for all hand-rolled cell/index primitives.
 [[entries]]
 rust = "update_count"
 rust_class = "KmerHashCount"
@@ -1226,11 +1240,6 @@ other = "ConnectOverlappingContigs"
 rust = "deduplicate_contigs"
 other = "CheckRepeats"
 
-# `connect_at_denied_nodes` (graph_digger.rs:2514) is a Rust-only factor-out
-# of part of C++'s ConnectFragments / ConnectAndExtendContigs chain. No 1:1
-# C++ counterpart — leave unmapped until those C++ functions land in Rust as
-# named ports.
-
 [[entries]]
 rust = "build_multi_chunk_contig"
 other = "OneStepBranchExtend"
@@ -1375,7 +1384,9 @@ other = "ConnectContigsJob"
 
 # CheckAndClipReadLite (graphdigger.hpp:3260) is a separate lighter-weight
 # variant of CheckAndClipRead with no forward/backward edge verification.
-# Ported as `check_and_clip_read_lite` in src/clean_reads.rs.
+# Ported for read cleanup as `check_and_clip_read_lite` in src/clean_reads.rs;
+# the SAUTE GraphCleaner path also has an upstream-shaped local
+# `GraphCleaner::check_and_clip_read_lite` over external graph-color evidence.
 [[entries]]
 rust = "check_and_clip_read_lite"
 other = "CheckAndClipReadLite"
@@ -1629,12 +1640,66 @@ other = "EditDistance"
 rust = "entropy"
 other = "Entropy"
 
-# CCigar_NAtoAA, SRawMemoryNAtoAA, and BackTrackNAtoAA are not faithfully
-# translated yet. The simpler Rust six-frame helper is not a 1-to-1 mapping;
-# see TRANSLATION_AUDIT_PLAN.md DEV-004.
-# LclAlignNAtoAA, ToAlign, Score, PrintAlign, SRawMemoryNAtoAA, and Rotate
-# intentionally have no Rust symbol mapping until the full frameshift-aware
-# nucleotide-to-protein alignment port is implemented.
+[[entries]]
+rust = "CigarNaToAa"
+other = "CCigar_NAtoAA"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "new"
+rust_class = "CigarNaToAa"
+other = "CCigar_NAtoAA"
+
+[[entries]]
+rust = "subject_range"
+rust_class = "CigarNaToAa"
+other = "SubjectRange"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "to_align"
+rust_class = "CigarNaToAa"
+other = "ToAlign"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "score"
+rust_class = "CigarNaToAa"
+other = "Score"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "print_align"
+rust_class = "CigarNaToAa"
+other = "PrintAlign"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "RawMemoryNaToAa"
+other = "SRawMemoryNAtoAA"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "new"
+rust_class = "RawMemoryNaToAa"
+other = "SRawMemoryNAtoAA"
+
+# `~SRawMemoryNAtoAA` is represented by Rust-owned Vec buffers dropping with
+# `RawMemoryNaToAa`; there is no explicit destructor method to map.
+
+[[entries]]
+rust = "rotate"
+rust_class = "RawMemoryNaToAa"
+other = "Rotate"
+other_path = "nuc_prot_align.hpp"
+
+[[entries]]
+rust = "backtrack_na_to_aa"
+other = "BackTrackNAtoAA"
+
+[[entries]]
+rust = "lcl_align_na_to_aa"
+other = "LclAlignNAtoAA"
 
 [[entries]]
 rust = "complement"
@@ -1756,23 +1821,1222 @@ rust = "new"
 rust_class = "SeqSegment"
 other = "SeqSegment"
 
-# GuidedGraph is only a simplified helper inspired by CGuidedGraph. Do not map
-# the constructor to CGuidedGraph as a whole until DEV-017 full parity exists.
+# GuidedGraph is translated for the supported SAUTE scope. Map the constructor
+# and methods whose Rust behavior has been audited against guidedgraph.hpp.
+[[entries]]
+rust = "GuidedGraph"
+other = "CGuidedGraph"
+other_path = "guidedgraph.hpp"
+other_line = 26
+
+[[entries]]
+rust = "new_with_secondary_kmer_len"
+rust_class = "GuidedGraph"
+other = "CGuidedGraph"
+other_path = "guidedgraph.hpp"
+other_line = 58
+
+[[entries]]
+rust = "start_new_assembly"
+rust_class = "GuidedGraph"
+other = "StartNewAssembly"
+other_path = "guidedgraph.hpp"
+other_line = 60
 
 [[entries]]
 rust = "known_left_anchor"
 rust_class = "GuidedGraph"
 other = "KnownLeftAnchor"
+other_path = "guidedgraph.hpp"
+other_line = 224
 
 [[entries]]
 rust = "known_right_anchor"
 rust_class = "GuidedGraph"
 other = "KnownRightAnchor"
+other_path = "guidedgraph.hpp"
+other_line = 212
+
+[[entries]]
+rust = "known_right_not_aligned"
+rust_class = "GuidedGraph"
+other = "KnownRightNotAligned"
+other_path = "guidedgraph.hpp"
+other_line = 237
+
+[[entries]]
+rust = "known_left_not_aligned"
+rust_class = "GuidedGraph"
+other = "KnownLeftNotAligned"
+other_path = "guidedgraph.hpp"
+other_line = 257
+
+[[entries]]
+rust = "add_left_segment"
+rust_class = "GuidedGraph"
+other = "AddLeftSegment"
+other_path = "guidedgraph.hpp"
+other_line = 298
+
+[[entries]]
+rust = "add_right_segment"
+rust_class = "GuidedGraph"
+other = "AddRightSegment"
+other_path = "guidedgraph.hpp"
+other_line = 362
+
+[[entries]]
+rust = "clean_branch"
+rust_class = "GuidedGraph"
+other = "CleanBranch"
+other_path = "guidedgraph.hpp"
+other_line = 208
+
+[[entries]]
+rust = "rewind_left_branch"
+rust_class = "GuidedGraph"
+other = "RewindLeftBranch"
+other_path = "guidedgraph.hpp"
+other_line = 128
+
+[[entries]]
+rust = "rewind_right_branch"
+rust_class = "GuidedGraph"
+other = "RewindRightBranch"
+other_path = "guidedgraph.hpp"
+other_line = 168
 
 [[entries]]
 rust = "remove_not_aligned_segments"
 rust_class = "GuidedGraph"
 other = "RemoveNotAlignedSegments"
+other_path = "guidedgraph.hpp"
+other_line = 71
+
+[[entries]]
+rust = "total"
+rust_class = "GuidedGraph"
+other = "Total"
+other_path = "guidedgraph.hpp"
+other_line = 574
+
+[[entries]]
+rust = "size"
+rust_class = "GuidedGraph"
+other = "Size"
+other_path = "guidedgraph.hpp"
+other_line = 580
+
+[[entries]]
+rust = "step_right"
+rust_class = "GuidedGraph"
+other = "StepRight"
+other_path = "guidedgraph.hpp"
+other_line = 592
+
+[[entries]]
+rust = "step_left"
+rust_class = "GuidedGraph"
+other = "StepLeft"
+other_path = "guidedgraph.hpp"
+other_line = 605
+
+[[entries]]
+rust = "get_gfa_graph"
+rust_class = "GuidedGraph"
+other = "GetGFAGraph"
+other_path = "guidedgraph.hpp"
+other_line = 416
+
+[[entries]]
+rust = "GfaSegment"
+other = "GFASegment"
+other_path = "gfa.hpp"
+other_line = 216
+
+[[entries]]
+rust = "new"
+rust_class = "GfaSegment"
+other = "GFASegment"
+other_path = "gfa.hpp"
+other_line = 217
+
+[[entries]]
+rust = "eq"
+rust_class = "GfaSegment"
+other = "operator=="
+other_path = "gfa.hpp"
+other_line = 218
+
+[[entries]]
+rust = "ne"
+rust_class = "GfaSegment"
+other = "operator!="
+other_path = "gfa.hpp"
+other_line = 219
+
+[[entries]]
+rust = "cmp"
+rust_class = "GfaSegment"
+other = "operator<"
+other_path = "gfa.hpp"
+other_line = 220
+
+[[entries]]
+rust = "hash"
+rust_class = "GfaSegment"
+other = "Hash"
+other_path = "gfa.hpp"
+other_line = 222
+
+[[entries]]
+rust = "left_single"
+rust_class = "GfaSegment"
+other = "LeftSingle"
+other_path = "gfa.hpp"
+other_line = 223
+
+[[entries]]
+rust = "left_fork"
+rust_class = "GfaSegment"
+other = "LeftFork"
+other_path = "gfa.hpp"
+other_line = 224
+
+[[entries]]
+rust = "left_connections_num"
+rust_class = "GfaSegment"
+other = "LeftConnectionsNum"
+other_path = "gfa.hpp"
+other_line = 225
+
+[[entries]]
+rust = "right_single"
+rust_class = "GfaSegment"
+other = "RightSingle"
+other_path = "gfa.hpp"
+other_line = 226
+
+[[entries]]
+rust = "right_fork"
+rust_class = "GfaSegment"
+other = "RightFork"
+other_path = "gfa.hpp"
+other_line = 227
+
+[[entries]]
+rust = "right_connections_num"
+rust_class = "GfaSegment"
+other = "RightConnectionsNum"
+other_path = "gfa.hpp"
+other_line = 228
+
+[[entries]]
+rust = "reverse_complement"
+rust_class = "GfaSegment"
+other = "ReverseComplement"
+other_path = "gfa.hpp"
+other_line = 229
+
+[[entries]]
+rust = "GfaPosition"
+other = "Position"
+other_path = "gfa.hpp"
+other_line = 254
+
+[[entries]]
+rust = "default"
+rust_class = "GfaPosition"
+other = "Position"
+other_path = "gfa.hpp"
+other_line = 254
+
+[[entries]]
+rust = "new"
+rust_class = "GfaPosition"
+other = "Position"
+other_path = "gfa.hpp"
+other_line = 255
+
+[[entries]]
+rust = "GfaPath"
+other = "Path"
+other_path = "gfa.hpp"
+other_line = 260
+
+[[entries]]
+rust = "equivalent"
+rust_class = "GfaPath"
+other = "operator=="
+other_path = "gfa.hpp"
+other_line = 262
+
+[[entries]]
+rust = "hash"
+rust_class = "GfaPath"
+other = "operator()"
+other_path = "gfa.hpp"
+other_line = 278
+
+[[entries]]
+rust = "current_position"
+rust_class = "GfaPath"
+other = "CurrentPosition"
+other_path = "gfa.hpp"
+other_line = 285
+
+[[entries]]
+rust = "step_right"
+rust_class = "GfaPath"
+other = "StepRight"
+other_path = "gfa.hpp"
+other_line = 293
+
+[[entries]]
+rust = "step_left"
+rust_class = "GfaPath"
+other = "StepLeft"
+other_path = "gfa.hpp"
+other_line = 302
+
+[[entries]]
+rust = "jump_to_right_end"
+rust_class = "GfaPath"
+other = "JumpToRightEnd"
+other_path = "gfa.hpp"
+other_line = 311
+
+[[entries]]
+rust = "jump_to_left_end"
+rust_class = "GfaPath"
+other = "JumpToLeftEnd"
+other_path = "gfa.hpp"
+other_line = 319
+
+[[entries]]
+rust = "sequence"
+rust_class = "GfaPath"
+other = "Sequence"
+other_path = "gfa.hpp"
+other_line = 327
+
+[[entries]]
+rust = "length"
+rust_class = "GfaPath"
+other = "Length"
+other_path = "gfa.hpp"
+other_line = 336
+
+[[entries]]
+rust = "left_end"
+rust_class = "GfaPath"
+other = "LeftEnd"
+other_path = "gfa.hpp"
+other_line = 338
+
+[[entries]]
+rust = "right_end"
+rust_class = "GfaPath"
+other = "RightEnd"
+other_path = "gfa.hpp"
+other_line = 344
+
+[[entries]]
+rust = "clip_right"
+rust_class = "GfaPath"
+other = "ClipRight"
+other_path = "gfa.hpp"
+other_line = 350
+
+[[entries]]
+rust = "clip_left"
+rust_class = "GfaPath"
+other = "ClipLeft"
+other_path = "gfa.hpp"
+other_line = 370
+
+[[entries]]
+rust = "intact_path"
+rust_class = "GfaPath"
+other = "IntactPath"
+other_path = "gfa.hpp"
+other_line = 392
+
+[[entries]]
+rust = "GfaGraph"
+other = "GFAGraph"
+other_path = "gfa.hpp"
+other_line = 462
+
+[[entries]]
+rust = "VarNum"
+other = "SVarNum"
+other_path = "gfa.hpp"
+other_line = 43
+
+[[entries]]
+rust = "recalculate_copy_info"
+rust_class = "GfaGraph"
+other = "RecalculateCopyInfo"
+other_path = "gfa.hpp"
+other_line = 414
+
+[[entries]]
+rust = "split_inlets_before_clip"
+rust_class = "GfaGraph"
+other = "SplitInletsBeforeClip"
+other_path = "gfa.hpp"
+other_line = 635
+
+[[entries]]
+rust = "generate_kmers"
+rust_class = "GfaGraph"
+other = "GenerateKmers"
+other_path = "gfa.hpp"
+other_line = 761
+
+[[entries]]
+rust = "generate_kmers_and_scores"
+rust_class = "GfaGraph"
+other = "GenerateKmersAndScores"
+other_path = "gfa.hpp"
+other_line = 870
+
+[[entries]]
+rust = "remove_path"
+rust_class = "GfaGraph"
+other = "RemovePath"
+other_path = "gfa.hpp"
+other_line = 588
+
+[[entries]]
+rust = "expand_edge_to_max"
+rust_class = "GfaGraph"
+other = "ExpandEdgeToMax"
+other_path = "gfa.hpp"
+other_line = 876
+
+[[entries]]
+rust = "expand_to_max"
+rust_class = "GfaGraph"
+other = "ExpandToMax"
+other_path = "gfa.hpp"
+other_line = 956
+
+[[entries]]
+rust = "expand_to_fork"
+rust_class = "GfaGraph"
+other = "ExpandToFork"
+other_path = "gfa.hpp"
+other_line = 1035
+
+[[entries]]
+rust = "expand"
+rust_class = "GfaGraph"
+other = "Expand"
+other_path = "gfa.hpp"
+other_line = 1095
+
+[[entries]]
+rust = "remove_redundant_paths"
+rust_class = "GfaGraph"
+other = "RemoveRedundantPaths"
+other_path = "gfa.hpp"
+other_line = 1917
+
+[[entries]]
+rust = "merge_forks"
+rust_class = "GfaGraph"
+other = "MergeForks"
+other_path = "gfa.hpp"
+other_line = 2074
+
+[[entries]]
+rust = "snps_to_ambig"
+rust_class = "GfaGraph"
+other = "SnpsToAmbig"
+other_path = "gfa.hpp"
+other_line = 1496
+
+[[entries]]
+rust = "remove_singl_read_snps"
+rust_class = "GfaGraph"
+other = "RemoveSinglReadSnps"
+other_path = "gfa.hpp"
+other_line = 1592
+
+[[entries]]
+rust = "remove_homopolymer_indels"
+rust_class = "GfaGraph"
+other = "RemoveHomopolymerIndels"
+other_path = "gfa.hpp"
+other_line = 1702
+
+[[entries]]
+rust = "cut_to_chunks"
+rust_class = "GfaGraph"
+other = "CutToChunks"
+other_path = "gfa.hpp"
+other_line = 536
+
+[[entries]]
+rust = "new_with_target"
+rust_class = "GfaGraph"
+other = "GFAGraph"
+other_path = "gfa.hpp"
+other_line = 471
+
+[[entries]]
+rust = "reverse_complement"
+rust_class = "GfaGraph"
+other = "ReverseComplement"
+other_path = "gfa.hpp"
+other_line = 473
+
+[[entries]]
+rust = "k_signature_mut"
+rust_class = "GfaGraph"
+other = "KSignature"
+other_path = "gfa.hpp"
+other_line = 477
+
+[[entries]]
+rust = "k_signature"
+rust_class = "GfaGraph"
+other = "KSignature"
+other_path = "gfa.hpp"
+other_line = 478
+
+[[entries]]
+rust = "score_mut"
+rust_class = "GfaGraph"
+other = "Score"
+other_path = "gfa.hpp"
+other_line = 479
+
+[[entries]]
+rust = "score"
+rust_class = "GfaGraph"
+other = "Score"
+other_path = "gfa.hpp"
+other_line = 480
+
+[[entries]]
+rust = "sentinel_mut"
+rust_class = "GfaGraph"
+other = "Sentinel"
+other_path = "gfa.hpp"
+other_line = 481
+
+[[entries]]
+rust = "id_mut"
+rust_class = "GfaGraph"
+other = "ID"
+other_path = "gfa.hpp"
+other_line = 482
+
+[[entries]]
+rust = "size"
+rust_class = "GfaGraph"
+other = "Size"
+other_path = "gfa.hpp"
+other_line = 483
+
+[[entries]]
+rust = "max_num"
+rust_class = "GfaGraph"
+other = "MaxNum"
+other_path = "gfa.hpp"
+other_line = 484
+
+[[entries]]
+rust = "is_subgraph_of"
+rust_class = "GfaGraph"
+other = "IsSubGraphOf"
+other_path = "gfa.hpp"
+other_line = 523
+
+[[entries]]
+rust = "remove_links_to_segment"
+rust_class = "GfaGraph"
+other = "RemoveLinksToSegment"
+other_path = "gfa.hpp"
+other_line = 1248
+
+[[entries]]
+rust = "check_connections"
+rust_class = "GfaGraph"
+other = "CheckConnections"
+other_path = "gfa.hpp"
+other_line = 1233
+
+[[entries]]
+rust = "link_segments"
+rust_class = "GfaGraph"
+other = "LinkSegments"
+other_path = "gfa.hpp"
+other_line = 1254
+
+[[entries]]
+rust = "unlink_segments"
+rust_class = "GfaGraph"
+other = "UnLinkSegments"
+other_path = "gfa.hpp"
+other_line = 1260
+
+[[entries]]
+rust = "transfer_right_links"
+rust_class = "GfaGraph"
+other = "TransferRightLinks"
+other_path = "gfa.hpp"
+other_line = 1264
+
+[[entries]]
+rust = "transfer_left_links"
+rust_class = "GfaGraph"
+other = "TransferLeftLinks"
+other_path = "gfa.hpp"
+other_line = 1271
+
+[[entries]]
+rust = "remove_segment"
+rust_class = "GfaGraph"
+other = "RemoveSegment"
+other_path = "gfa.hpp"
+other_line = 1278
+
+[[entries]]
+rust = "push_segment_back"
+rust_class = "GfaGraph"
+other = "PushSegmentBack"
+other_path = "gfa.hpp"
+other_line = 1283
+
+[[entries]]
+rust = "push_segment_front"
+rust_class = "GfaGraph"
+other = "PushSegmentFront"
+other_path = "gfa.hpp"
+other_line = 1289
+
+[[entries]]
+rust = "merge_simple_links"
+rust_class = "GfaGraph"
+other = "MergeSimpleLinks"
+other_path = "gfa.hpp"
+other_line = 2048
+
+[[entries]]
+rust = "calculate_coverage_and_enumerate_segments"
+rust_class = "GfaGraph"
+other = "CalculateCoverageAndEnumerateSegments"
+other_path = "gfa.hpp"
+other_line = 2488
+
+[[entries]]
+rust = "enumerate_segments"
+rust_class = "GfaGraph"
+other = "EnumerateSegments"
+other_path = "gfa.hpp"
+other_line = 2481
+
+[[entries]]
+rust = "clip_to_codons"
+rust_class = "GfaGraph"
+other = "ClipToCodons"
+other_path = "gfa.hpp"
+other_line = 1341
+
+[[entries]]
+rust = "number_of_variants"
+rust_class = "GfaGraph"
+other = "NumberOfVariants"
+other_path = "gfa.hpp"
+other_line = 1208
+
+[[entries]]
+rust = "left_branch_segments"
+rust_class = "GfaGraph"
+other = "LeftBranchSegments"
+other_path = "gfa.hpp"
+other_line = 2327
+
+[[entries]]
+rust = "right_branch_segments"
+rust_class = "GfaGraph"
+other = "RightBranchSegments"
+other_path = "gfa.hpp"
+other_line = 2357
+
+[[entries]]
+rust = "remove_hair_with_successors"
+rust_class = "GfaGraph"
+other = "RemoveHair"
+other_path = "gfa.hpp"
+other_line = 2387
+
+# `Spider::RemoveHair` at gfa.hpp:3309 is connector/spider scope and remains
+# unmapped while gfa_connector parity is out of scope.
+
+[[entries]]
+rust = "extend_to_first_fork"
+rust_class = "GfaGraph"
+other = "ExtendToFirstFork"
+other_path = "gfa.hpp"
+other_line = 2535
+
+[[entries]]
+rust = "new"
+rust_class = "GraphCleaner"
+other = "GraphCleaner"
+other_path = "gfa.hpp"
+other_line = 3876
+
+[[entries]]
+rust = "estimate_reads"
+rust_class = "GraphCleaner"
+other = "EstimateReads"
+other_path = "gfa.hpp"
+other_line = 3937
+
+[[entries]]
+rust = "color_kmers"
+rust_class = "GraphCleaner"
+other = "ColorKmers"
+other_path = "gfa.hpp"
+other_line = 3999
+
+[[entries]]
+rust = "color_kmers_job"
+rust_class = "GraphCleaner"
+other = "ColorKmersJob"
+other_path = "gfa.hpp"
+other_line = 4017
+
+[[entries]]
+rust = "clip_reads"
+rust_class = "GraphCleaner"
+other = "ClipReads"
+other_path = "gfa.hpp"
+other_line = 4030
+
+[[entries]]
+rust = "clip_reads_job"
+rust_class = "GraphCleaner"
+other = "ClipReadsJob"
+other_path = "gfa.hpp"
+other_line = 4054
+
+[[entries]]
+rust = "init_kmer_hash"
+rust_class = "GraphCleaner"
+other = "InitKmerHash"
+other_path = "gfa.hpp"
+other_line = 4082
+
+[[entries]]
+rust = "kmer_hash_job"
+rust_class = "GraphCleaner"
+other = "KmerHashJob"
+other_path = "gfa.hpp"
+other_line = 4102
+
+[[entries]]
+rust = "index_reads"
+rust_class = "GraphCleaner"
+other = "IndexReads"
+other_path = "gfa.hpp"
+other_line = 4135
+
+[[entries]]
+rust = "index_reads_job"
+rust_class = "GraphCleaner"
+other = "IndexReadsJob"
+other_path = "gfa.hpp"
+other_line = 4149
+
+[[entries]]
+rust = "index_to_read"
+rust_class = "GraphCleaner"
+other = "IndexToRead"
+other_path = "gfa.hpp"
+other_line = 3866
+
+[[entries]]
+rust = "length_supported_by_reads"
+rust_class = "GraphCleaner"
+other = "LengthSupportedByReads"
+other_path = "gfa.hpp"
+other_line = 4209
+
+[[entries]]
+rust = "length_supported_by_pairs"
+rust_class = "GraphCleaner"
+other = "LengthSupportedByPairs"
+other_path = "gfa.hpp"
+other_line = 4332
+
+[[entries]]
+rust = "align_reads"
+rust_class = "GraphCleaner"
+other = "AlignReads"
+other_path = "gfa.hpp"
+other_line = 4560
+
+[[entries]]
+rust = "align_reads_job"
+rust_class = "GraphCleaner"
+other = "AlignReadsJob"
+other_path = "gfa.hpp"
+other_line = 4573
+
+[[entries]]
+rust = "collaps_free_ends"
+rust_class = "GfaGraph"
+other = "CollapsFreeEnds"
+other_path = "gfa.hpp"
+other_line = 2273
+
+[[entries]]
+rust = "remove_short_chains"
+rust_class = "GfaGraph"
+other = "RemoveShortChains"
+other_path = "gfa.hpp"
+other_line = 1827
+
+[[entries]]
+rust = "merge_redundant_duplicates"
+rust_class = "GfaGraph"
+other = "MergeRedundantDuplicates"
+other_path = "gfa.hpp"
+other_line = 1850
+
+[[entries]]
+rust = "reduce_graph"
+rust_class = "GfaGraph"
+other = "ReduceGraph"
+other_path = "gfa.hpp"
+other_line = 1961
+
+[[entries]]
+rust = "translate_to_aa"
+rust_class = "GfaGraph"
+other = "TranslateToAA"
+other_path = "gfa.hpp"
+other_line = 1374
+
+[[entries]]
+rust = "seg_id"
+rust_class = "GfaGraph"
+other = "SegId"
+other_path = "gfa.hpp"
+other_line = 2718
+
+[[entries]]
+rust = "print_gfa"
+rust_class = "GfaGraph"
+other = "PrintGFA"
+other_path = "gfa.hpp"
+other_line = 2722
+
+[[entries]]
+rust = "print_all_variants"
+rust_class = "GfaGraph"
+other = "PrintAllVariants"
+other_path = "gfa.hpp"
+other_line = 2741
+
+[[entries]]
+rust = "print_all_translated_variants"
+rust_class = "GfaGraph"
+other = "PrintAllTranslatedVariants"
+other_path = "gfa.hpp"
+other_line = 2833
+
+[[entries]]
+rust = "print_selected_variants"
+rust_class = "GfaGraph"
+other = "PrintSelectedVariants"
+other_path = "gfa.hpp"
+other_line = 2927
+
+[[entries]]
+rust = "translate_results_to_aa"
+rust_class = "GuidedAssemblerAa"
+other = "TranslateToAA"
+other_path = "guidedassembler.hpp"
+other_line = 978
+
+[[entries]]
+rust = "GuidedAssembler"
+other = "CGuidedAssembler"
+other_path = "guidedassembler.hpp"
+other_line = 37
+
+[[entries]]
+rust = "new"
+rust_class = "GuidedAssembler"
+other = "CGuidedAssembler"
+other_path = "guidedassembler.hpp"
+other_line = 37
+
+[[entries]]
+rust = "create_graph"
+rust_class = "GuidedAssembler"
+other = "CreateGraph"
+other_path = "guidedassembler.hpp"
+other_line = 233
+
+[[entries]]
+rust = "create_graph_hash"
+rust_class = "GuidedAssembler"
+other = "CreateGraphHash"
+other_path = "guidedassembler.hpp"
+other_line = 244
+
+[[entries]]
+rust = "print_rslt"
+rust_class = "GuidedAssembler"
+other = "PrintRslt"
+other_path = "guidedassembler.hpp"
+other_line = 62
+
+[[entries]]
+rust = "assemble_with"
+rust_class = "GuidedAssembler"
+other = "Assemble"
+other_path = "guidedassembler.hpp"
+other_line = 133
+
+[[entries]]
+rust = "graph_hash_job"
+rust_class = "GuidedAssembler"
+other = "GraphHashJob"
+other_path = "guidedassembler.hpp"
+other_line = 262
+
+[[entries]]
+rust = "graph_hash_sort_job"
+rust_class = "GuidedAssembler"
+other = "GraphHashSortJob"
+other_path = "guidedassembler.hpp"
+other_line = 281
+
+[[entries]]
+rust = "clear_graph_hash"
+rust_class = "GuidedAssembler"
+other = "ClearGraphHash"
+other_path = "guidedassembler.hpp"
+other_line = 289
+
+[[entries]]
+rust = "graph_hash_clear_job"
+rust_class = "GuidedAssembler"
+other = "GraphHashClearJob"
+other_path = "guidedassembler.hpp"
+other_line = 299
+
+[[entries]]
+rust = "assemble_graphs_with"
+rust_class = "GuidedAssembler"
+other = "AssembleGraphs"
+other_path = "guidedassembler.hpp"
+other_line = 120
+
+[[entries]]
+rust = "enumerate_collection"
+rust_class = "GuidedAssembler"
+other = "EnumerateCollection"
+other_path = "gfa.hpp"
+other_line = 3695
+
+[[entries]]
+rust = "sort_collection"
+rust_class = "GuidedAssembler"
+other = "SortCollection"
+other_path = "gfa.hpp"
+other_line = 3706
+
+[[entries]]
+rust = "remove_redundant_graphs"
+rust_class = "GuidedAssembler"
+other = "RemoveRedundantGraphs"
+other_path = "gfa.hpp"
+other_line = 3749
+
+[[entries]]
+rust = "check_seed"
+rust_class = "GuidedAssembler"
+other = "CheckSeed"
+other_path = "guidedassembler.hpp"
+other_line = 369
+
+[[entries]]
+rust = "GuidedAssemblerNa"
+other = "CGuidedAssemblerNA"
+other_path = "guidedassembler.hpp"
+other_line = 448
+
+[[entries]]
+rust = "new"
+rust_class = "GuidedAssemblerNa"
+other = "CGuidedAssemblerNA"
+other_path = "guidedassembler.hpp"
+other_line = 448
+
+[[entries]]
+rust = "read_targets_na_from_str"
+rust_class = "GuidedAssemblerNa"
+other = "ReadTargets"
+other_path = "guidedassembler.hpp"
+other_line = 462
+
+[[entries]]
+rust = "assemble_targets_na_job_shared"
+other = "AssemblerJob"
+other_path = "guidedassembler.hpp"
+other_line = 490
+
+[[entries]]
+rust = "GuidedAssemblerAa"
+other = "CGuidedAssemblerAA"
+other_path = "guidedassembler.hpp"
+other_line = 965
+
+[[entries]]
+rust = "new"
+rust_class = "GuidedAssemblerAa"
+other = "CGuidedAssemblerAA"
+other_path = "guidedassembler.hpp"
+other_line = 965
+
+[[entries]]
+rust = "read_targets_aa_from_str"
+rust_class = "GuidedAssemblerAa"
+other = "ReadTargets"
+other_path = "guidedassembler.hpp"
+other_line = 985
+
+[[entries]]
+rust = "assemble_targets_aa_job_shared"
+other = "AssemblerJob"
+other_path = "guidedassembler.hpp"
+other_line = 1021
+
+[[entries]]
+rust = "Branch"
+other = "SBranch"
+other_path = "guidedpath_naa.hpp"
+other_line = 36
+
+[[entries]]
+rust = "BranchFs"
+other = "SBranchFS"
+other_path = "guidedpath_naa.hpp"
+other_line = 48
+
+[[entries]]
+rust = "rotate"
+rust_class = "BranchFs<N>"
+other = "Rotate"
+other_path = "guidedpath_naa.hpp"
+other_line = 58
+
+[[entries]]
+rust = "PathBase"
+other = "SPathBase"
+other_path = "guidedpath_naa.hpp"
+other_line = 65
+
+[[entries]]
+rust = "PathBaseKmer"
+other = "SPathBaseKmer"
+other_path = "guidedpath_naa.hpp"
+other_line = 70
+
+[[entries]]
+rust = "PathChunk"
+other = "SPathChunk"
+other_path = "guidedpath_naa.hpp"
+other_line = 73
+
+[[entries]]
+rust = "GuidedPath"
+other = "CGuidedPath"
+other_path = "guidedpath_naa.hpp"
+
+# The shared Rust core receives concrete AddOneBase and successor lookup as
+# closures; CGuidedPathNA/AA/FS will supply those in SAUTE-004/005/006.
+[[entries]]
+rust = "process_next_edge_with"
+rust_class = "GuidedPath<B, N>"
+other = "ProcessNextEdge"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "delete_not_aligned_forks"
+rust_class = "GuidedPath<B, N>"
+other = "DeleteNotAlignedForks"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "delete_last_branch"
+rust_class = "GuidedPath<B, N>"
+other = "DeleteLastBranch"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "get_best_part"
+rust_class = "GuidedPath<B, N>"
+other = "GetBestPart"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "get_last_segment"
+rust_class = "GuidedPath<B, N>"
+other = "GetLastSegment"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "solid_kmer"
+rust_class = "GuidedPath<B, N>"
+other = "SolidKmer"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "starting_shift"
+rust_class = "GuidedPath<B, N>"
+other = "StartingShift"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "get_max_pos"
+rust_class = "GuidedPath<B, N>"
+other = "GetMaxPos"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "last_step_node"
+rust_class = "GuidedPath<B, N>"
+other = "LastStepNode"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "assembled_seq_length"
+rust_class = "GuidedPath<B, N>"
+other = "AssembledSeqLength"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "not_aligned"
+rust_class = "GuidedPath<B, N>"
+other = "NotAligned"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "assembled_seq"
+rust_class = "GuidedPath<B, N>"
+other = "AssembledSeq"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "path_end"
+rust_class = "GuidedPath<B, N>"
+other = "PathEnd"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "num"
+rust_class = "GuidedPath<B, N>"
+other = "Num"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "fork_count"
+rust_class = "GuidedPath<B, N>"
+other = "ForkCount"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "aligned_fork_count"
+rust_class = "GuidedPath<B, N>"
+other = "AlignedForkCount"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "GuidedPathNa"
+other = "CGuidedPathNA"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "new_with_successors"
+rust_class = "GuidedPathNa<N>"
+other = "CGuidedPathNA"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "add_one_base"
+rust_class = "GuidedPathNa<N>"
+other = "AddOneBase"
+other_path = "guidedpath_naa.hpp"
+other_line = 406
+
+[[entries]]
+rust = "update_score"
+rust_class = "GuidedPathNa<N>"
+other = "UpdateScore"
+other_path = "guidedpath_naa.hpp"
+other_line = 414
+
+[[entries]]
+rust = "GuidedPathAa"
+other = "CGuidedPathAA"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "new_with_successors"
+rust_class = "GuidedPathAa<N>"
+other = "CGuidedPathAA"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "add_one_base"
+rust_class = "GuidedPathAa<N>"
+other = "AddOneBase"
+other_path = "guidedpath_naa.hpp"
+other_line = 553
+
+[[entries]]
+rust = "update_score"
+rust_class = "GuidedPathAa<N>"
+other = "UpdateScore"
+other_path = "guidedpath_naa.hpp"
+other_line = 563
+
+[[entries]]
+rust = "GuidedPathFs"
+other = "CGuidedPathFS"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "new_with_successors"
+rust_class = "GuidedPathFs<N>"
+other = "CGuidedPathFS"
+other_path = "guidedpath_naa.hpp"
+
+[[entries]]
+rust = "add_one_base"
+rust_class = "GuidedPathFs<N>"
+other = "AddOneBase"
+other_path = "guidedpath_naa.hpp"
+other_line = 711
+
+[[entries]]
+rust = "update_score"
+rust_class = "GuidedPathFs<N>"
+other = "UpdateScore"
+other_path = "guidedpath_naa.hpp"
+other_line = 721
 
 [[entries]]
 rust = "run_skesa"

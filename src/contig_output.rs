@@ -8,6 +8,7 @@ use std::io::Write;
 
 use crate::contig::{ContigSequence, Variation};
 use crate::counter::KmerCount;
+use crate::kmer::{KmerN, KmerNHashMap};
 use crate::read_holder::ReadHolder;
 
 /// Write graph-free contigs in SKESA-style FASTA format.
@@ -61,6 +62,18 @@ pub fn write_contigs_with_abundance<W: Write>(
     kmer_len: usize,
     min_contig: usize,
 ) -> std::io::Result<()> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        write_contigs_with_abundance_n::<W, N>(out, contigs, kmers, kmer_len, min_contig)
+    })
+}
+
+fn write_contigs_with_abundance_n<W: Write, const N: usize>(
+    out: &mut W,
+    contigs: &[ContigSequence],
+    kmers: &KmerCount,
+    kmer_len: usize,
+    min_contig: usize,
+) -> std::io::Result<()> {
     let mut num = 0;
 
     let mut sorted_contigs: Vec<&ContigSequence> = contigs.iter().collect();
@@ -73,7 +86,7 @@ pub fn write_contigs_with_abundance<W: Write>(
 
         num += 1;
 
-        let scored_chunks = score_contig_chunks(contig, kmers, kmer_len);
+        let scored_chunks = score_contig_chunks_n::<N>(contig, kmers, kmer_len);
         let primary = primary_from_scored_chunks(&scored_chunks);
         let mut abundance_sequence = primary.clone();
         if contig.circular {
@@ -81,7 +94,7 @@ pub fn write_contigs_with_abundance<W: Write>(
             abundance_sequence.push_str(&overlap);
         }
 
-        let abundance = compute_sequence_abundance(&abundance_sequence, kmers, kmer_len);
+        let abundance = compute_sequence_abundance_n::<N>(&abundance_sequence, kmers, kmer_len);
 
         if contig.circular {
             writeln!(
@@ -108,7 +121,7 @@ struct ScoredVariant {
 
 type ScoredChunk = Vec<ScoredVariant>;
 
-fn score_contig_chunks(
+fn score_contig_chunks_n<const N: usize>(
     contig: &ContigSequence,
     kmers: &KmerCount,
     kmer_len: usize,
@@ -144,7 +157,7 @@ fn score_contig_chunks(
             scored_sequence.push_str(&left_context);
             scored_sequence.push_str(&sequence);
             scored_sequence.push_str(&right_context);
-            let abundance = sum_sequence_abundance(&scored_sequence, kmers, kmer_len);
+            let abundance = sum_sequence_abundance_n::<N>(&scored_sequence, kmers, kmer_len);
             total += abundance;
             variants.push(ScoredVariant {
                 score: abundance,
@@ -240,7 +253,7 @@ fn suffix_chars(value: &str, count: usize) -> String {
     chars[chars.len().saturating_sub(count)..].iter().collect()
 }
 
-fn sum_sequence_abundance(seq: &str, kmers: &KmerCount, kmer_len: usize) -> f64 {
+fn sum_sequence_abundance_n<const N: usize>(seq: &str, kmers: &KmerCount, kmer_len: usize) -> f64 {
     if seq.len() < kmer_len {
         return 0.0;
     }
@@ -250,10 +263,10 @@ fn sum_sequence_abundance(seq: &str, kmers: &KmerCount, kmer_len: usize) -> f64 
     let mut total_abundance = 0.0;
     let mut ki = rh.kmer_iter(kmer_len);
     while !ki.at_end() {
-        let kmer = ki.get();
+        let kmer = ki.get_n::<N>();
         let rkmer = kmer.revcomp(kmer_len);
         let canonical = if kmer < rkmer { kmer } else { rkmer };
-        let idx = kmers.find(&canonical);
+        let idx = kmers.find_n(&canonical);
         if idx < kmers.size() {
             let kmer_count = kmers.get_count(idx);
             total_abundance += (kmer_count & 0xFFFFFFFF) as f64;
@@ -367,38 +380,43 @@ fn stabilize_iteration_directions(contigs: &mut crate::contig::ContigSequenceLis
             continue;
         }
 
-        let mut kmers: crate::kmer::KmerHashMap<(u32, bool)> =
-            crate::kmer::kmer_hash_map_with_capacity(seq.len() - kmer_len + 1);
-        for pos in 0..=seq.len() - kmer_len {
-            let kmer = crate::kmer::Kmer::from_kmer_str(&seq[pos..pos + kmer_len]);
-            let rkmer = kmer.revcomp(kmer_len);
-            let (canonical, is_reverse) = if rkmer < kmer {
-                (rkmer, true)
-            } else {
-                (kmer, false)
-            };
-            kmers
-                .entry(canonical)
-                .and_modify(|entry| entry.0 += 1)
-                .or_insert((1, is_reverse));
-        }
-
-        let mut min_unique: Option<(crate::kmer::Kmer, bool)> = None;
-        for (kmer, (count, is_reverse)) in kmers {
-            if count != 1 {
-                continue;
-            }
-            if min_unique
-                .as_ref()
-                .is_none_or(|(min_kmer, _)| kmer < *min_kmer)
-            {
-                min_unique = Some((kmer, is_reverse));
-            }
-        }
-        if min_unique.is_some_and(|(_, is_reverse)| is_reverse) {
+        if crate::dispatch_kmer_precision!(kmer_len, |N| {
+            iteration_contig_min_unique_is_reverse_n::<N>(&seq, kmer_len)
+        })
+        .unwrap_or(false)
+        {
             contig.reverse_complement();
         }
     }
+}
+
+fn iteration_contig_min_unique_is_reverse_n<const N: usize>(
+    seq: &str,
+    kmer_len: usize,
+) -> Option<bool> {
+    if seq.len() < kmer_len {
+        return None;
+    }
+    let mut kmers: KmerNHashMap<N, (u32, bool)> = KmerNHashMap::default();
+    for pos in 0..=seq.len() - kmer_len {
+        let kmer = KmerN::from_kmer_str(&seq[pos..pos + kmer_len]);
+        let rkmer = kmer.revcomp(kmer_len);
+        let (canonical, is_reverse) = if rkmer < kmer {
+            (rkmer, true)
+        } else {
+            (kmer, false)
+        };
+        kmers
+            .entry(canonical)
+            .and_modify(|entry| entry.0 += 1)
+            .or_insert((1, is_reverse));
+    }
+
+    kmers
+        .into_iter()
+        .filter_map(|(kmer, (count, is_reverse))| (count == 1).then_some((kmer, is_reverse)))
+        .min_by_key(|(kmer, _)| *kmer)
+        .map(|(_, is_reverse)| is_reverse)
 }
 
 fn format_cpp_float(value: f64) -> String {
@@ -426,14 +444,25 @@ fn format_cpp_float(value: f64) -> String {
 }
 
 /// Compute average k-mer abundance for a sequence
+#[cfg(test)]
 fn compute_sequence_abundance(seq: &str, kmers: &KmerCount, kmer_len: usize) -> f64 {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        compute_sequence_abundance_n::<N>(seq, kmers, kmer_len)
+    })
+}
+
+fn compute_sequence_abundance_n<const N: usize>(
+    seq: &str,
+    kmers: &KmerCount,
+    kmer_len: usize,
+) -> f64 {
     if seq.len() < kmer_len {
         return 0.0;
     }
 
     let count = seq.len() - kmer_len + 1;
     if count > 0 {
-        sum_sequence_abundance(seq, kmers, kmer_len) / count as f64
+        sum_sequence_abundance_n::<N>(seq, kmers, kmer_len) / count as f64
     } else {
         0.0
     }
@@ -513,6 +542,17 @@ mod tests {
         kmers.push_back(&canonical, count);
     }
 
+    fn push_sequence_window_counts(
+        kmers: &mut KmerCount,
+        sequence: &str,
+        kmer_len: usize,
+        count: u64,
+    ) {
+        for pos in 0..=sequence.len() - kmer_len {
+            push_canonical_count(kmers, &sequence[pos..pos + kmer_len], kmer_len, count);
+        }
+    }
+
     #[test]
     fn test_write_contigs_with_abundance_outputs_variant_annotations() {
         let mut contig = ContigSequence::new();
@@ -586,6 +626,40 @@ AACTT
         assert!(first_score > second_score, "{text}");
     }
 
+    #[test]
+    fn test_write_contigs_with_abundance_precision_two_scores_compact_path() {
+        let kmer_len = 33;
+        let left = "ACGTACGTACGTACGTACGTACGTACGTACGT";
+        let right = "TGCATGCATGCATGCATGCATGCATGCATGCA";
+        let high_variant = "C";
+        let low_variant = "G";
+        let high_path = format!("{left}{high_variant}{right}");
+        let low_path = format!("{left}{low_variant}{right}");
+
+        let mut contig = ContigSequence::new();
+        contig.insert_new_chunk_with(left.chars().collect());
+        contig.chunks.push(vec![
+            high_variant.chars().collect(),
+            low_variant.chars().collect(),
+        ]);
+        contig.insert_new_chunk_with(right.chars().collect());
+
+        let mut kmers = KmerCount::new(kmer_len);
+        push_sequence_window_counts(&mut kmers, &high_path, kmer_len, 10);
+        push_sequence_window_counts(&mut kmers, &low_path, kmer_len, 1);
+        kmers.sort_and_uniq(0);
+
+        let mut output = Vec::new();
+        write_contigs_with_abundance(&mut output, &[contig], &kmers, kmer_len, 1).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+
+        assert_eq!(lines[0], ">Contig_1_10");
+        assert_eq!(lines[1], high_path);
+        assert!(lines[2].starts_with(">Variant_1_for_Contig_1:"));
+        assert_eq!(lines[3], low_path);
+    }
+
     fn single_contig(sequence: &str) -> ContigSequence {
         let mut contig = ContigSequence::new();
         contig.insert_new_chunk_with(sequence.chars().collect());
@@ -641,6 +715,16 @@ AACTT
     }
 
     #[test]
+    fn test_iteration_direction_stabilization_uses_precision_two_compact_keys() {
+        let seq = "T".repeat(33);
+
+        assert_eq!(
+            iteration_contig_min_unique_is_reverse_n::<2>(&seq, 33),
+            Some(true)
+        );
+    }
+
+    #[test]
     fn test_contig_abundance_computation() {
         use crate::reads_getter::ReadsGetter;
         use crate::sorted_counter;
@@ -653,7 +737,7 @@ AACTT
         let kmers = sorted_counter::count_kmers_sorted(&reads, 21, 2, 32);
 
         // Pick a sequence that exists in the data
-        let (first_kmer, _first_count) = kmers.get_kmer_count(0);
+        let (first_kmer, _first_count) = kmers.get_kmer_count_n::<1>(0);
         let seq = first_kmer.to_kmer_string(21);
         let abundance = compute_sequence_abundance(&seq, &kmers, 21);
 
@@ -663,5 +747,17 @@ AACTT
             "Expected positive abundance, got {}",
             abundance
         );
+    }
+
+    #[test]
+    fn test_sum_sequence_abundance_precision_two_uses_compact_lookup() {
+        let kmer_len = 33;
+        let seq = "ACGTACGTACGTACGTACGTACGTACGTACGTA";
+        let mut kmers = KmerCount::new(kmer_len);
+        push_canonical_count(&mut kmers, seq, kmer_len, 7);
+        kmers.sort_and_uniq(0);
+
+        assert_eq!(sum_sequence_abundance_n::<2>(seq, &kmers, kmer_len), 7.0);
+        assert_eq!(compute_sequence_abundance(seq, &kmers, kmer_len), 7.0);
     }
 }

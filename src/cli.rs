@@ -848,7 +848,7 @@ fn run_saute_prot(args: &SauteProtArgs, no_subcommand_options: bool) -> i32 {
 
     let ncores = resolve_cores(args.cores);
     warn_if_cores_reduced(args.cores);
-    let reads = match load_saute_reads(
+    let mut reads = match load_saute_reads(
         &input_files,
         args.use_paired_ends,
         ncores,
@@ -913,7 +913,7 @@ fn run_saute_prot(args: &SauteProtArgs, no_subcommand_options: bool) -> i32 {
     );
     let base = match GuidedAssembler::from_reads_with_estimated_kmers(
         config,
-        &reads,
+        &mut reads,
         args.estimated_kmers as usize * 1_000_000,
         false,
     ) {
@@ -1008,7 +1008,7 @@ fn run_saute(args: &SauteArgs, no_subcommand_options: bool) -> i32 {
 
     let ncores = resolve_cores(args.cores);
     warn_if_cores_reduced(args.cores);
-    let reads = match load_saute_reads(
+    let mut reads = match load_saute_reads(
         &input_files,
         args.use_paired_ends,
         ncores,
@@ -1074,7 +1074,7 @@ fn run_saute(args: &SauteArgs, no_subcommand_options: bool) -> i32 {
     );
     let base = match GuidedAssembler::from_reads_with_estimated_kmers(
         config,
-        &reads,
+        &mut reads,
         args.estimated_kmers as usize * 1_000_000,
         false,
     ) {
@@ -1353,7 +1353,7 @@ fn saute_guided_config(
 }
 
 fn write_saute_outputs(
-    assembler: &mut GuidedAssembler,
+    assembler: &mut GuidedAssembler<'_>,
     output_writers: &mut SauteOutputWriters,
     max_variants: usize,
     use_ambiguous: bool,

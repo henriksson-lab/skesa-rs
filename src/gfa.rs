@@ -17,8 +17,9 @@ use crate::reads_getter::ReadPair;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::io::Write;
+use std::sync::{Arc, Mutex, Weak};
 
 const GRAPH_CLEANER_SELECTED_READS_SHIFT: u64 = 11;
 const GRAPH_CLEANER_SELECTED_READS_MASK: u64 = (1u64 << GRAPH_CLEANER_SELECTED_READS_SHIFT) - 1;
@@ -31,6 +32,9 @@ pub const GFA_RIGHT_FORK: i32 = 2;
 pub const GFA_LEFT_BRANCH: i32 = 4;
 pub const GFA_RIGHT_BRANCH: i32 = 8;
 pub const GFA_SECONDARY_KMER: i32 = 16;
+
+pub type GfaSegmentRef = Arc<Mutex<GfaSegment>>;
+pub type GfaSegmentWeakRef = Weak<Mutex<GfaSegment>>;
 
 fn reverse_complement_string(sequence: &str) -> String {
     sequence.chars().rev().map(complement).collect()
@@ -166,8 +170,8 @@ pub struct GfaSegment {
     pub forks: Vec<i32>,
     pub left_kmers: Vec<Vec<GfaKmerEvidence>>,
     pub right_kmers: Vec<Vec<GfaKmerEvidence>>,
-    pub left_connections: Vec<usize>,
-    pub right_connections: Vec<usize>,
+    pub left_connections: LinkedList<GfaSegmentWeakRef>,
+    pub right_connections: LinkedList<GfaSegmentWeakRef>,
     pub left_len: i32,
     pub right_len: i32,
     pub group: i32,
@@ -176,7 +180,7 @@ pub struct GfaSegment {
     pub left_kmer_count: usize,
     pub right_kmer_count: usize,
     pub num: i32,
-    pub copy_of: Option<usize>,
+    pub copy_of: Option<GfaSegmentWeakRef>,
     pub left_check: bool,
     pub right_check: bool,
     pub marked_for_erase: bool,
@@ -193,8 +197,8 @@ impl GfaSegment {
             forks,
             left_kmers,
             right_kmers,
-            left_connections: Vec::new(),
-            right_connections: Vec::new(),
+            left_connections: LinkedList::new(),
+            right_connections: LinkedList::new(),
             left_len: 0,
             right_len: 0,
             group: 0,
@@ -267,10 +271,6 @@ impl GfaSegment {
         self.right_kmers.pop();
         self.forks.pop();
         self.seq.pop()
-    }
-
-    pub fn hash(&self, self_idx: usize) -> usize {
-        self.copy_of.unwrap_or(self_idx)
     }
 
     pub fn left_single(&self) -> bool {
@@ -349,21 +349,37 @@ impl Ord for GfaSegment {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct GfaPosition {
-    pub segment: usize,
+    pub segment: Option<GfaSegmentRef>,
     pub pos: i32,
 }
 
 impl GfaPosition {
-    pub fn new(segment: usize, pos: i32) -> Self {
-        Self { segment, pos }
+    pub fn new(segment: GfaSegmentRef, pos: i32) -> Self {
+        Self {
+            segment: Some(segment),
+            pos,
+        }
     }
 }
 
+impl PartialEq for GfaPosition {
+    fn eq(&self, other: &Self) -> bool {
+        self.pos == other.pos
+            && match (&self.segment, &other.segment) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for GfaPosition {}
+
 #[derive(Clone, Debug)]
 pub struct GfaPath {
-    pub segments: Vec<usize>,
+    pub segments: VecDeque<GfaSegmentRef>,
     pub left: i32,
     pub right: i32,
     pub current_pos: GfaPosition,
@@ -371,13 +387,21 @@ pub struct GfaPath {
     pub len: i32,
 }
 
-pub type GfaCopyInfo = BTreeMap<usize, (Vec<usize>, Vec<usize>)>;
+pub type GfaCopyInfo = HashMap<usize, (Vec<GfaSegmentRef>, Vec<GfaSegmentRef>)>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct GfaPathKey {
+    len: i32,
+    left: i32,
+    right: i32,
+    segments: Vec<usize>,
+}
 
 impl GfaPath {
-    pub fn new(segments: Vec<usize>, left: i32, right: i32, len: i32) -> Self {
+    pub fn new(segments: VecDeque<GfaSegmentRef>, left: i32, right: i32, len: i32) -> Self {
         let current_pos = segments
-            .first()
-            .map(|&segment| GfaPosition::new(segment, left))
+            .front()
+            .map(|segment| GfaPosition::new(Arc::clone(segment), left))
             .unwrap_or_default();
         Self {
             segments,
@@ -396,21 +420,20 @@ impl GfaPath {
         {
             None
         } else {
-            Some(self.current_pos)
+            Some(self.current_pos.clone())
         }
     }
 
     pub fn step_right(&mut self, graph: &GfaGraph) -> Option<GfaPosition> {
+        let _ = graph;
         self.current_position()?;
         self.current_pos.pos += 1;
         if self.current_seg < self.segments.len().saturating_sub(1) {
-            let segment_len = graph
-                .segments
-                .get(self.current_pos.segment)
-                .map(|segment| segment.len() as i32)?;
+            let segment = self.current_pos.segment.as_ref()?;
+            let segment_len = segment.lock().expect("GFA segment mutex poisoned").len() as i32;
             if self.current_pos.pos == segment_len {
                 self.current_seg += 1;
-                self.current_pos.segment = self.segments[self.current_seg];
+                self.current_pos.segment = Some(Arc::clone(&self.segments[self.current_seg]));
                 self.current_pos.pos = 0;
             }
         }
@@ -418,15 +441,15 @@ impl GfaPath {
     }
 
     pub fn step_left(&mut self, graph: &GfaGraph) -> Option<GfaPosition> {
+        let _ = graph;
         self.current_position()?;
         self.current_pos.pos -= 1;
         if self.current_pos.pos < 0 && self.current_seg > 0 {
             self.current_seg -= 1;
-            self.current_pos.segment = self.segments[self.current_seg];
-            self.current_pos.pos = graph
-                .segments
-                .get(self.current_pos.segment)
-                .map(|segment| segment.len() as i32 - 1)?;
+            let segment = Arc::clone(&self.segments[self.current_seg]);
+            self.current_pos.pos =
+                segment.lock().expect("GFA segment mutex poisoned").len() as i32 - 1;
+            self.current_pos.segment = Some(segment);
         }
         self.current_position()
     }
@@ -436,7 +459,7 @@ impl GfaPath {
             return None;
         }
         self.current_seg = self.segments.len() - 1;
-        self.current_pos.segment = *self.segments.last().unwrap();
+        self.current_pos.segment = self.segments.back().map(Arc::clone);
         self.current_pos.pos = self.right;
         self.current_position()
     }
@@ -446,17 +469,16 @@ impl GfaPath {
             return None;
         }
         self.current_seg = 0;
-        self.current_pos.segment = self.segments[0];
+        self.current_pos.segment = self.segments.front().map(Arc::clone);
         self.current_pos.pos = self.left;
         self.current_position()
     }
 
     pub fn sequence(&self, graph: &GfaGraph) -> String {
+        let _ = graph;
         let mut seq = String::new();
-        for (path_idx, &segment_idx) in self.segments.iter().enumerate() {
-            let Some(segment) = graph.segments.get(segment_idx) else {
-                continue;
-            };
+        for (path_idx, segment) in self.segments.iter().enumerate() {
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
             let left = if path_idx == 0 {
                 self.left.max(0) as usize
             } else {
@@ -483,39 +505,58 @@ impl GfaPath {
         self.len
     }
 
+    fn path_key(&self) -> GfaPathKey {
+        GfaPathKey {
+            len: self.len,
+            left: self.left,
+            right: self.right,
+            segments: self
+                .segments
+                .iter()
+                .map(|segment| {
+                    segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .copy_of
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .map(|copy_of| Arc::as_ptr(&copy_of) as usize)
+                        .unwrap_or_else(|| Arc::as_ptr(segment) as usize)
+                })
+                .collect(),
+        }
+    }
+
     pub fn left_end(&self) -> Option<GfaPosition> {
         self.segments
-            .first()
-            .map(|&segment| GfaPosition::new(segment, self.left))
+            .front()
+            .map(|segment| GfaPosition::new(Arc::clone(segment), self.left))
     }
 
     pub fn right_end(&self) -> Option<GfaPosition> {
         self.segments
-            .last()
-            .map(|&segment| GfaPosition::new(segment, self.right))
+            .back()
+            .map(|segment| GfaPosition::new(Arc::clone(segment), self.right))
     }
 
     pub fn clip_right(&mut self, graph: &GfaGraph, mut clip: i32) {
+        let _ = graph;
         self.len -= clip;
         while clip > 0 && !self.segments.is_empty() {
             if self.right + 1 <= clip {
                 clip -= self.right + 1;
-                self.segments.pop();
+                self.segments.pop_back();
                 if self.segments.is_empty() {
                     self.right = -1;
                     self.current_seg = 0;
                     self.current_pos = GfaPosition::default();
                     break;
                 }
-                let last = *self.segments.last().unwrap();
-                self.right = graph
-                    .segments
-                    .get(last)
-                    .map(|segment| segment.len() as i32 - 1)
-                    .unwrap_or(-1);
+                let last = Arc::clone(self.segments.back().unwrap());
+                self.right = last.lock().expect("GFA segment mutex poisoned").len() as i32 - 1;
                 if self.current_seg == self.segments.len() {
                     self.current_seg = self.segments.len() - 1;
-                    self.current_pos.segment = last;
+                    self.current_pos.segment = Some(last);
                     self.current_pos.pos = self.right;
                 }
             } else {
@@ -529,17 +570,14 @@ impl GfaPath {
     }
 
     pub fn clip_left(&mut self, graph: &GfaGraph, mut clip: i32) {
+        let _ = graph;
         self.len -= clip;
         while clip > 0 && !self.segments.is_empty() {
-            let first = self.segments[0];
-            let slen = graph
-                .segments
-                .get(first)
-                .map(|segment| segment.len() as i32 - self.left)
-                .unwrap_or(0);
+            let first = Arc::clone(&self.segments[0]);
+            let slen = first.lock().expect("GFA segment mutex poisoned").len() as i32 - self.left;
             if slen <= clip {
                 clip -= slen;
-                self.segments.remove(0);
+                self.segments.pop_front();
                 self.left = 0;
                 if self.segments.is_empty() {
                     self.right = -1;
@@ -548,7 +586,7 @@ impl GfaPath {
                     break;
                 }
                 if self.current_seg == 0 {
-                    self.current_pos.segment = self.segments[0];
+                    self.current_pos.segment = Some(Arc::clone(&self.segments[0]));
                     self.current_pos.pos = 0;
                 } else {
                     self.current_seg -= 1;
@@ -564,25 +602,35 @@ impl GfaPath {
     }
 
     pub fn intact_path(&self, graph: &GfaGraph) -> bool {
-        self.segments.windows(2).all(|pair| {
-            graph
-                .segments
-                .get(pair[0])
-                .is_some_and(|segment| segment.right_connections.contains(&pair[1]))
-        })
+        let _ = graph;
+        self.segments
+            .iter()
+            .zip(self.segments.iter().skip(1))
+            .all(|(left, right)| {
+                left.lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_connections
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .any(|connection| Arc::ptr_eq(&connection, right))
+            })
     }
 
     pub fn hash(&self, graph: &GfaGraph) -> usize {
-        self.segments.iter().fold(0_usize, |hash, &segment_idx| {
-            hash ^ graph
-                .segments
-                .get(segment_idx)
-                .map(|segment| segment.hash(segment_idx))
-                .unwrap_or(segment_idx)
+        let _ = graph;
+        self.segments.iter().fold(0_usize, |hash, segment| {
+            let canonical = segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .copy_of
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| Arc::clone(segment));
+            hash ^ Arc::as_ptr(&canonical) as usize
         })
     }
 
-    pub fn equivalent(&self, other: &Self, graph: &GfaGraph) -> bool {
+    pub fn equivalent(&self, other: &Self, _graph: &GfaGraph) -> bool {
         self.len == other.len
             && self.left == other.left
             && self.right == other.right
@@ -591,26 +639,30 @@ impl GfaPath {
                 .segments
                 .iter()
                 .zip(&other.segments)
-                .all(|(&left, &right)| {
-                    let left_key = graph
-                        .segments
-                        .get(left)
-                        .map(|segment| segment.hash(left))
-                        .unwrap_or(left);
-                    let right_key = graph
-                        .segments
-                        .get(right)
-                        .map(|segment| segment.hash(right))
-                        .unwrap_or(right);
-                    left_key == right_key
+                .all(|(left, right)| {
+                    let left_key = left
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .copy_of
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .unwrap_or_else(|| Arc::clone(left));
+                    let right_key = right
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .copy_of
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .unwrap_or_else(|| Arc::clone(right));
+                    Arc::ptr_eq(&left_key, &right_key)
                 })
     }
 }
 
 /// SAUTE-style in-memory GFA graph produced by `GuidedGraph::get_gfa_graph`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub struct GfaGraph {
-    pub segments: Vec<GfaSegment>,
+    pub segments: LinkedList<GfaSegmentRef>,
     pub target: String,
     pub k_signature: Vec<usize>,
     pub kmer_len: usize,
@@ -620,6 +672,75 @@ pub struct GfaGraph {
     pub size: usize,
     pub is_aa: bool,
     pub max_num: i32,
+}
+
+impl Clone for GfaGraph {
+    fn clone(&self) -> Self {
+        let mut old_to_copy: HashMap<usize, GfaSegmentRef> = HashMap::new();
+        let mut copied_segments = LinkedList::new();
+
+        for segment in &self.segments {
+            let mut segment_copy = segment.lock().expect("GFA segment mutex poisoned").clone();
+            segment_copy.left_connections.clear();
+            segment_copy.right_connections.clear();
+            segment_copy.copy_of = None;
+            let segment_copy = Arc::new(Mutex::new(segment_copy));
+            old_to_copy.insert(Arc::as_ptr(segment) as usize, Arc::clone(&segment_copy));
+            copied_segments.push_back(segment_copy);
+        }
+
+        let mut max_num = self.max_num;
+        for (original, copied) in self.segments.iter().zip(copied_segments.iter()) {
+            let (left_connections, right_connections, copy_of) = {
+                let original = original.lock().expect("GFA segment mutex poisoned");
+                (
+                    original
+                        .left_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .filter_map(|segment| {
+                            old_to_copy
+                                .get(&(Arc::as_ptr(&segment) as usize))
+                                .map(Arc::downgrade)
+                        })
+                        .collect::<LinkedList<_>>(),
+                    original
+                        .right_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .filter_map(|segment| {
+                            old_to_copy
+                                .get(&(Arc::as_ptr(&segment) as usize))
+                                .map(Arc::downgrade)
+                        })
+                        .collect::<LinkedList<_>>(),
+                    original.copy_of.as_ref().and_then(Weak::upgrade),
+                )
+            };
+
+            let mut copied = copied.lock().expect("GFA segment mutex poisoned");
+            max_num += 1;
+            copied.num = max_num;
+            copied.left_connections = left_connections;
+            copied.right_connections = right_connections;
+            copied.copy_of = copy_of
+                .and_then(|segment| old_to_copy.get(&(Arc::as_ptr(&segment) as usize)).cloned())
+                .map(|segment| Arc::downgrade(&segment));
+        }
+
+        Self {
+            segments: copied_segments,
+            target: self.target.clone(),
+            k_signature: self.k_signature.clone(),
+            kmer_len: self.kmer_len,
+            score: self.score,
+            id: self.id,
+            sentinel: self.sentinel,
+            size: self.size,
+            is_aa: self.is_aa,
+            max_num,
+        }
+    }
 }
 
 impl GfaGraph {
@@ -646,7 +767,10 @@ impl GfaGraph {
     /// Port of `GFAGraph::ReverseComplement`.
     pub fn reverse_complement(&mut self) {
         for segment in &mut self.segments {
-            segment.reverse_complement(self.kmer_len);
+            segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .reverse_complement(self.kmer_len);
         }
     }
 
@@ -694,6 +818,7 @@ impl GfaGraph {
     /// Port of `GFAGraph::PrintGFA`.
     pub fn print_gfa<W: Write>(&self, out: &mut W) -> std::io::Result<()> {
         for segment in &self.segments {
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
             let coverage = if self.is_aa {
                 Self::format_gfa_coverage(segment.kmer_count as f64 / 3.0)
             } else {
@@ -702,18 +827,20 @@ impl GfaGraph {
             writeln!(
                 out,
                 "S\t{}\t{}\tKC:i:{}",
-                self.seg_id(segment),
+                self.seg_id(&segment),
                 segment.sequence_string(),
                 coverage
             )?;
         }
         for segment in &self.segments {
-            let left_id = self.seg_id(segment);
-            for &right_idx in &segment.right_connections {
-                let Some(right) = self.segments.get(right_idx) else {
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
+            let left_id = self.seg_id(&segment);
+            for right in &segment.right_connections {
+                let Some(right) = right.upgrade() else {
                     continue;
                 };
-                writeln!(out, "L\t{}\t+\t{}\t+\t0M", left_id, self.seg_id(right))?;
+                let right = right.lock().expect("GFA segment mutex poisoned");
+                writeln!(out, "L\t{}\t+\t{}\t+\t0M", left_id, self.seg_id(&right))?;
             }
         }
         Ok(())
@@ -731,12 +858,79 @@ impl GfaGraph {
         }
 
         let max_stack = 2 * max_variants;
-        let seg_scores = self.variant_path_scores(max_stack);
-        let mut ordered_lefts: BTreeMap<(usize, i32), Vec<usize>> = BTreeMap::new();
-        for (idx, segment) in self.segments.iter().enumerate() {
-            if segment.left_connections.is_empty() {
-                for score in &seg_scores[idx] {
-                    ordered_lefts.entry(*score).or_default().push(idx);
+        let mut seg_scores: HashMap<usize, BTreeSet<(usize, i32)>> = HashMap::new();
+        let mut current_segs = Vec::new();
+        for segment in &self.segments {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if segment_guard.right_connections.is_empty() {
+                current_segs.push(Arc::clone(segment));
+                seg_scores
+                    .entry(Arc::as_ptr(segment) as usize)
+                    .or_default()
+                    .insert((segment_guard.kmer_count, segment_guard.len() as i32));
+            }
+        }
+        while !current_segs.is_empty() {
+            let mut next_step_segs = Vec::new();
+            while let Some(rseg) = current_segs.pop() {
+                let rscores = seg_scores
+                    .get(&(Arc::as_ptr(&rseg) as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                let left_connections = rseg
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>();
+                for lseg in left_connections {
+                    let (lseg_kmer_count, lseg_len) = {
+                        let lseg_guard = lseg.lock().expect("GFA segment mutex poisoned");
+                        (lseg_guard.kmer_count, lseg_guard.len() as i32)
+                    };
+                    let lscores = seg_scores.entry(Arc::as_ptr(&lseg) as usize).or_default();
+                    let old_len = lscores.len();
+                    let min_score = lscores.iter().next().copied();
+                    for score in &rscores {
+                        lscores.insert((score.0 + lseg_kmer_count, score.1 + lseg_len));
+                    }
+                    while lscores.len() > max_stack {
+                        let Some(first) = lscores.iter().next().copied() else {
+                            break;
+                        };
+                        lscores.remove(&first);
+                    }
+                    if lscores.len() > old_len
+                        || min_score.is_some_and(|min_score| {
+                            lscores
+                                .iter()
+                                .next()
+                                .is_some_and(|new_min| *new_min > min_score)
+                        })
+                    {
+                        next_step_segs.push(lseg);
+                    }
+                }
+            }
+            current_segs = next_step_segs;
+        }
+
+        let mut ordered_lefts: BTreeMap<(usize, i32), Vec<GfaSegmentRef>> = BTreeMap::new();
+        for segment in &self.segments {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .is_empty()
+            {
+                if let Some(scores) = seg_scores.get(&(Arc::as_ptr(segment) as usize)) {
+                    for score in scores {
+                        ordered_lefts
+                            .entry(*score)
+                            .or_default()
+                            .push(Arc::clone(segment));
+                    }
                 }
             }
         }
@@ -749,21 +943,24 @@ impl GfaGraph {
 
         let mut remaining_segments = Vec::new();
         for (score, lefts) in ordered_lefts {
-            for segment_idx in lefts {
-                remaining_segments.push((segment_idx, score, None));
+            for segment in lefts {
+                remaining_segments.push((segment, score, None));
             }
         }
 
         let mut total = 0_usize;
-        let mut path = Vec::new();
+        let mut path: Vec<GfaSegmentRef> = Vec::new();
         let mut path_score = (0_usize, 0_i32);
-        while let Some((seg_idx, score, left_idx)) = remaining_segments.pop() {
-            if total >= max_variants || seg_idx >= self.segments.len() {
+        while let Some((segment, score, left_segment)) = remaining_segments.pop() {
+            if total >= max_variants {
                 break;
             }
-            match left_idx {
-                Some(left_idx) => {
-                    while path.last().copied() != Some(left_idx) {
+            match left_segment {
+                Some(left_segment) => {
+                    while path
+                        .last()
+                        .is_some_and(|path_segment| !Arc::ptr_eq(path_segment, &left_segment))
+                    {
                         if path.pop().is_none() {
                             break;
                         }
@@ -774,34 +971,62 @@ impl GfaGraph {
                     path_score = score;
                 }
             }
-            path.push(seg_idx);
+            path.push(Arc::clone(&segment));
 
-            if self.segments[seg_idx].right_connections.is_empty() {
-                let seq = self.sequence_for_segments(&path);
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .is_empty()
+            {
+                let mut seq = String::new();
+                for path_segment in &path {
+                    seq.push_str(
+                        &path_segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .sequence_string(),
+                    );
+                }
                 if seqs.insert(seq.clone()) {
                     total += 1;
-                    write!(
-                        out,
-                        ">{}:{}:{}:{}",
-                        self.target, self.segments[0].group, total, path_score.0
-                    )?;
-                    for &idx in &path {
-                        if let Some(segment) = self.segments.get(idx) {
-                            write!(out, " {}", segment.num)?;
-                        }
+                    let group = self
+                        .segments
+                        .front()
+                        .map(|segment| segment.lock().expect("GFA segment mutex poisoned").group)
+                        .unwrap_or_default();
+                    write!(out, ">{}:{}:{}:{}", self.target, group, total, path_score.0)?;
+                    for path_segment in &path {
+                        let path_segment = path_segment.lock().expect("GFA segment mutex poisoned");
+                        write!(out, " {}", path_segment.num)?;
                     }
                     writeln!(out, "\n{}", seq)?;
                 }
             } else {
-                let remaining_score = (
-                    score.0.saturating_sub(self.segments[seg_idx].kmer_count),
-                    score.1 - self.segments[seg_idx].len() as i32,
-                );
-                for &right_idx in &self.segments[seg_idx].right_connections {
-                    if right_idx < seg_scores.len()
-                        && seg_scores[right_idx].contains(&remaining_score)
+                let (remaining_score, right_connections) = {
+                    let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                    (
+                        (
+                            score.0.saturating_sub(segment_guard.kmer_count),
+                            score.1 - segment_guard.len() as i32,
+                        ),
+                        segment_guard
+                            .right_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                for right in right_connections {
+                    if seg_scores
+                        .get(&(Arc::as_ptr(&right) as usize))
+                        .is_some_and(|scores| scores.contains(&remaining_score))
                     {
-                        remaining_segments.push((right_idx, remaining_score, Some(seg_idx)));
+                        remaining_segments.push((
+                            right,
+                            remaining_score,
+                            Some(Arc::clone(&segment)),
+                        ));
                     }
                 }
             }
@@ -821,12 +1046,79 @@ impl GfaGraph {
         }
 
         let max_stack = 2 * max_variants;
-        let seg_scores = self.variant_path_scores(max_stack);
-        let mut ordered_lefts: BTreeMap<(usize, i32), Vec<usize>> = BTreeMap::new();
-        for (idx, segment) in self.segments.iter().enumerate() {
-            if segment.left_connections.is_empty() {
-                for score in &seg_scores[idx] {
-                    ordered_lefts.entry(*score).or_default().push(idx);
+        let mut seg_scores: HashMap<usize, BTreeSet<(usize, i32)>> = HashMap::new();
+        let mut current_segs = Vec::new();
+        for segment in &self.segments {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if segment_guard.right_connections.is_empty() {
+                current_segs.push(Arc::clone(segment));
+                seg_scores
+                    .entry(Arc::as_ptr(segment) as usize)
+                    .or_default()
+                    .insert((segment_guard.kmer_count, segment_guard.len() as i32));
+            }
+        }
+        while !current_segs.is_empty() {
+            let mut next_step_segs = Vec::new();
+            while let Some(rseg) = current_segs.pop() {
+                let rscores = seg_scores
+                    .get(&(Arc::as_ptr(&rseg) as usize))
+                    .cloned()
+                    .unwrap_or_default();
+                let left_connections = rseg
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>();
+                for lseg in left_connections {
+                    let (lseg_kmer_count, lseg_len) = {
+                        let lseg_guard = lseg.lock().expect("GFA segment mutex poisoned");
+                        (lseg_guard.kmer_count, lseg_guard.len() as i32)
+                    };
+                    let lscores = seg_scores.entry(Arc::as_ptr(&lseg) as usize).or_default();
+                    let old_len = lscores.len();
+                    let min_score = lscores.iter().next().copied();
+                    for score in &rscores {
+                        lscores.insert((score.0 + lseg_kmer_count, score.1 + lseg_len));
+                    }
+                    while lscores.len() > max_stack {
+                        let Some(first) = lscores.iter().next().copied() else {
+                            break;
+                        };
+                        lscores.remove(&first);
+                    }
+                    if lscores.len() > old_len
+                        || min_score.is_some_and(|min_score| {
+                            lscores
+                                .iter()
+                                .next()
+                                .is_some_and(|new_min| *new_min > min_score)
+                        })
+                    {
+                        next_step_segs.push(lseg);
+                    }
+                }
+            }
+            current_segs = next_step_segs;
+        }
+
+        let mut ordered_lefts: BTreeMap<(usize, i32), Vec<GfaSegmentRef>> = BTreeMap::new();
+        for segment in &self.segments {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .is_empty()
+            {
+                if let Some(scores) = seg_scores.get(&(Arc::as_ptr(segment) as usize)) {
+                    for score in scores {
+                        ordered_lefts
+                            .entry(*score)
+                            .or_default()
+                            .push(Arc::clone(segment));
+                    }
                 }
             }
         }
@@ -839,22 +1131,25 @@ impl GfaGraph {
 
         let mut remaining_segments = Vec::new();
         for (score, lefts) in ordered_lefts {
-            for segment_idx in lefts {
-                remaining_segments.push((segment_idx, score, None));
+            for segment in lefts {
+                remaining_segments.push((segment, score, None));
             }
         }
 
         let mut total = 0_usize;
-        let mut path = Vec::new();
+        let mut path: Vec<GfaSegmentRef> = Vec::new();
         let mut path_score = (0_usize, 0_i32);
         let mut seqs = BTreeSet::new();
-        while let Some((seg_idx, score, left_idx)) = remaining_segments.pop() {
-            if total >= max_variants || seg_idx >= self.segments.len() {
+        while let Some((segment, score, left_segment)) = remaining_segments.pop() {
+            if total >= max_variants {
                 break;
             }
-            match left_idx {
-                Some(left_idx) => {
-                    while path.last().copied() != Some(left_idx) {
+            match left_segment {
+                Some(left_segment) => {
+                    while path
+                        .last()
+                        .is_some_and(|path_segment| !Arc::ptr_eq(path_segment, &left_segment))
+                    {
                         if path.pop().is_none() {
                             break;
                         }
@@ -865,35 +1160,63 @@ impl GfaGraph {
                     path_score = score;
                 }
             }
-            path.push(seg_idx);
+            path.push(Arc::clone(&segment));
 
-            if self.segments[seg_idx].right_connections.is_empty() {
-                let nuc_seq = self.sequence_for_segments(&path);
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .is_empty()
+            {
+                let mut nuc_seq = String::new();
+                for path_segment in &path {
+                    nuc_seq.push_str(
+                        &path_segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .sequence_string(),
+                    );
+                }
                 let seq = genetic_code.translate(&nuc_seq, false);
                 if seqs.insert(seq.clone()) {
                     total += 1;
-                    write!(
-                        out,
-                        ">{}:{}:{}:{}",
-                        self.target, self.segments[0].group, total, path_score.0
-                    )?;
-                    for &idx in &path {
-                        if let Some(segment) = self.segments.get(idx) {
-                            write!(out, " {}", segment.num)?;
-                        }
+                    let group = self
+                        .segments
+                        .front()
+                        .map(|segment| segment.lock().expect("GFA segment mutex poisoned").group)
+                        .unwrap_or_default();
+                    write!(out, ">{}:{}:{}:{}", self.target, group, total, path_score.0)?;
+                    for path_segment in &path {
+                        let path_segment = path_segment.lock().expect("GFA segment mutex poisoned");
+                        write!(out, " {}", path_segment.num)?;
                     }
                     writeln!(out, "\n{}", seq)?;
                 }
             } else {
-                let remaining_score = (
-                    score.0.saturating_sub(self.segments[seg_idx].kmer_count),
-                    score.1 - self.segments[seg_idx].len() as i32,
-                );
-                for &right_idx in &self.segments[seg_idx].right_connections {
-                    if right_idx < seg_scores.len()
-                        && seg_scores[right_idx].contains(&remaining_score)
+                let (remaining_score, right_connections) = {
+                    let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                    (
+                        (
+                            score.0.saturating_sub(segment_guard.kmer_count),
+                            score.1 - segment_guard.len() as i32,
+                        ),
+                        segment_guard
+                            .right_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                for right in right_connections {
+                    if seg_scores
+                        .get(&(Arc::as_ptr(&right) as usize))
+                        .is_some_and(|scores| scores.contains(&remaining_score))
                     {
-                        remaining_segments.push((right_idx, remaining_score, Some(seg_idx)));
+                        remaining_segments.push((
+                            right,
+                            remaining_score,
+                            Some(Arc::clone(&segment)),
+                        ));
                     }
                 }
             }
@@ -908,59 +1231,69 @@ impl GfaGraph {
         }
 
         let mut variants: BTreeMap<String, (i32, i32, usize)> = BTreeMap::new();
-        let mut included_segments = BTreeSet::new();
+        let mut included_segments: BTreeSet<usize> = BTreeSet::new();
         let mut included_edges: BTreeMap<(usize, usize), (usize, i32)> = BTreeMap::new();
 
-        for idx in 0..self.segments.len() {
-            if !included_segments.insert(idx) {
+        for segment in &self.segments {
+            if !included_segments.insert(Arc::as_ptr(segment) as usize) {
                 continue;
             }
-            let Some(path) = self.expand_to_max(idx) else {
+            let Some(path) = self.expand_to_max(segment) else {
                 continue;
             };
-            let score = self.selected_segment_score(idx);
-            variants.insert(
-                path.sequence(self),
-                (self.segments[idx].num, self.segments[idx].num, score.0),
+            let score = Self::selected_segment_score(segment);
+            let segment_num = segment.lock().expect("GFA segment mutex poisoned").num;
+            variants.insert(path.sequence(self), (segment_num, segment_num, score.0));
+            included_segments.extend(
+                path.segments
+                    .iter()
+                    .map(|segment| Arc::as_ptr(segment) as usize),
             );
-            included_segments.extend(path.segments.iter().copied());
-            for edge in path.segments.windows(2) {
-                let edge = (edge[0], edge[1]);
+            for (left, right) in path.segments.iter().zip(path.segments.iter().skip(1)) {
+                let edge = (Arc::as_ptr(left) as usize, Arc::as_ptr(right) as usize);
                 Self::max_assign_score(included_edges.entry(edge).or_default(), score);
             }
         }
 
-        for left_idx in 0..self.segments.len() {
-            for &right_idx in &self.segments[left_idx].right_connections {
-                if right_idx >= self.segments.len() {
-                    continue;
-                }
-                let edge = (left_idx, right_idx);
-                let score = (
-                    self.segments[left_idx].left_kmer_count
-                        + self.segments[left_idx].kmer_count
-                        + self.segments[right_idx].kmer_count
-                        + self.segments[right_idx].right_kmer_count,
-                    self.segments[left_idx].left_len
-                        + self.segments[left_idx].len() as i32
-                        + self.segments[right_idx].len() as i32
-                        + self.segments[right_idx].right_len,
-                );
+        for left in &self.segments {
+            let right_connections = left
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>();
+            for right in right_connections {
+                let edge = (Arc::as_ptr(left) as usize, Arc::as_ptr(&right) as usize);
+                let score = {
+                    let left_guard = left.lock().expect("GFA segment mutex poisoned");
+                    let right_guard = right.lock().expect("GFA segment mutex poisoned");
+                    (
+                        left_guard.left_kmer_count
+                            + left_guard.kmer_count
+                            + right_guard.kmer_count
+                            + right_guard.right_kmer_count,
+                        left_guard.left_len
+                            + left_guard.len() as i32
+                            + right_guard.len() as i32
+                            + right_guard.right_len,
+                    )
+                };
                 if included_edges.get(&edge).copied().unwrap_or_default() < score {
                     included_edges.insert(edge, score);
-                    let Some(path) = self.expand_edge_to_max(left_idx, right_idx) else {
+                    let Some(path) = self.expand_edge_to_max(left, &right) else {
                         continue;
                     };
-                    variants.insert(
-                        path.sequence(self),
-                        (
-                            self.segments[left_idx].num,
-                            self.segments[right_idx].num,
-                            score.0,
-                        ),
-                    );
-                    for new_edge in path.segments.windows(2) {
-                        let new_edge = (new_edge[0], new_edge[1]);
+                    let left_num = left.lock().expect("GFA segment mutex poisoned").num;
+                    let right_num = right.lock().expect("GFA segment mutex poisoned").num;
+                    variants.insert(path.sequence(self), (left_num, right_num, score.0));
+                    for (new_left, new_right) in
+                        path.segments.iter().zip(path.segments.iter().skip(1))
+                    {
+                        let new_edge = (
+                            Arc::as_ptr(new_left) as usize,
+                            Arc::as_ptr(new_right) as usize,
+                        );
                         Self::max_assign_score(included_edges.entry(new_edge).or_default(), score);
                     }
                 }
@@ -971,7 +1304,15 @@ impl GfaGraph {
             writeln!(
                 out,
                 ">Contig_{}:{}:{}:{}:{}\n{}",
-                self.target, self.segments[0].group, left_num, right_num, score, sequence
+                self.target,
+                self.segments
+                    .front()
+                    .map(|segment| segment.lock().expect("GFA segment mutex poisoned").group)
+                    .unwrap_or_default(),
+                left_num,
+                right_num,
+                score,
+                sequence
             )?;
         }
         Ok(())
@@ -1004,20 +1345,20 @@ impl GfaGraph {
 
     /// Port of `RecalculateCopyInfo`.
     ///
-    /// C++ tracks `GFASegment` copies by list iterator. Rust uses stable segment
-    /// indices at this stage of path cleanup, so the copy-info table maps an
-    /// original segment index to `(checked_copies, not_checked_copies)`.
+    /// C++ tracks `GFASegment` copies by list iterator. Rust stores segment
+    /// refs and keys the copy-info table by original segment identity:
+    /// `(not_checked_copies, checked_copies)`.
     pub fn recalculate_copy_info(&mut self, copies: &mut GfaCopyInfo, erased: &BTreeSet<usize>) {
         let keys: Vec<usize> = copies.keys().copied().collect();
         for key in keys {
-            let Some((checked, not_checked)) = copies.get_mut(&key) else {
+            let Some((not_checked, checked)) = copies.get_mut(&key) else {
                 continue;
             };
 
-            checked.retain(|idx| !erased.contains(idx));
-            not_checked.retain(|idx| !erased.contains(idx));
+            not_checked.retain(|segment| !erased.contains(&(Arc::as_ptr(segment) as usize)));
+            checked.retain(|segment| !erased.contains(&(Arc::as_ptr(segment) as usize)));
 
-            if checked.is_empty() && not_checked.is_empty() {
+            if not_checked.is_empty() && checked.is_empty() {
                 copies.remove(&key);
                 continue;
             }
@@ -1026,24 +1367,21 @@ impl GfaGraph {
                 continue;
             }
 
-            let new_key = if checked.is_empty() {
-                not_checked.remove(0)
-            } else {
+            let new_key = if not_checked.is_empty() {
                 checked.remove(0)
+            } else {
+                not_checked.remove(0)
             };
 
-            if let Some(segment) = self.segments.get_mut(new_key) {
-                segment.copy_of = None;
-            }
-            for &idx in checked.iter().chain(not_checked.iter()) {
-                if let Some(segment) = self.segments.get_mut(idx) {
-                    segment.copy_of = Some(new_key);
-                }
+            new_key.lock().expect("GFA segment mutex poisoned").copy_of = None;
+            for segment in not_checked.iter().chain(checked.iter()) {
+                segment.lock().expect("GFA segment mutex poisoned").copy_of =
+                    Some(Arc::downgrade(&new_key));
             }
 
             let mut moved = copies.remove(&key).unwrap_or_default();
             if !moved.0.is_empty() || !moved.1.is_empty() {
-                let replacement = copies.entry(new_key).or_default();
+                let replacement = copies.entry(Arc::as_ptr(&new_key) as usize).or_default();
                 replacement.0.append(&mut moved.0);
                 replacement.1.append(&mut moved.1);
             }
@@ -1054,8 +1392,7 @@ impl GfaGraph {
     ///
     /// The path includes the first base after the future clip. Upstream splits
     /// off any copied subpath behind an internal inlet before `RemovePath`
-    /// clips the original path. Rust preserves the same graph effect with
-    /// stable segment indices instead of list iterators.
+    /// clips the original path.
     pub fn split_inlets_before_clip(
         &mut self,
         path: &GfaPath,
@@ -1067,158 +1404,285 @@ impl GfaGraph {
             return;
         }
 
-        let mut copy_info = BTreeMap::new();
+        let mut copy_info: HashMap<usize, GfaSegmentRef> = HashMap::new();
         if toright {
             let Some(left_inlet) = (1..segn - 1).find(|&idx| {
-                path.segments[idx] < self.segments.len()
-                    && self.segments[path.segments[idx]].left_fork()
+                path.segments[idx]
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_fork()
             }) else {
                 return;
             };
 
             for i in left_inlet..segn - 1 {
-                let iorig = path.segments[i];
-                if iorig >= self.segments.len() {
-                    return;
-                }
-                let copy_idx = self.push_segment_back(self.segments[iorig].clone());
-                if self.segments[copy_idx].copy_of.is_none() {
-                    self.segments[copy_idx].copy_of = Some(iorig);
-                }
-                let copy_of = self.segments[copy_idx].copy_of.unwrap_or(iorig);
-                if self.segments[copy_idx].left_check && self.segments[copy_idx].right_check {
-                    copies.entry(copy_of).or_default().1.push(copy_idx);
+                let iorig = Arc::clone(&path.segments[i]);
+                let copy = {
+                    let iorig_guard = iorig.lock().expect("GFA segment mutex poisoned");
+                    self.push_segment_back(iorig_guard.clone())
+                };
+                let copy_of = {
+                    let mut copy_guard = copy.lock().expect("GFA segment mutex poisoned");
+                    if copy_guard.copy_of.is_none() {
+                        copy_guard.copy_of = Some(Arc::downgrade(&iorig));
+                        Arc::clone(&iorig)
+                    } else {
+                        copy_guard
+                            .copy_of
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .unwrap_or_else(|| Arc::clone(&iorig))
+                    }
+                };
+                if {
+                    let copy_guard = copy.lock().expect("GFA segment mutex poisoned");
+                    copy_guard.left_check && copy_guard.right_check
+                } {
+                    copies
+                        .entry(Arc::as_ptr(&copy_of) as usize)
+                        .or_default()
+                        .1
+                        .push(Arc::clone(&copy));
                 } else {
-                    copies.entry(copy_of).or_default().0.push(copy_idx);
+                    copies
+                        .entry(Arc::as_ptr(&copy_of) as usize)
+                        .or_default()
+                        .0
+                        .push(Arc::clone(&copy));
                 }
-                copy_info.insert(iorig, copy_idx);
+                copy_info.insert(Arc::as_ptr(&iorig) as usize, copy);
             }
 
-            let first_copy = copy_info[&path.segments[left_inlet]];
-            let previous = path.segments[left_inlet - 1];
-            self.segments[first_copy]
-                .left_connections
-                .retain(|&idx| idx != previous);
+            let first_copy = copy_info[&(Arc::as_ptr(&path.segments[left_inlet]) as usize)].clone();
+            let previous = Arc::clone(&path.segments[left_inlet - 1]);
+            let old_left = std::mem::take(
+                &mut first_copy
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections,
+            );
+            for connection in old_left {
+                if connection
+                    .upgrade()
+                    .is_some_and(|connection| !Arc::ptr_eq(&connection, &previous))
+                {
+                    first_copy
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections
+                        .push_back(connection);
+                }
+            }
 
             for i in left_inlet..segn - 1 {
-                let iorig = path.segments[i];
-                let iprev_orig = path.segments[i - 1];
-                let icpy = copy_info[&iorig];
+                let iorig = Arc::clone(&path.segments[i]);
+                let iprev_orig = Arc::clone(&path.segments[i - 1]);
+                let icpy = copy_info[&(Arc::as_ptr(&iorig) as usize)].clone();
 
-                let left_connections = std::mem::take(&mut self.segments[icpy].left_connections);
-                let mut rewritten_left = Vec::new();
+                let left_connections = std::mem::take(
+                    &mut icpy
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections,
+                );
+                let mut rewritten_left = LinkedList::new();
                 for lc in left_connections {
-                    if lc >= self.segments.len() {
+                    let Some(lc_ref) = lc.upgrade() else {
                         continue;
+                    };
+                    if !Arc::ptr_eq(&lc_ref, &iprev_orig) {
+                        Self::unlink_segments(&lc_ref, &iorig);
                     }
-                    if lc != iprev_orig {
-                        self.unlink_segments(lc, iorig);
-                    }
-                    if let Some(&lc_copy) = copy_info.get(&lc) {
-                        if lc != iprev_orig {
-                            Self::prepend_unique(&mut self.segments[lc].right_connections, icpy);
-                            rewritten_left.push(lc);
-                            Self::prepend_unique(&mut rewritten_left, lc_copy);
+                    if let Some(lc_copy) = copy_info.get(&(Arc::as_ptr(&lc_ref) as usize)) {
+                        if !Arc::ptr_eq(&lc_ref, &iprev_orig) {
+                            lc_ref
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .right_connections
+                                .push_front(Arc::downgrade(&icpy));
+                            rewritten_left.push_back(Arc::downgrade(&lc_ref));
+                            rewritten_left.push_front(Arc::downgrade(lc_copy));
                         } else {
-                            rewritten_left.push(lc_copy);
+                            rewritten_left.push_back(Arc::downgrade(lc_copy));
                         }
                     } else {
-                        Self::prepend_unique(&mut self.segments[lc].right_connections, icpy);
-                        rewritten_left.push(lc);
+                        lc_ref
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                            .push_front(Arc::downgrade(&icpy));
+                        rewritten_left.push_back(Arc::downgrade(&lc_ref));
                     }
                 }
-                self.segments[icpy].left_connections = rewritten_left;
+                icpy.lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections = rewritten_left;
 
-                let right_connections = std::mem::take(&mut self.segments[icpy].right_connections);
-                let mut rewritten_right = Vec::new();
+                let right_connections = std::mem::take(
+                    &mut icpy
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections,
+                );
+                let mut rewritten_right = LinkedList::new();
                 for rc in right_connections {
-                    if rc >= self.segments.len() {
+                    let Some(rc_ref) = rc.upgrade() else {
                         continue;
-                    }
-                    if let Some(&rc_copy) = copy_info.get(&rc) {
-                        rewritten_right.push(rc_copy);
+                    };
+                    if let Some(rc_copy) = copy_info.get(&(Arc::as_ptr(&rc_ref) as usize)) {
+                        rewritten_right.push_back(Arc::downgrade(rc_copy));
                     } else {
-                        Self::prepend_unique(&mut self.segments[rc].left_connections, icpy);
-                        rewritten_right.push(rc);
+                        rc_ref
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                            .push_front(Arc::downgrade(&icpy));
+                        rewritten_right.push_back(Arc::downgrade(&rc_ref));
                     }
                 }
-                self.segments[icpy].right_connections = rewritten_right;
+                icpy.lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_connections = rewritten_right;
             }
         } else {
             let Some(right_inlet) = (1..segn - 1).rev().find(|&idx| {
-                path.segments[idx] < self.segments.len()
-                    && self.segments[path.segments[idx]].right_fork()
+                path.segments[idx]
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_fork()
             }) else {
                 return;
             };
 
             for i in 1..=right_inlet {
-                let iorig = path.segments[i];
-                if iorig >= self.segments.len() {
-                    return;
-                }
-                let copy_idx = self.push_segment_back(self.segments[iorig].clone());
-                if self.segments[copy_idx].copy_of.is_none() {
-                    self.segments[copy_idx].copy_of = Some(iorig);
-                }
-                let copy_of = self.segments[copy_idx].copy_of.unwrap_or(iorig);
-                if self.segments[copy_idx].left_check && self.segments[copy_idx].right_check {
-                    copies.entry(copy_of).or_default().1.push(copy_idx);
+                let iorig = Arc::clone(&path.segments[i]);
+                let copy = {
+                    let iorig_guard = iorig.lock().expect("GFA segment mutex poisoned");
+                    self.push_segment_back(iorig_guard.clone())
+                };
+                let copy_of = {
+                    let mut copy_guard = copy.lock().expect("GFA segment mutex poisoned");
+                    if copy_guard.copy_of.is_none() {
+                        copy_guard.copy_of = Some(Arc::downgrade(&iorig));
+                        Arc::clone(&iorig)
+                    } else {
+                        copy_guard
+                            .copy_of
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .unwrap_or_else(|| Arc::clone(&iorig))
+                    }
+                };
+                if {
+                    let copy_guard = copy.lock().expect("GFA segment mutex poisoned");
+                    copy_guard.left_check && copy_guard.right_check
+                } {
+                    copies
+                        .entry(Arc::as_ptr(&copy_of) as usize)
+                        .or_default()
+                        .1
+                        .push(Arc::clone(&copy));
                 } else {
-                    copies.entry(copy_of).or_default().0.push(copy_idx);
+                    copies
+                        .entry(Arc::as_ptr(&copy_of) as usize)
+                        .or_default()
+                        .0
+                        .push(Arc::clone(&copy));
                 }
-                copy_info.insert(iorig, copy_idx);
+                copy_info.insert(Arc::as_ptr(&iorig) as usize, copy);
             }
 
-            let inlet_copy = copy_info[&path.segments[right_inlet]];
-            let next = path.segments[right_inlet + 1];
-            self.segments[inlet_copy]
-                .right_connections
-                .retain(|&idx| idx != next);
+            let inlet_copy =
+                copy_info[&(Arc::as_ptr(&path.segments[right_inlet]) as usize)].clone();
+            let next = Arc::clone(&path.segments[right_inlet + 1]);
+            let old_right = std::mem::take(
+                &mut inlet_copy
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_connections,
+            );
+            for connection in old_right {
+                if connection
+                    .upgrade()
+                    .is_some_and(|connection| !Arc::ptr_eq(&connection, &next))
+                {
+                    inlet_copy
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections
+                        .push_back(connection);
+                }
+            }
 
             for i in 1..=right_inlet {
-                let iorig = path.segments[i];
-                let inext_orig = path.segments[i + 1];
-                let icpy = copy_info[&iorig];
+                let iorig = Arc::clone(&path.segments[i]);
+                let inext_orig = Arc::clone(&path.segments[i + 1]);
+                let icpy = copy_info[&(Arc::as_ptr(&iorig) as usize)].clone();
 
-                let right_connections = std::mem::take(&mut self.segments[icpy].right_connections);
-                let mut rewritten_right = Vec::new();
+                let right_connections = std::mem::take(
+                    &mut icpy
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections,
+                );
+                let mut rewritten_right = LinkedList::new();
                 for rc in right_connections {
-                    if rc >= self.segments.len() {
+                    let Some(rc_ref) = rc.upgrade() else {
                         continue;
+                    };
+                    if !Arc::ptr_eq(&rc_ref, &inext_orig) {
+                        Self::unlink_segments(&iorig, &rc_ref);
                     }
-                    if rc != inext_orig {
-                        self.unlink_segments(iorig, rc);
-                    }
-                    if let Some(&rc_copy) = copy_info.get(&rc) {
-                        if rc != inext_orig {
-                            Self::prepend_unique(&mut self.segments[rc].left_connections, icpy);
-                            rewritten_right.push(rc);
-                            Self::prepend_unique(&mut rewritten_right, rc_copy);
+                    if let Some(rc_copy) = copy_info.get(&(Arc::as_ptr(&rc_ref) as usize)) {
+                        if !Arc::ptr_eq(&rc_ref, &inext_orig) {
+                            rc_ref
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .left_connections
+                                .push_front(Arc::downgrade(&icpy));
+                            rewritten_right.push_back(Arc::downgrade(&rc_ref));
+                            rewritten_right.push_front(Arc::downgrade(rc_copy));
                         } else {
-                            rewritten_right.push(rc_copy);
+                            rewritten_right.push_back(Arc::downgrade(rc_copy));
                         }
                     } else {
-                        Self::prepend_unique(&mut self.segments[rc].left_connections, icpy);
-                        rewritten_right.push(rc);
+                        rc_ref
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                            .push_front(Arc::downgrade(&icpy));
+                        rewritten_right.push_back(Arc::downgrade(&rc_ref));
                     }
                 }
-                self.segments[icpy].right_connections = rewritten_right;
+                icpy.lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_connections = rewritten_right;
 
-                let left_connections = std::mem::take(&mut self.segments[icpy].left_connections);
-                let mut rewritten_left = Vec::new();
+                let left_connections = std::mem::take(
+                    &mut icpy
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections,
+                );
+                let mut rewritten_left = LinkedList::new();
                 for lc in left_connections {
-                    if lc >= self.segments.len() {
+                    let Some(lc_ref) = lc.upgrade() else {
                         continue;
-                    }
-                    if let Some(&lc_copy) = copy_info.get(&lc) {
-                        rewritten_left.push(lc_copy);
+                    };
+                    if let Some(lc_copy) = copy_info.get(&(Arc::as_ptr(&lc_ref) as usize)) {
+                        rewritten_left.push_back(Arc::downgrade(lc_copy));
                     } else {
-                        Self::prepend_unique(&mut self.segments[lc].right_connections, icpy);
-                        rewritten_left.push(lc);
+                        lc_ref
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                            .push_front(Arc::downgrade(&icpy));
+                        rewritten_left.push_back(Arc::downgrade(&lc_ref));
                     }
                 }
-                self.segments[icpy].left_connections = rewritten_left;
+                icpy.lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections = rewritten_left;
             }
         }
     }
@@ -1230,139 +1694,142 @@ impl GfaGraph {
             return;
         }
 
-        let mut erased = BTreeSet::new();
+        let mut erased = Vec::new();
         self.split_inlets_before_clip(path, toright, copies);
 
         if toright {
             let mut clip = path.right + 1;
             for j in (1..segn - 1).rev() {
-                let seg_idx = path.segments[j];
-                if seg_idx >= self.segments.len() {
-                    continue;
-                }
-                if self.segments[seg_idx].right_connections.len() < 2 {
-                    erased.insert(seg_idx);
-                    clip += self.segments[seg_idx].len() as i32;
+                let segment = Arc::clone(&path.segments[j]);
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                if segment_guard.right_connections.len() < 2 {
+                    clip += segment_guard.len() as i32;
+                    drop(segment_guard);
+                    erased.push(segment);
                 } else {
                     break;
                 }
             }
 
-            self.unlink_segments(path.segments[segn - 2], path.segments[segn - 1]);
+            Self::unlink_segments(&path.segments[segn - 2], &path.segments[segn - 1]);
             path.clip_right(self, clip);
         } else {
-            let Some(first_idx) = path.segments.first().copied() else {
+            let Some(first) = path.segments.front() else {
                 return;
             };
-            if first_idx >= self.segments.len() {
-                return;
-            }
-            let mut clip = self.segments[first_idx].len() as i32 - path.left;
+            let mut clip =
+                first.lock().expect("GFA segment mutex poisoned").len() as i32 - path.left;
             for j in 1..segn - 1 {
-                let seg_idx = path.segments[j];
-                if seg_idx >= self.segments.len() {
-                    continue;
-                }
-                if self.segments[seg_idx].left_connections.len() < 2 {
-                    erased.insert(seg_idx);
-                    clip += self.segments[seg_idx].len() as i32;
+                let segment = Arc::clone(&path.segments[j]);
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                if segment_guard.left_connections.len() < 2 {
+                    clip += segment_guard.len() as i32;
+                    drop(segment_guard);
+                    erased.push(segment);
                 } else {
                     break;
                 }
             }
 
-            self.unlink_segments(path.segments[0], path.segments[1]);
+            Self::unlink_segments(&path.segments[0], &path.segments[1]);
             path.clip_left(self, clip);
         }
 
-        for seg_idx in erased {
-            if seg_idx >= self.segments.len() || self.segments[seg_idx].marked_for_erase {
+        let erased_keys = erased
+            .iter()
+            .map(|segment| Arc::as_ptr(segment) as usize)
+            .collect::<BTreeSet<_>>();
+        for segment in erased {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+            {
                 continue;
             }
-            self.remove_links_to_segment(seg_idx);
-            self.segments[seg_idx].left_connections.clear();
-            self.segments[seg_idx].right_connections.clear();
-            self.segments[seg_idx].marked_for_erase = true;
+            Self::remove_links_to_segment(&segment);
+            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
+            segment.left_connections.clear();
+            segment.right_connections.clear();
+            segment.marked_for_erase = true;
         }
+        self.recalculate_copy_info(copies, &erased_keys);
     }
 
     /// Port of `GFAGraph::ExpandEdgeToMax`.
-    pub fn expand_edge_to_max(&self, left_idx: usize, right_idx: usize) -> Option<GfaPath> {
-        if left_idx >= self.segments.len() || right_idx >= self.segments.len() {
-            return None;
-        }
+    pub fn expand_edge_to_max(
+        &self,
+        left: &GfaSegmentRef,
+        right: &GfaSegmentRef,
+    ) -> Option<GfaPath> {
+        let mut segments = VecDeque::from([Arc::clone(left), Arc::clone(right)]);
+        let mut len = left.lock().expect("GFA segment mutex poisoned").len() as i32
+            + right.lock().expect("GFA segment mutex poisoned").len() as i32;
 
-        let mut segments = vec![left_idx, right_idx];
-        let mut len = self.segments[left_idx].len() as i32 + self.segments[right_idx].len() as i32;
-
-        while let Some(&last_idx) = segments.last() {
-            let Some(next_idx) = self.best_right_connection(last_idx) else {
+        while let Some(last) = segments.back() {
+            let Some(next) = self.best_right_connection(last) else {
                 break;
             };
-            segments.push(next_idx);
-            len += self.segments[next_idx].len() as i32;
+            len += next.lock().expect("GFA segment mutex poisoned").len() as i32;
+            segments.push_back(next);
         }
 
-        while let Some(&first_idx) = segments.first() {
-            let Some(prev_idx) = self.best_left_connection(first_idx) else {
+        while let Some(first) = segments.front() {
+            let Some(prev) = self.best_left_connection(first) else {
                 break;
             };
-            segments.insert(0, prev_idx);
-            len += self.segments[prev_idx].len() as i32;
+            len += prev.lock().expect("GFA segment mutex poisoned").len() as i32;
+            segments.push_front(prev);
         }
 
         let right = segments
-            .last()
-            .and_then(|idx| self.segments.get(*idx))
-            .map(|segment| segment.len() as i32 - 1)
+            .back()
+            .map(|segment| segment.lock().expect("GFA segment mutex poisoned").len() as i32 - 1)
             .unwrap_or(-1);
         Some(GfaPath::new(segments, 0, right, len))
     }
 
     /// Port of `GFAGraph::ExpandToMax`.
-    pub fn expand_to_max(&self, start_idx: usize) -> Option<GfaPath> {
-        if start_idx >= self.segments.len() {
-            return None;
-        }
+    pub fn expand_to_max(&self, start: &GfaSegmentRef) -> Option<GfaPath> {
+        let mut segments = VecDeque::from([Arc::clone(start)]);
+        let mut len = start.lock().expect("GFA segment mutex poisoned").len() as i32;
 
-        let mut segments = vec![start_idx];
-        let mut len = self.segments[start_idx].len() as i32;
-
-        while let Some(&last_idx) = segments.last() {
-            let Some(next_idx) = self.best_right_connection(last_idx) else {
+        while let Some(last) = segments.back() {
+            let Some(next) = self.best_right_connection(last) else {
                 break;
             };
-            segments.push(next_idx);
-            len += self.segments[next_idx].len() as i32;
+            len += next.lock().expect("GFA segment mutex poisoned").len() as i32;
+            segments.push_back(next);
         }
 
-        while let Some(&first_idx) = segments.first() {
-            let Some(prev_idx) = self.best_left_connection(first_idx) else {
+        while let Some(first) = segments.front() {
+            let Some(prev) = self.best_left_connection(first) else {
                 break;
             };
-            segments.insert(0, prev_idx);
-            len += self.segments[prev_idx].len() as i32;
+            len += prev.lock().expect("GFA segment mutex poisoned").len() as i32;
+            segments.push_front(prev);
         }
 
         let right = segments
-            .last()
-            .and_then(|idx| self.segments.get(*idx))
-            .map(|segment| segment.len() as i32 - 1)
+            .back()
+            .map(|segment| segment.lock().expect("GFA segment mutex poisoned").len() as i32 - 1)
             .unwrap_or(-1);
         Some(GfaPath::new(segments, 0, right, len))
     }
 
     /// Port of `GFAGraph::ExpandToFork`.
-    pub fn expand_to_fork(&self, start_idx: usize, toright: bool, maxp: usize) -> Vec<GfaPath> {
-        if start_idx >= self.segments.len() {
-            return Vec::new();
-        }
-
+    pub fn expand_to_fork(
+        &self,
+        start: &GfaSegmentRef,
+        toright: bool,
+        maxp: usize,
+    ) -> Vec<GfaPath> {
+        let start_len = start.lock().expect("GFA segment mutex poisoned").len() as i32;
         let mut expansion = vec![GfaPath::new(
-            vec![start_idx],
+            VecDeque::from([Arc::clone(start)]),
             0,
-            self.segments[start_idx].len() as i32 - 1,
-            self.segments[start_idx].len() as i32,
+            start_len - 1,
+            start_len,
         )];
         let mut total = 1_usize;
 
@@ -1372,29 +1839,32 @@ impl GfaGraph {
                 keep_doing = false;
                 let mut idx = 0;
                 while idx < expansion.len() {
-                    let Some(&last_idx) = expansion[idx].segments.last() else {
+                    let Some(last) = expansion[idx].segments.back() else {
                         idx += 1;
                         continue;
                     };
-                    if last_idx >= self.segments.len() || self.segments[last_idx].left_fork() {
-                        idx += 1;
-                        continue;
-                    }
-                    let connection_count = self.segments[last_idx].right_connections.len();
-                    for conn_pos in 0..connection_count {
-                        let next_idx = self.segments[last_idx].right_connections[conn_pos];
-                        if next_idx >= self.segments.len() {
+                    let connections = {
+                        let last = last.lock().expect("GFA segment mutex poisoned");
+                        if last.left_fork() {
+                            idx += 1;
                             continue;
                         }
+                        last.right_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .collect::<Vec<_>>()
+                    };
+                    let connection_count = connections.len();
+                    for (conn_pos, next) in connections.into_iter().enumerate() {
                         keep_doing = true;
                         if conn_pos + 1 < connection_count {
                             let mut cloned = expansion[idx].clone();
-                            cloned.segments.push(next_idx);
+                            cloned.segments.push_back(next);
                             expansion.insert(0, cloned);
                             total += 1;
                             idx += 1;
                         } else {
-                            expansion[idx].segments.push(next_idx);
+                            expansion[idx].segments.push_back(next);
                         }
                     }
                     idx += 1;
@@ -1406,30 +1876,34 @@ impl GfaGraph {
                 keep_doing = false;
                 let mut idx = 0;
                 while idx < expansion.len() {
-                    let Some(&first_idx) = expansion[idx].segments.first() else {
+                    let Some(first) = expansion[idx].segments.front() else {
                         idx += 1;
                         continue;
                     };
-                    if first_idx >= self.segments.len() || self.segments[first_idx].right_fork() {
-                        idx += 1;
-                        continue;
-                    }
-                    let connection_count = self.segments[first_idx].left_connections.len();
-                    for conn_pos in 0..connection_count {
-                        let next_idx = self.segments[first_idx].left_connections[conn_pos];
-                        if next_idx >= self.segments.len() {
+                    let connections = {
+                        let first = first.lock().expect("GFA segment mutex poisoned");
+                        if first.right_fork() {
+                            idx += 1;
                             continue;
                         }
+                        first
+                            .left_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .collect::<Vec<_>>()
+                    };
+                    let connection_count = connections.len();
+                    for (conn_pos, next) in connections.into_iter().enumerate() {
                         keep_doing = true;
                         if conn_pos + 1 < connection_count {
                             let mut cloned = expansion[idx].clone();
-                            cloned.segments.insert(0, next_idx);
+                            cloned.segments.push_front(next);
                             cloned.current_seg += 1;
                             expansion.insert(0, cloned);
                             total += 1;
                             idx += 1;
                         } else {
-                            expansion[idx].segments.insert(0, next_idx);
+                            expansion[idx].segments.push_front(next);
                             expansion[idx].current_seg += 1;
                         }
                     }
@@ -1441,42 +1915,45 @@ impl GfaGraph {
         let mut result = Vec::new();
         for mut path in expansion {
             if toright {
-                let Some(&last_idx) = path.segments.last() else {
+                let Some(last) = path.segments.back() else {
                     continue;
                 };
-                if last_idx >= self.segments.len() || !self.segments[last_idx].left_fork() {
+                if !last.lock().expect("GFA segment mutex poisoned").left_fork() {
                     continue;
                 }
                 path.current_pos.pos = 0;
                 path.current_seg = 0;
             } else {
-                let Some(&first_idx) = path.segments.first() else {
+                let Some(first) = path.segments.front() else {
                     continue;
                 };
-                if first_idx >= self.segments.len() || !self.segments[first_idx].right_fork() {
+                if !first
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_fork()
+                {
                     continue;
                 }
                 path.current_seg = path.segments.len() - 1;
                 path.current_pos.pos = path
                     .segments
-                    .last()
-                    .and_then(|idx| self.segments.get(*idx))
-                    .map(|segment| segment.len() as i32 - 1)
+                    .back()
+                    .map(|segment| {
+                        segment.lock().expect("GFA segment mutex poisoned").len() as i32 - 1
+                    })
                     .unwrap_or(-1);
             }
-            path.current_pos.segment = start_idx;
+            path.current_pos.segment = Some(Arc::clone(start));
             path.left = 0;
             path.right = path
                 .segments
-                .last()
-                .and_then(|idx| self.segments.get(*idx))
-                .map(|segment| segment.len() as i32 - 1)
+                .back()
+                .map(|segment| segment.lock().expect("GFA segment mutex poisoned").len() as i32 - 1)
                 .unwrap_or(-1);
             path.len = path
                 .segments
                 .iter()
-                .filter_map(|idx| self.segments.get(*idx))
-                .map(|segment| segment.len() as i32)
+                .map(|segment| segment.lock().expect("GFA segment mutex poisoned").len() as i32)
                 .sum();
             result.push(path);
         }
@@ -1486,25 +1963,21 @@ impl GfaGraph {
     /// Port of `GFAGraph::Expand`.
     pub fn expand(
         &self,
-        start_idx: usize,
+        start: &GfaSegmentRef,
         start_pos: i32,
         to_left: i32,
         to_right: i32,
         maxp: usize,
         repeat_check: bool,
     ) -> Vec<GfaPath> {
-        if start_idx >= self.segments.len() {
-            return Vec::new();
-        }
-
-        let start_len = self.segments[start_idx].len() as i32;
+        let start_len = start.lock().expect("GFA segment mutex poisoned").len() as i32;
         let mut expansion = vec![GfaPath::new(
-            vec![start_idx],
+            VecDeque::from([Arc::clone(start)]),
             (start_pos - to_left).max(0),
             (start_pos + to_right).min(start_len - 1),
             0,
         )];
-        expansion[0].current_pos = GfaPosition::new(start_idx, start_pos);
+        expansion[0].current_pos = GfaPosition::new(Arc::clone(start), start_pos);
         expansion[0].current_seg = 0;
         let mut total = 1_usize;
 
@@ -1515,48 +1988,48 @@ impl GfaGraph {
             let mut idx = 0;
             while idx < expansion.len() {
                 if expansion[idx].len < to_right {
-                    let Some(&last_idx) = expansion[idx].segments.last() else {
+                    let Some(last) = expansion[idx].segments.back() else {
                         idx += 1;
                         continue;
                     };
-                    if last_idx >= self.segments.len() {
-                        idx += 1;
-                        continue;
-                    }
-                    if repeat_check
-                        && self.segments[last_idx].cyclical
-                        && self.segments[last_idx].right_fork()
-                    {
-                        idx += 1;
-                        continue;
-                    }
-                    let connection_count = self.segments[last_idx].right_connections.len();
-                    for conn_pos in 0..connection_count {
-                        let next_idx = self.segments[last_idx].right_connections[conn_pos];
-                        if next_idx >= self.segments.len() {
+                    let connections = {
+                        let last = last.lock().expect("GFA segment mutex poisoned");
+                        if repeat_check && last.cyclical && last.right_fork() {
+                            idx += 1;
                             continue;
                         }
+                        last.right_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .collect::<Vec<_>>()
+                    };
+                    let connection_count = connections.len();
+                    for (conn_pos, next) in connections.into_iter().enumerate() {
                         if repeat_check
-                            && self.segments[next_idx].cyclical
-                            && expansion[idx].segments.contains(&next_idx)
+                            && next.lock().expect("GFA segment mutex poisoned").cyclical
+                            && expansion[idx]
+                                .segments
+                                .iter()
+                                .any(|segment| Arc::ptr_eq(segment, &next))
                         {
                             continue;
                         }
+                        let next_len =
+                            next.lock().expect("GFA segment mutex poisoned").len() as i32;
 
                         keep_doing = true;
                         if conn_pos + 1 < connection_count {
                             let mut cloned = expansion[idx].clone();
-                            cloned.segments.push(next_idx);
-                            cloned.right = (to_right - cloned.len - 1)
-                                .min(self.segments[next_idx].len() as i32 - 1);
+                            cloned.segments.push_back(next);
+                            cloned.right = (to_right - cloned.len - 1).min(next_len - 1);
                             cloned.len += cloned.right + 1;
                             expansion.insert(0, cloned);
                             total += 1;
                             idx += 1;
                         } else {
-                            expansion[idx].segments.push(next_idx);
-                            expansion[idx].right = (to_right - expansion[idx].len - 1)
-                                .min(self.segments[next_idx].len() as i32 - 1);
+                            expansion[idx].segments.push_back(next);
+                            expansion[idx].right =
+                                (to_right - expansion[idx].len - 1).min(next_len - 1);
                             expansion[idx].len += expansion[idx].right + 1;
                         }
                     }
@@ -1576,54 +2049,52 @@ impl GfaGraph {
             let mut idx = 0;
             while idx < expansion.len() {
                 if expansion[idx].len < to_left {
-                    let Some(&first_idx) = expansion[idx].segments.first() else {
+                    let Some(first) = expansion[idx].segments.front() else {
                         idx += 1;
                         continue;
                     };
-                    if first_idx >= self.segments.len() {
-                        idx += 1;
-                        continue;
-                    }
-                    if repeat_check
-                        && self.segments[first_idx].cyclical
-                        && self.segments[first_idx].left_fork()
-                    {
-                        idx += 1;
-                        continue;
-                    }
-                    let connection_count = self.segments[first_idx].left_connections.len();
-                    for conn_pos in 0..connection_count {
-                        let next_idx = self.segments[first_idx].left_connections[conn_pos];
-                        if next_idx >= self.segments.len() {
+                    let connections = {
+                        let first = first.lock().expect("GFA segment mutex poisoned");
+                        if repeat_check && first.cyclical && first.left_fork() {
+                            idx += 1;
                             continue;
                         }
+                        first
+                            .left_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .collect::<Vec<_>>()
+                    };
+                    let connection_count = connections.len();
+                    for (conn_pos, next) in connections.into_iter().enumerate() {
                         if repeat_check
-                            && self.segments[next_idx].cyclical
-                            && expansion[idx].segments.contains(&next_idx)
+                            && next.lock().expect("GFA segment mutex poisoned").cyclical
+                            && expansion[idx]
+                                .segments
+                                .iter()
+                                .any(|segment| Arc::ptr_eq(segment, &next))
                         {
                             continue;
                         }
+                        let next_len =
+                            next.lock().expect("GFA segment mutex poisoned").len() as i32;
 
                         keep_doing = true;
                         if conn_pos + 1 < connection_count {
                             let mut cloned = expansion[idx].clone();
-                            cloned.segments.insert(0, next_idx);
+                            cloned.segments.push_front(next);
                             cloned.current_seg += 1;
-                            cloned.left = (self.segments[next_idx].len() as i32
-                                - (to_left - cloned.len))
-                                .max(0);
-                            cloned.len += self.segments[next_idx].len() as i32 - cloned.left;
+                            cloned.left = (next_len - (to_left - cloned.len)).max(0);
+                            cloned.len += next_len - cloned.left;
                             expansion.insert(0, cloned);
                             total += 1;
                             idx += 1;
                         } else {
-                            expansion[idx].segments.insert(0, next_idx);
+                            expansion[idx].segments.push_front(next);
                             expansion[idx].current_seg += 1;
-                            expansion[idx].left = (self.segments[next_idx].len() as i32
-                                - (to_left - expansion[idx].len))
-                                .max(0);
-                            expansion[idx].len +=
-                                self.segments[next_idx].len() as i32 - expansion[idx].left;
+                            expansion[idx].left =
+                                (next_len - (to_left - expansion[idx].len)).max(0);
+                            expansion[idx].len += next_len - expansion[idx].left;
                         }
                     }
                 }
@@ -1670,6 +2141,7 @@ impl GfaGraph {
         let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(self.kmer_len));
         let mut core_nodes: KmerNHashMap<N, ()> = KmerNHashMap::default();
         for segment in &self.segments {
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
             for kmers in segment.left_kmers.iter().chain(segment.right_kmers.iter()) {
                 for kmer in kmers {
                     if let Some(kmer) = kmer.to_kmer_n::<N>() {
@@ -1679,19 +2151,25 @@ impl GfaGraph {
             }
         }
 
-        let mut right_extension_nodes: KmerNHashMap<N, (usize, usize)> = KmerNHashMap::default();
-        let mut left_extension_nodes: KmerNHashMap<N, (usize, usize)> = KmerNHashMap::default();
-        let mut right_connections: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        let mut left_connections: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut right_extension_nodes: KmerNHashMap<N, (GfaSegmentRef, usize)> =
+            KmerNHashMap::default();
+        let mut left_extension_nodes: KmerNHashMap<N, (GfaSegmentRef, usize)> =
+            KmerNHashMap::default();
+        let mut right_connections: HashMap<usize, (GfaSegmentRef, Vec<(GfaSegmentRef, usize)>)> =
+            HashMap::new();
+        let mut left_connections: HashMap<usize, (GfaSegmentRef, Vec<(GfaSegmentRef, usize)>)> =
+            HashMap::new();
 
-        let initial_len = self.segments.len();
-        for seg_idx in 0..initial_len {
-            if seg_idx >= self.segments.len() {
-                continue;
-            }
-            if self.segments[seg_idx].right_connections.is_empty() {
+        let initial_segments = self.segments.iter().cloned().collect::<Vec<_>>();
+        for segment in initial_segments {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .is_empty()
+            {
                 self.extend_right_to_first_fork(
-                    seg_idx,
+                    &segment,
                     graph,
                     &max_kmer,
                     fraction,
@@ -1703,9 +2181,14 @@ impl GfaGraph {
                     &mut right_connections,
                 );
             }
-            if seg_idx < self.segments.len() && self.segments[seg_idx].left_connections.is_empty() {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .is_empty()
+            {
                 self.extend_left_to_first_fork(
-                    seg_idx,
+                    &segment,
                     graph,
                     &max_kmer,
                     fraction,
@@ -1723,42 +2206,40 @@ impl GfaGraph {
             return;
         }
 
-        for (existing_idx, mut inlets) in right_connections {
+        for (_, (existing, mut inlets)) in right_connections {
             inlets.sort_by(|a, b| b.1.cmp(&a.1));
             let mut idx = 0;
             while idx < inlets.len() {
                 let pos = inlets[idx].1;
-                let suffix_idx = if existing_idx < self.segments.len()
-                    && pos + 1 < self.segments[existing_idx].len()
+                let suffix = if pos + 1 < existing.lock().expect("GFA segment mutex poisoned").len()
                 {
-                    self.split_right_suffix_push(existing_idx, pos + 1)
-                        .unwrap_or(existing_idx)
+                    self.split_right_suffix_push(&existing, pos + 1)
+                        .unwrap_or_else(|| Arc::clone(&existing))
                 } else {
-                    existing_idx
+                    Arc::clone(&existing)
                 };
                 while idx < inlets.len() && inlets[idx].1 == pos {
-                    self.link_segments(inlets[idx].0, suffix_idx);
+                    Self::link_segments(&inlets[idx].0, &suffix);
                     idx += 1;
                 }
             }
         }
 
-        for (existing_idx, mut inlets) in left_connections {
+        for (_, (existing, mut inlets)) in left_connections {
             inlets.sort_by(|a, b| b.1.cmp(&a.1));
             let mut idx = 0;
             while idx < inlets.len() {
                 let rpos = inlets[idx].1;
-                let prefix_idx = if existing_idx < self.segments.len()
-                    && rpos + 1 < self.segments[existing_idx].len()
-                {
-                    let pos = self.segments[existing_idx].len() - rpos - 1;
-                    self.split_left_prefix_push(existing_idx, pos)
-                        .unwrap_or(existing_idx)
+                let existing_len = existing.lock().expect("GFA segment mutex poisoned").len();
+                let prefix = if rpos + 1 < existing_len {
+                    let pos = existing_len - rpos - 1;
+                    self.split_left_prefix_push(&existing, pos)
+                        .unwrap_or_else(|| Arc::clone(&existing))
                 } else {
-                    existing_idx
+                    Arc::clone(&existing)
                 };
                 while idx < inlets.len() && inlets[idx].1 == rpos {
-                    self.link_segments(prefix_idx, inlets[idx].0);
+                    Self::link_segments(&prefix, &inlets[idx].0);
                     idx += 1;
                 }
             }
@@ -1768,41 +2249,41 @@ impl GfaGraph {
 
     /// Port of `GFAGraph::RemoveRedundantPaths`.
     pub fn remove_redundant_paths(&mut self, maxp: usize) {
-        for start_idx in 0..self.segments.len() {
-            if self.segments[start_idx].left_connections.is_empty() {
-                let direct_paths = self.expand_to_fork(start_idx, true, maxp);
+        let starts = self.segments.iter().cloned().collect::<Vec<_>>();
+        for start in starts {
+            if start
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .is_empty()
+            {
+                let direct_paths = self.expand_to_fork(&start, true, maxp);
                 for dpath in direct_paths {
                     let dnum = dpath.segments.len();
                     if dnum < 2 {
                         continue;
                     }
                     let len = dpath.length();
-                    let Some(&back_idx) = dpath.segments.last() else {
+                    let Some(back) = dpath.segments.back() else {
                         continue;
                     };
-                    if back_idx >= self.segments.len() {
-                        continue;
-                    }
-                    let reverse_paths = self.expand(
-                        back_idx,
-                        self.segments[back_idx].len() as i32 - 1,
-                        len - 1,
-                        0,
-                        maxp,
-                        false,
-                    );
+                    let back_pos =
+                        back.lock().expect("GFA segment mutex poisoned").len() as i32 - 1;
+                    let reverse_paths = self.expand(back, back_pos, len - 1, 0, maxp, false);
                     for rpath in reverse_paths {
                         let rnum = rpath.segments.len();
                         if len != rpath.length()
                             || rnum < 2
-                            || rpath.segments[rnum - 2] == dpath.segments[dnum - 2]
+                            || Arc::ptr_eq(&rpath.segments[rnum - 2], &dpath.segments[dnum - 2])
                         {
                             continue;
                         }
                         if dpath.sequence(self) == rpath.sequence(self) {
                             for i in (0..=(dnum - 2)).rev() {
-                                self.unlink_segments(dpath.segments[i], dpath.segments[i + 1]);
-                                if !self.segments[dpath.segments[i]]
+                                Self::unlink_segments(&dpath.segments[i], &dpath.segments[i + 1]);
+                                if !dpath.segments[i]
+                                    .lock()
+                                    .expect("GFA segment mutex poisoned")
                                     .right_connections
                                     .is_empty()
                                 {
@@ -1814,31 +2295,38 @@ impl GfaGraph {
                 }
             }
 
-            if self.segments[start_idx].right_connections.is_empty() {
-                let direct_paths = self.expand_to_fork(start_idx, false, maxp);
+            if start
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .is_empty()
+            {
+                let direct_paths = self.expand_to_fork(&start, false, maxp);
                 for dpath in direct_paths {
                     if dpath.segments.len() < 2 {
                         continue;
                     }
                     let len = dpath.length();
-                    let Some(&front_idx) = dpath.segments.first() else {
+                    let Some(front) = dpath.segments.front() else {
                         continue;
                     };
-                    if front_idx >= self.segments.len() {
-                        continue;
-                    }
-                    let reverse_paths = self.expand(front_idx, 0, 0, len - 1, maxp, false);
+                    let reverse_paths = self.expand(front, 0, 0, len - 1, maxp, false);
                     for rpath in reverse_paths {
                         if len != rpath.length()
                             || rpath.segments.len() < 2
-                            || rpath.segments[1] == dpath.segments[1]
+                            || Arc::ptr_eq(&rpath.segments[1], &dpath.segments[1])
                         {
                             continue;
                         }
                         if dpath.sequence(self) == rpath.sequence(self) {
                             for i in 1..dpath.segments.len() {
-                                self.unlink_segments(dpath.segments[i - 1], dpath.segments[i]);
-                                if !self.segments[dpath.segments[i]].left_connections.is_empty() {
+                                Self::unlink_segments(&dpath.segments[i - 1], &dpath.segments[i]);
+                                if !dpath.segments[i]
+                                    .lock()
+                                    .expect("GFA segment mutex poisoned")
+                                    .left_connections
+                                    .is_empty()
+                                {
                                     break;
                                 }
                             }
@@ -1858,40 +2346,47 @@ impl GfaGraph {
         }
         let first_len = path
             .segments
-            .first()
-            .and_then(|idx| self.segments.get(*idx))
-            .map(|segment| segment.len() as i32 - path.left)
+            .front()
+            .map(|segment| {
+                segment.lock().expect("GFA segment mutex poisoned").len() as i32 - path.left
+            })
             .unwrap_or(0);
         let mut len = first_len + path.right + 1;
-        for idx in path.segments.iter().skip(1).take(path.segments.len() - 2) {
-            len += self
-                .segments
-                .get(*idx)
-                .map(|segment| segment.len() as i32)
-                .unwrap_or(0);
+        for segment in path.segments.iter().skip(1).take(path.segments.len() - 2) {
+            len += segment.lock().expect("GFA segment mutex poisoned").len() as i32;
         }
         len
     }
 
-    fn best_right_connection(&self, idx: usize) -> Option<usize> {
-        let connections = self.segments.get(idx)?.right_connections.clone();
+    fn best_right_connection(&self, segment: &GfaSegmentRef) -> Option<GfaSegmentRef> {
+        let connections = segment
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
         connections
             .into_iter()
-            .filter(|idx| *idx < self.segments.len())
-            .max_by(|&left_idx, &right_idx| self.compare_right_candidates(left_idx, right_idx))
+            .max_by(|left, right| Self::compare_right_candidates(left, right))
     }
 
-    fn best_left_connection(&self, idx: usize) -> Option<usize> {
-        let connections = self.segments.get(idx)?.left_connections.clone();
+    fn best_left_connection(&self, segment: &GfaSegmentRef) -> Option<GfaSegmentRef> {
+        let connections = segment
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
         connections
             .into_iter()
-            .filter(|idx| *idx < self.segments.len())
-            .max_by(|&left_idx, &right_idx| self.compare_left_candidates(left_idx, right_idx))
+            .max_by(|left, right| Self::compare_left_candidates(left, right))
     }
 
-    fn compare_right_candidates(&self, left_idx: usize, right_idx: usize) -> Ordering {
-        let left = &self.segments[left_idx];
-        let right = &self.segments[right_idx];
+    fn compare_right_candidates(left: &GfaSegmentRef, right: &GfaSegmentRef) -> Ordering {
+        let left = left.lock().expect("GFA segment mutex poisoned");
+        let right = right.lock().expect("GFA segment mutex poisoned");
         (left.right_kmer_count + left.kmer_count)
             .cmp(&(right.right_kmer_count + right.kmer_count))
             .then_with(|| {
@@ -1900,21 +2395,15 @@ impl GfaGraph {
             .then_with(|| right.seq.cmp(&left.seq))
     }
 
-    fn compare_left_candidates(&self, left_idx: usize, right_idx: usize) -> Ordering {
-        let left = &self.segments[left_idx];
-        let right = &self.segments[right_idx];
+    fn compare_left_candidates(left: &GfaSegmentRef, right: &GfaSegmentRef) -> Ordering {
+        let left = left.lock().expect("GFA segment mutex poisoned");
+        let right = right.lock().expect("GFA segment mutex poisoned");
         (left.left_kmer_count + left.kmer_count)
             .cmp(&(right.left_kmer_count + right.kmer_count))
             .then_with(|| {
                 (left.left_len + left.len() as i32).cmp(&(right.left_len + right.len() as i32))
             })
             .then_with(|| right.seq.cmp(&left.seq))
-    }
-
-    fn prepend_unique(connections: &mut Vec<usize>, idx: usize) {
-        if !connections.contains(&idx) {
-            connections.insert(0, idx);
-        }
     }
 
     fn format_gfa_coverage(value: f64) -> String {
@@ -1931,70 +2420,8 @@ impl GfaGraph {
         formatted
     }
 
-    fn sequence_for_segments(&self, path: &[usize]) -> String {
-        let mut sequence = String::new();
-        for &idx in path {
-            if let Some(segment) = self.segments.get(idx) {
-                sequence.push_str(&segment.sequence_string());
-            }
-        }
-        sequence
-    }
-
-    fn variant_path_scores(&self, max_stack: usize) -> Vec<BTreeSet<(usize, i32)>> {
-        let mut seg_scores = vec![BTreeSet::new(); self.segments.len()];
-        let mut current_segs = Vec::new();
-        for (idx, segment) in self.segments.iter().enumerate() {
-            if segment.right_connections.is_empty() {
-                current_segs.push(idx);
-                seg_scores[idx].insert((segment.kmer_count, segment.len() as i32));
-            }
-        }
-
-        while !current_segs.is_empty() {
-            let mut next_step_segs = Vec::new();
-            while let Some(right_idx) = current_segs.pop() {
-                if right_idx >= self.segments.len() {
-                    continue;
-                }
-                let right_scores = seg_scores[right_idx].clone();
-                for &left_idx in &self.segments[right_idx].left_connections {
-                    if left_idx >= self.segments.len() {
-                        continue;
-                    }
-                    let old_size = seg_scores[left_idx].len();
-                    let old_min = seg_scores[left_idx].iter().next().copied();
-                    for score in &right_scores {
-                        seg_scores[left_idx].insert((
-                            score.0 + self.segments[left_idx].kmer_count,
-                            score.1 + self.segments[left_idx].len() as i32,
-                        ));
-                    }
-                    while seg_scores[left_idx].len() > max_stack {
-                        let Some(first) = seg_scores[left_idx].iter().next().copied() else {
-                            break;
-                        };
-                        seg_scores[left_idx].remove(&first);
-                    }
-                    if seg_scores[left_idx].len() > old_size
-                        || old_min.is_some_and(|min_score| {
-                            seg_scores[left_idx]
-                                .iter()
-                                .next()
-                                .is_some_and(|new_min| *new_min > min_score)
-                        })
-                    {
-                        next_step_segs.push(left_idx);
-                    }
-                }
-            }
-            current_segs = next_step_segs;
-        }
-        seg_scores
-    }
-
-    fn selected_segment_score(&self, idx: usize) -> (usize, i32) {
-        let segment = &self.segments[idx];
+    fn selected_segment_score(segment: &GfaSegmentRef) -> (usize, i32) {
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
         (
             segment.left_kmer_count + segment.kmer_count + segment.right_kmer_count,
             segment.left_len + segment.len() as i32 + segment.right_len,
@@ -2007,37 +2434,95 @@ impl GfaGraph {
         }
     }
 
-    pub fn remove_links_to_segment(&mut self, removed_idx: usize) {
-        for seg in &mut self.segments {
-            seg.left_connections.retain(|&idx| idx != removed_idx);
-            seg.right_connections.retain(|&idx| idx != removed_idx);
+    pub fn remove_links_to_segment(segment: &GfaSegmentRef) {
+        let (left_connections, right_connections) = {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            (
+                segment_guard
+                    .left_connections
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                segment_guard
+                    .right_connections
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for left in &left_connections {
+            if let Some(left) = left.upgrade() {
+                let mut left_guard = left.lock().expect("GFA segment mutex poisoned");
+                let old_right = std::mem::take(&mut left_guard.right_connections);
+                for connection in old_right {
+                    if connection
+                        .upgrade()
+                        .is_some_and(|connection| !Arc::ptr_eq(&connection, segment))
+                    {
+                        left_guard.right_connections.push_back(connection);
+                    }
+                }
+            }
+        }
+        for right in &right_connections {
+            if let Some(right) = right.upgrade() {
+                let mut right_guard = right.lock().expect("GFA segment mutex poisoned");
+                let old_left = std::mem::take(&mut right_guard.left_connections);
+                for connection in old_left {
+                    if connection
+                        .upgrade()
+                        .is_some_and(|connection| !Arc::ptr_eq(&connection, segment))
+                    {
+                        right_guard.left_connections.push_back(connection);
+                    }
+                }
+            }
         }
     }
 
     pub fn check_connections(&self) -> bool {
-        for (idx, segment) in self.segments.iter().enumerate() {
-            for &right_idx in &segment.right_connections {
-                let Some(right) = self.segments.get(right_idx) else {
+        for segment in &self.segments {
+            let (left_connections, right_connections) = {
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                (
+                    segment_guard
+                        .left_connections
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    segment_guard
+                        .right_connections
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            };
+            for right in &right_connections {
+                let Some(right) = right.upgrade() else {
                     return false;
                 };
-                if right
+                let right_guard = right.lock().expect("GFA segment mutex poisoned");
+                if right_guard
                     .left_connections
                     .iter()
-                    .filter(|&&left| left == idx)
+                    .filter_map(Weak::upgrade)
+                    .filter(|left| Arc::ptr_eq(left, segment))
                     .count()
                     != 1
                 {
                     return false;
                 }
             }
-            for &left_idx in &segment.left_connections {
-                let Some(left) = self.segments.get(left_idx) else {
+            for left in &left_connections {
+                let Some(left) = left.upgrade() else {
                     return false;
                 };
-                if left
+                let left_guard = left.lock().expect("GFA segment mutex poisoned");
+                if left_guard
                     .right_connections
                     .iter()
-                    .filter(|&&right| right == idx)
+                    .filter_map(Weak::upgrade)
+                    .filter(|right| Arc::ptr_eq(right, segment))
                     .count()
                     != 1
                 {
@@ -2049,163 +2534,174 @@ impl GfaGraph {
         true
     }
 
-    pub fn link_segments(&mut self, left_idx: usize, right_idx: usize) {
-        if left_idx >= self.segments.len() || right_idx >= self.segments.len() {
+    pub fn link_segments(left: &GfaSegmentRef, right: &GfaSegmentRef) {
+        let already_linked = left
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|connection| Arc::ptr_eq(&connection, right));
+        if already_linked {
             return;
         }
-        if !self.segments[left_idx]
+        left.lock()
+            .expect("GFA segment mutex poisoned")
             .right_connections
-            .contains(&right_idx)
-        {
-            self.segments[left_idx]
-                .right_connections
-                .insert(0, right_idx);
-            self.segments[right_idx]
-                .left_connections
-                .insert(0, left_idx);
-        }
-    }
-
-    pub fn unlink_segments(&mut self, left_idx: usize, right_idx: usize) {
-        if left_idx >= self.segments.len() || right_idx >= self.segments.len() {
-            return;
-        }
-        self.segments[left_idx]
-            .right_connections
-            .retain(|&idx| idx != right_idx);
-        self.segments[right_idx]
+            .push_front(Arc::downgrade(right));
+        right
+            .lock()
+            .expect("GFA segment mutex poisoned")
             .left_connections
-            .retain(|&idx| idx != left_idx);
+            .push_front(Arc::downgrade(left));
     }
 
-    pub fn transfer_right_links(&mut self, from_idx: usize, to_idx: usize) {
-        if from_idx >= self.segments.len() || to_idx >= self.segments.len() {
-            return;
-        }
-        let right_connections = std::mem::take(&mut self.segments[from_idx].right_connections);
-        for right_idx in right_connections {
-            if right_idx >= self.segments.len() {
-                continue;
+    pub fn unlink_segments(left: &GfaSegmentRef, right: &GfaSegmentRef) {
+        let mut left_guard = left.lock().expect("GFA segment mutex poisoned");
+        let old_right = std::mem::take(&mut left_guard.right_connections);
+        for connection in old_right {
+            if connection
+                .upgrade()
+                .is_some_and(|connection| !Arc::ptr_eq(&connection, right))
+            {
+                left_guard.right_connections.push_back(connection);
             }
-            self.segments[right_idx]
-                .left_connections
-                .retain(|&idx| idx != from_idx);
-            self.link_segments(to_idx, right_idx);
         }
-    }
+        drop(left_guard);
 
-    pub fn transfer_left_links(&mut self, from_idx: usize, to_idx: usize) {
-        if from_idx >= self.segments.len() || to_idx >= self.segments.len() {
-            return;
-        }
-        let left_connections = std::mem::take(&mut self.segments[from_idx].left_connections);
-        for left_idx in left_connections {
-            if left_idx >= self.segments.len() {
-                continue;
+        let mut right_guard = right.lock().expect("GFA segment mutex poisoned");
+        let old_left = std::mem::take(&mut right_guard.left_connections);
+        for connection in old_left {
+            if connection
+                .upgrade()
+                .is_some_and(|connection| !Arc::ptr_eq(&connection, left))
+            {
+                right_guard.left_connections.push_back(connection);
             }
-            self.segments[left_idx]
-                .right_connections
-                .retain(|&idx| idx != from_idx);
-            self.link_segments(left_idx, to_idx);
         }
     }
 
-    pub fn remove_segment(&mut self, idx: usize) -> Option<GfaSegment> {
-        if idx >= self.segments.len() {
-            return None;
+    pub fn transfer_right_links(from: &GfaSegmentRef, to: &GfaSegmentRef) {
+        let right_connections = std::mem::take(
+            &mut from
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections,
+        );
+        for right in right_connections {
+            let Some(right) = right.upgrade() else {
+                continue;
+            };
+            let mut right_guard = right.lock().expect("GFA segment mutex poisoned");
+            let old_left = std::mem::take(&mut right_guard.left_connections);
+            for connection in old_left {
+                if connection
+                    .upgrade()
+                    .is_some_and(|connection| !Arc::ptr_eq(&connection, from))
+                {
+                    right_guard.left_connections.push_back(connection);
+                }
+            }
+            drop(right_guard);
+            Self::link_segments(to, &right);
         }
-        let removed = self.segments[idx].clone();
-        self.remove_segments(&BTreeSet::from([idx]));
-        Some(removed)
     }
 
-    fn remove_segment_in_place(&mut self, idx: usize) {
-        if idx < self.segments.len() {
-            self.remove_segments(&BTreeSet::from([idx]));
+    pub fn transfer_left_links(from: &GfaSegmentRef, to: &GfaSegmentRef) {
+        let left_connections = std::mem::take(
+            &mut from
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections,
+        );
+        for left in left_connections {
+            let Some(left) = left.upgrade() else {
+                continue;
+            };
+            let mut left_guard = left.lock().expect("GFA segment mutex poisoned");
+            let old_right = std::mem::take(&mut left_guard.right_connections);
+            for connection in old_right {
+                if connection
+                    .upgrade()
+                    .is_some_and(|connection| !Arc::ptr_eq(&connection, from))
+                {
+                    left_guard.right_connections.push_back(connection);
+                }
+            }
+            drop(left_guard);
+            Self::link_segments(&left, to);
         }
     }
 
-    pub fn push_segment_back(&mut self, mut segment: GfaSegment) -> usize {
+    pub fn remove_segment(&mut self, segment: &GfaSegmentRef) {
+        Self::remove_links_to_segment(segment);
+        self.size = self.size.saturating_sub(1);
+        let old_segments = std::mem::take(&mut self.segments);
+        for current in old_segments {
+            if !Arc::ptr_eq(&current, segment) {
+                self.segments.push_back(current);
+            }
+        }
+    }
+
+    pub fn push_segment_back(&mut self, mut segment: GfaSegment) -> GfaSegmentRef {
+        self.size += 1;
         self.max_num += 1;
         segment.num = self.max_num;
-        self.segments.push(segment);
-        self.segments.len() - 1
+        let segment = Arc::new(Mutex::new(segment));
+        self.segments.push_back(Arc::clone(&segment));
+        segment
     }
 
-    pub fn push_segment_front(&mut self, mut segment: GfaSegment) -> usize {
+    pub fn push_segment_front(&mut self, mut segment: GfaSegment) -> GfaSegmentRef {
+        self.size += 1;
         self.max_num += 1;
         segment.num = self.max_num;
-        Self::shift_segment_indices_right(&mut segment.left_connections);
-        Self::shift_segment_indices_right(&mut segment.right_connections);
-        if let Some(copy_of) = &mut segment.copy_of {
-            *copy_of += 1;
-        }
-
-        for existing in &mut self.segments {
-            Self::shift_segment_indices_right(&mut existing.left_connections);
-            Self::shift_segment_indices_right(&mut existing.right_connections);
-            if let Some(copy_of) = &mut existing.copy_of {
-                *copy_of += 1;
-            }
-        }
-        self.segments.insert(0, segment);
-        0
-    }
-
-    fn shift_segment_indices_right(indices: &mut [usize]) {
-        for idx in indices {
-            *idx += 1;
-        }
-    }
-
-    fn shift_segment_index_set_right(indices: &mut BTreeSet<usize>) {
-        *indices = indices.iter().map(|idx| idx + 1).collect();
-    }
-
-    fn push_segment_front_tracking(
-        &mut self,
-        segment: GfaSegment,
-        remove: &mut BTreeSet<usize>,
-        tracked_indices: &mut [&mut usize],
-    ) -> usize {
-        Self::shift_segment_index_set_right(remove);
-        for idx in tracked_indices {
-            **idx += 1;
-        }
-        self.push_segment_front(segment)
+        let segment = Arc::new(Mutex::new(segment));
+        self.segments.push_front(Arc::clone(&segment));
+        segment
     }
 
     /// Port of `GFAGraph::CutToChunks`.
     pub fn cut_to_chunks(&mut self) {
-        for segment in &mut self.segments {
-            segment.ensure_forks_len();
+        for segment in &self.segments {
+            segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .ensure_forks_len();
         }
 
-        for idx in 0..self.segments.len() {
-            if self.segments[idx]
+        for segment in &self.segments {
+            let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if segment_guard
                 .forks
                 .last()
                 .is_some_and(|fork| fork & GFA_RIGHT_FORK != 0)
             {
-                let right_connections = self.segments[idx].right_connections.clone();
+                let right_connections = segment_guard.right_connections.clone();
+                drop(segment_guard);
                 for right in right_connections {
-                    if let Some(segment) = self.segments.get_mut(right) {
+                    if let Some(segment) = right.upgrade() {
+                        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
                         segment.ensure_forks_len();
                         if let Some(first) = segment.forks.first_mut() {
                             *first |= GFA_RIGHT_BRANCH;
                         }
                     }
                 }
+                segment_guard = segment.lock().expect("GFA segment mutex poisoned");
             }
 
-            if self.segments[idx]
+            if segment_guard
                 .forks
                 .first()
                 .is_some_and(|fork| fork & GFA_LEFT_FORK != 0)
             {
-                let left_connections = self.segments[idx].left_connections.clone();
+                let left_connections = segment_guard.left_connections.clone();
+                drop(segment_guard);
                 for left in left_connections {
-                    if let Some(segment) = self.segments.get_mut(left) {
+                    if let Some(segment) = left.upgrade() {
+                        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
                         segment.ensure_forks_len();
                         if let Some(last) = segment.forks.last_mut() {
                             *last |= GFA_LEFT_BRANCH;
@@ -2215,57 +2711,62 @@ impl GfaGraph {
             }
         }
 
-        let mut idx = 0;
-        while idx < self.segments.len() {
-            self.segments[idx].ensure_forks_len();
+        let initial_segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in initial_segments {
+            segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .ensure_forks_len();
             let mut pos = 0;
-            while pos < self.segments[idx].len() {
-                if pos > 0 && (self.segments[idx].forks[pos] & GFA_LEFT_FORK) != 0 {
-                    idx = self.split_prefix_to_front(idx, pos, GFA_LEFT_BRANCH, GFA_NO_FORK);
+            while pos < segment.lock().expect("GFA segment mutex poisoned").len() {
+                let (len, fork) = {
+                    let segment = segment.lock().expect("GFA segment mutex poisoned");
+                    (segment.len(), segment.forks[pos])
+                };
+                if pos > 0 && (fork & GFA_LEFT_FORK) != 0 {
+                    self.split_prefix_to_front(&segment, pos, GFA_LEFT_BRANCH, GFA_NO_FORK);
                     pos = 0;
                     continue;
                 }
-                if pos + 1 < self.segments[idx].len()
-                    && (self.segments[idx].forks[pos] & GFA_RIGHT_FORK) != 0
-                {
-                    idx = self.split_prefix_to_front(idx, pos + 1, GFA_NO_FORK, GFA_RIGHT_BRANCH);
+                if pos + 1 < len && (fork & GFA_RIGHT_FORK) != 0 {
+                    self.split_prefix_to_front(&segment, pos + 1, GFA_NO_FORK, GFA_RIGHT_BRANCH);
                     pos = 0;
                     continue;
                 }
                 pos += 1;
             }
-            idx += 1;
         }
     }
 
     fn split_prefix_to_front(
         &mut self,
-        idx: usize,
+        segment: &GfaSegmentRef,
         len: usize,
         prefix_last_flag: i32,
         remaining_first_flag: i32,
-    ) -> usize {
-        if idx >= self.segments.len() || len == 0 || len >= self.segments[idx].len() {
-            return idx;
+    ) {
+        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if len == 0 || len >= segment_guard.len() {
+            return;
         }
-        self.segments[idx].ensure_kmer_evidence_len();
-        let prefix_seq: Vec<char> = self.segments[idx].seq.drain(0..len).collect();
-        let mut prefix_forks: Vec<i32> = self.segments[idx].forks.drain(0..len).collect();
+        segment_guard.ensure_kmer_evidence_len();
+        let prefix_seq: Vec<char> = segment_guard.seq.drain(0..len).collect();
+        let mut prefix_forks: Vec<i32> = segment_guard.forks.drain(0..len).collect();
         if prefix_last_flag != GFA_NO_FORK {
             if let Some(last) = prefix_forks.last_mut() {
                 *last |= prefix_last_flag;
             }
         }
 
-        let group = self.segments[idx].group;
-        let cyclical = self.segments[idx].cyclical;
-        let frame = self.segments[idx].frame;
+        let group = segment_guard.group;
+        let cyclical = segment_guard.cyclical;
+        let frame = segment_guard.frame;
         let prefix_left_kmers: Vec<Vec<GfaKmerEvidence>> =
-            self.segments[idx].left_kmers.drain(0..len).collect();
+            segment_guard.left_kmers.drain(0..len).collect();
         let prefix_right_kmers: Vec<Vec<GfaKmerEvidence>> =
-            self.segments[idx].right_kmers.drain(0..len).collect();
+            segment_guard.right_kmers.drain(0..len).collect();
         if remaining_first_flag != GFA_NO_FORK {
-            if let Some(first) = self.segments[idx].forks.first_mut() {
+            if let Some(first) = segment_guard.forks.first_mut() {
                 *first |= remaining_first_flag;
             }
         }
@@ -2278,45 +2779,44 @@ impl GfaGraph {
         prefix.cyclical = cyclical;
         if frame >= 0 {
             prefix.frame = frame;
-            self.segments[idx].frame = (frame + len as i32) % 3;
+            segment_guard.frame = (frame + len as i32) % 3;
         }
+        drop(segment_guard);
 
-        self.push_segment_front(prefix);
-        let original_idx = idx + 1;
-        self.transfer_left_links(original_idx, 0);
-        self.link_segments(0, original_idx);
-        original_idx
+        let prefix = self.push_segment_front(prefix);
+        Self::transfer_left_links(segment, &prefix);
+        Self::link_segments(&prefix, segment);
     }
 
-    /// Port of `GFAGraph::CalculateChainLength` for the simplified
-    /// vector-backed GFA representation.
+    /// Port of `GFAGraph::CalculateChainLength`.
     pub fn calculate_chain_length(&mut self) {
         let mut left_frontier = Vec::new();
         let mut right_frontier = Vec::new();
-        for (idx, segment) in self.segments.iter_mut().enumerate() {
-            if segment.left_connections.is_empty() {
-                left_frontier.push(idx);
+        for segment in &self.segments {
+            let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if segment_guard.left_connections.is_empty() {
+                left_frontier.push(Arc::clone(segment));
             }
-            if segment.right_connections.is_empty() {
-                right_frontier.push(idx);
+            if segment_guard.right_connections.is_empty() {
+                right_frontier.push(Arc::clone(segment));
             }
-            segment.left_len = 0;
-            segment.right_len = 0;
+            segment_guard.left_len = 0;
+            segment_guard.right_len = 0;
         }
 
         while !left_frontier.is_empty() {
             let mut next = Vec::new();
-            for idx in left_frontier.drain(..) {
-                if idx >= self.segments.len() {
-                    continue;
-                }
-                let next_len = self.segments[idx].left_len + self.segments[idx].len() as i32;
-                let right_connections = self.segments[idx].right_connections.clone();
+            for current in left_frontier.drain(..) {
+                let current = current.lock().expect("GFA segment mutex poisoned");
+                let next_len = current.left_len + current.len() as i32;
+                let right_connections = current.right_connections.clone();
+                drop(current);
                 for connected in right_connections {
-                    if let Some(segment) = self.segments.get_mut(connected) {
-                        if next_len > segment.left_len {
-                            segment.left_len = next_len;
-                            next.push(connected);
+                    if let Some(segment) = connected.upgrade() {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        if next_len > segment_guard.left_len {
+                            segment_guard.left_len = next_len;
+                            next.push(Arc::clone(&segment));
                         }
                     }
                 }
@@ -2326,17 +2826,17 @@ impl GfaGraph {
 
         while !right_frontier.is_empty() {
             let mut next = Vec::new();
-            for idx in right_frontier.drain(..) {
-                if idx >= self.segments.len() {
-                    continue;
-                }
-                let next_len = self.segments[idx].right_len + self.segments[idx].len() as i32;
-                let left_connections = self.segments[idx].left_connections.clone();
+            for current in right_frontier.drain(..) {
+                let current = current.lock().expect("GFA segment mutex poisoned");
+                let next_len = current.right_len + current.len() as i32;
+                let left_connections = current.left_connections.clone();
+                drop(current);
                 for connected in left_connections {
-                    if let Some(segment) = self.segments.get_mut(connected) {
-                        if next_len > segment.right_len {
-                            segment.right_len = next_len;
-                            next.push(connected);
+                    if let Some(segment) = connected.upgrade() {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        if next_len > segment_guard.right_len {
+                            segment_guard.right_len = next_len;
+                            next.push(Arc::clone(&segment));
                         }
                     }
                 }
@@ -2348,22 +2848,35 @@ impl GfaGraph {
     /// Port of `GFAGraph::GenerateKmers`.
     pub fn generate_kmers<G: DBGraph>(&mut self, dbg_graph: &G) {
         let kmer_len = dbg_graph.kmer_len();
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            self.generate_kmers_n::<G, N>(dbg_graph, kmer_len)
+        });
+    }
+
+    fn generate_kmers_n<G: DBGraph, const N: usize>(&mut self, dbg_graph: &G, kmer_len: usize) {
         let mut k_signature = BTreeSet::new();
-        for segment in &mut self.segments {
-            segment.clear_kmer_evidence();
+        for segment in &self.segments {
+            segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .clear_kmer_evidence();
         }
 
-        for seg_idx in 0..self.segments.len() {
-            let seq_len = self.segments[seg_idx].len();
-            let sequence = self.segments[seg_idx].sequence_string();
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            let (seq_len, sequence) = {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
+                (segment.len(), segment.sequence_string())
+            };
 
             if seq_len >= kmer_len {
                 for lpos in 0..=seq_len - kmer_len {
-                    let kmer = Kmer::from_kmer_str(&sequence[lpos..lpos + kmer_len]);
-                    if self.kmer_has_abundance(dbg_graph, &kmer) {
-                        self.add_left_kmer_evidence(seg_idx, lpos, kmer, &mut k_signature);
-                        self.add_right_kmer_evidence(
-                            seg_idx,
+                    let kmer =
+                        KmerN::<N>::from_ascii_bytes(&sequence.as_bytes()[lpos..lpos + kmer_len]);
+                    if self.kmer_has_abundance_n(dbg_graph, &kmer) {
+                        self.add_left_kmer_evidence_n(&segment, lpos, kmer, &mut k_signature);
+                        self.add_right_kmer_evidence_n(
+                            &segment,
                             lpos + kmer_len - 1,
                             kmer,
                             &mut k_signature,
@@ -2372,10 +2885,15 @@ impl GfaGraph {
                 }
             }
 
-            if !self.segments[seg_idx].left_connections.is_empty() {
+            if !segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .is_empty()
+            {
                 let local_len = (kmer_len - 1).min(seq_len);
                 let paths = self.expand(
-                    seg_idx,
+                    &segment,
                     0,
                     kmer_len as i32 - 1,
                     local_len as i32 - 1,
@@ -2389,10 +2907,12 @@ impl GfaGraph {
                     let path_sequence = path.sequence(self);
                     let mut rpos = local_len as i32 - 1;
                     for start in (0..=path_sequence.len() - kmer_len).rev() {
-                        let kmer = Kmer::from_kmer_str(&path_sequence[start..start + kmer_len]);
-                        if rpos >= 0 && self.kmer_has_abundance(dbg_graph, &kmer) {
-                            self.add_right_kmer_evidence(
-                                seg_idx,
+                        let kmer = KmerN::<N>::from_ascii_bytes(
+                            &path_sequence.as_bytes()[start..start + kmer_len],
+                        );
+                        if rpos >= 0 && self.kmer_has_abundance_n(dbg_graph, &kmer) {
+                            self.add_right_kmer_evidence_n(
+                                &segment,
                                 rpos as usize,
                                 kmer,
                                 &mut k_signature,
@@ -2403,10 +2923,15 @@ impl GfaGraph {
                 }
             }
 
-            if !self.segments[seg_idx].right_connections.is_empty() {
+            if !segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .is_empty()
+            {
                 let local_len = (kmer_len - 1).min(seq_len);
                 let paths = self.expand(
-                    seg_idx,
+                    &segment,
                     seq_len as i32 - 1,
                     local_len as i32 - 1,
                     kmer_len as i32 - 1,
@@ -2421,10 +2946,12 @@ impl GfaGraph {
                     let mut lpos =
                         seq_len as i32 - local_len as i32 + path.length() - kmer_len as i32;
                     for start in (0..=path_sequence.len() - kmer_len).rev() {
-                        let kmer = Kmer::from_kmer_str(&path_sequence[start..start + kmer_len]);
-                        if lpos >= 0 && self.kmer_has_abundance(dbg_graph, &kmer) {
-                            self.add_left_kmer_evidence(
-                                seg_idx,
+                        let kmer = KmerN::<N>::from_ascii_bytes(
+                            &path_sequence.as_bytes()[start..start + kmer_len],
+                        );
+                        if lpos >= 0 && self.kmer_has_abundance_n(dbg_graph, &kmer) {
+                            self.add_left_kmer_evidence_n(
+                                &segment,
                                 lpos as usize,
                                 kmer,
                                 &mut k_signature,
@@ -2451,26 +2978,28 @@ impl GfaGraph {
         self.calculate_coverage_and_enumerate_segments();
     }
 
-    fn kmer_has_abundance<G: DBGraph>(&self, dbg_graph: &G, kmer: &Kmer) -> bool {
-        let node = dbg_graph.get_node(kmer);
+    fn kmer_has_abundance_n<G: DBGraph, const N: usize>(
+        &self,
+        dbg_graph: &G,
+        kmer: &KmerN<N>,
+    ) -> bool {
+        let node = dbg_graph.get_node_n(kmer);
         dbg_graph.abundance(&node) > 0
     }
 
-    fn add_left_kmer_evidence(
+    fn add_left_kmer_evidence_n<const N: usize>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         pos: usize,
-        kmer: Kmer,
+        kmer: KmerN<N>,
         k_signature: &mut BTreeSet<GfaKmerEvidence>,
     ) {
-        let Some(segment) = self.segments.get_mut(seg_idx) else {
-            return;
-        };
+        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
         segment.ensure_kmer_evidence_len();
         let Some(kmers) = segment.left_kmers.get_mut(pos) else {
             return;
         };
-        let evidence = GfaKmerEvidence::from_kmer(kmer);
+        let evidence = GfaKmerEvidence::from_kmer_n(kmer);
         if !kmers.iter().any(|existing| *existing == evidence) {
             kmers.insert(0, evidence);
             kmers.sort();
@@ -2479,21 +3008,19 @@ impl GfaGraph {
         }
     }
 
-    fn add_right_kmer_evidence(
+    fn add_right_kmer_evidence_n<const N: usize>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         pos: usize,
-        kmer: Kmer,
+        kmer: KmerN<N>,
         k_signature: &mut BTreeSet<GfaKmerEvidence>,
     ) {
-        let Some(segment) = self.segments.get_mut(seg_idx) else {
-            return;
-        };
+        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
         segment.ensure_kmer_evidence_len();
         let Some(kmers) = segment.right_kmers.get_mut(pos) else {
             return;
         };
-        let evidence = GfaKmerEvidence::from_kmer(kmer);
+        let evidence = GfaKmerEvidence::from_kmer_n(kmer);
         if !kmers.iter().any(|existing| *existing == evidence) {
             kmers.insert(0, evidence);
             kmers.sort();
@@ -2505,18 +3032,18 @@ impl GfaGraph {
     #[allow(clippy::too_many_arguments)]
     fn extend_right_to_first_fork<const N: usize>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         graph: &KmerCount,
         max_kmer: &KmerN<N>,
         fraction: f64,
         min_count: usize,
         is_stranded: bool,
         core_nodes: &KmerNHashMap<N, ()>,
-        left_extension_nodes: &KmerNHashMap<N, (usize, usize)>,
-        right_extension_nodes: &mut KmerNHashMap<N, (usize, usize)>,
-        right_connections: &mut HashMap<usize, Vec<(usize, usize)>>,
+        left_extension_nodes: &KmerNHashMap<N, (GfaSegmentRef, usize)>,
+        right_extension_nodes: &mut KmerNHashMap<N, (GfaSegmentRef, usize)>,
+        right_connections: &mut HashMap<usize, (GfaSegmentRef, Vec<(GfaSegmentRef, usize)>)>,
     ) {
-        let Some(mut node) = self.terminal_right_kmer_n::<N>(seg_idx) else {
+        let Some(mut node) = self.terminal_right_kmer_n::<N>(segment) else {
             return;
         };
         loop {
@@ -2540,42 +3067,47 @@ impl GfaGraph {
             if core_nodes.contains_key(&node_key) || left_extension_nodes.contains_key(&node_key) {
                 break;
             }
-            let pos = self.segments[seg_idx].len();
-            if let Some(&(existing_idx, existing_pos)) = right_extension_nodes.get(&node_key) {
-                if existing_idx == seg_idx {
+            let pos = segment.lock().expect("GFA segment mutex poisoned").len();
+            if let Some((existing, existing_pos)) = right_extension_nodes.get(&node_key) {
+                if Arc::ptr_eq(existing, segment) {
                     break;
                 }
-                self.push_right_extension_base_n(seg_idx, BIN2NT[successor.nt as usize], node);
-                if existing_idx < self.segments.len()
-                    && existing_pos < self.segments[existing_idx].len().saturating_sub(1)
+                self.push_right_extension_base_n(segment, BIN2NT[successor.nt as usize], node);
+                if *existing_pos
+                    < existing
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .len()
+                        .saturating_sub(1)
                 {
                     right_connections
-                        .entry(existing_idx)
-                        .or_default()
-                        .push((seg_idx, existing_pos));
+                        .entry(Arc::as_ptr(existing) as usize)
+                        .or_insert_with(|| (Arc::clone(existing), Vec::new()))
+                        .1
+                        .push((Arc::clone(segment), *existing_pos));
                 }
                 break;
             }
-            right_extension_nodes.insert(node_key, (seg_idx, pos));
-            self.push_right_extension_base_n(seg_idx, BIN2NT[successor.nt as usize], node);
+            right_extension_nodes.insert(node_key, (Arc::clone(segment), pos));
+            self.push_right_extension_base_n(segment, BIN2NT[successor.nt as usize], node);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn extend_left_to_first_fork<const N: usize>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         graph: &KmerCount,
         max_kmer: &KmerN<N>,
         fraction: f64,
         min_count: usize,
         is_stranded: bool,
         core_nodes: &KmerNHashMap<N, ()>,
-        right_extension_nodes: &KmerNHashMap<N, (usize, usize)>,
-        left_extension_nodes: &mut KmerNHashMap<N, (usize, usize)>,
-        left_connections: &mut HashMap<usize, Vec<(usize, usize)>>,
+        right_extension_nodes: &KmerNHashMap<N, (GfaSegmentRef, usize)>,
+        left_extension_nodes: &mut KmerNHashMap<N, (GfaSegmentRef, usize)>,
+        left_connections: &mut HashMap<usize, (GfaSegmentRef, Vec<(GfaSegmentRef, usize)>)>,
     ) {
-        let Some(node) = self.terminal_left_kmer_n::<N>(seg_idx) else {
+        let Some(node) = self.terminal_left_kmer_n::<N>(segment) else {
             return;
         };
         let mut rev_node = node.revcomp(self.kmer_len);
@@ -2601,46 +3133,53 @@ impl GfaGraph {
             if core_nodes.contains_key(&node_key) || right_extension_nodes.contains_key(&node_key) {
                 break;
             }
-            let pos_from_right = self.segments[seg_idx].len();
-            if let Some(&(existing_idx, existing_pos)) = left_extension_nodes.get(&node_key) {
-                if existing_idx == seg_idx {
+            let pos_from_right = segment.lock().expect("GFA segment mutex poisoned").len();
+            if let Some((existing, existing_pos)) = left_extension_nodes.get(&node_key) {
+                if Arc::ptr_eq(existing, segment) {
                     break;
                 }
                 self.push_left_extension_base_n(
-                    seg_idx,
+                    segment,
                     complement(BIN2NT[successor.nt as usize]),
                     node,
                 );
-                if existing_idx < self.segments.len()
-                    && existing_pos < self.segments[existing_idx].len().saturating_sub(1)
+                if *existing_pos
+                    < existing
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .len()
+                        .saturating_sub(1)
                 {
                     left_connections
-                        .entry(existing_idx)
-                        .or_default()
-                        .push((seg_idx, existing_pos));
+                        .entry(Arc::as_ptr(existing) as usize)
+                        .or_insert_with(|| (Arc::clone(existing), Vec::new()))
+                        .1
+                        .push((Arc::clone(segment), *existing_pos));
                 }
                 break;
             }
-            left_extension_nodes.insert(node_key, (seg_idx, pos_from_right));
+            left_extension_nodes.insert(node_key, (Arc::clone(segment), pos_from_right));
             self.push_left_extension_base_n(
-                seg_idx,
+                segment,
                 complement(BIN2NT[successor.nt as usize]),
                 node,
             );
         }
     }
 
-    fn terminal_right_kmer_n<const N: usize>(&self, seg_idx: usize) -> Option<KmerN<N>> {
-        let segment = self.segments.get(seg_idx)?;
-        if segment.len() >= self.kmer_len {
-            let kmer: String = segment.seq[segment.len() - self.kmer_len..]
+    fn terminal_right_kmer_n<const N: usize>(&self, segment: &GfaSegmentRef) -> Option<KmerN<N>> {
+        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if segment_guard.len() >= self.kmer_len {
+            let kmer: String = segment_guard.seq[segment_guard.len() - self.kmer_len..]
                 .iter()
                 .collect();
             return Some(KmerN::<N>::from_kmer_str(&kmer));
         }
+        let start_pos = segment_guard.len() as i32 - 1;
+        drop(segment_guard);
         let paths = self.expand(
-            seg_idx,
-            segment.len() as i32 - 1,
+            segment,
+            start_pos,
             self.kmer_len.saturating_sub(1) as i32,
             0,
             usize::MAX,
@@ -2652,14 +3191,15 @@ impl GfaGraph {
         Some(KmerN::<N>::from_kmer_str(&paths[0].sequence(self)))
     }
 
-    fn terminal_left_kmer_n<const N: usize>(&self, seg_idx: usize) -> Option<KmerN<N>> {
-        let segment = self.segments.get(seg_idx)?;
-        if segment.len() >= self.kmer_len {
-            let kmer: String = segment.seq[..self.kmer_len].iter().collect();
+    fn terminal_left_kmer_n<const N: usize>(&self, segment: &GfaSegmentRef) -> Option<KmerN<N>> {
+        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if segment_guard.len() >= self.kmer_len {
+            let kmer: String = segment_guard.seq[..self.kmer_len].iter().collect();
             return Some(KmerN::<N>::from_kmer_str(&kmer));
         }
+        drop(segment_guard);
         let paths = self.expand(
-            seg_idx,
+            segment,
             0,
             0,
             self.kmer_len.saturating_sub(1) as i32,
@@ -2674,13 +3214,11 @@ impl GfaGraph {
 
     fn push_right_extension_base_n<const N: usize>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         nt: char,
         node: KmerN<N>,
     ) {
-        let Some(segment) = self.segments.get_mut(seg_idx) else {
-            return;
-        };
+        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
         segment.seq.push(nt);
         segment.forks.push(GFA_NO_FORK);
         segment.left_kmers.push(Vec::new());
@@ -2692,13 +3230,11 @@ impl GfaGraph {
 
     fn push_left_extension_base_n<const N: usize>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         nt: char,
         node: KmerN<N>,
     ) {
-        let Some(segment) = self.segments.get_mut(seg_idx) else {
-            return;
-        };
+        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
         segment.seq.insert(0, nt);
         segment.forks.insert(0, GFA_NO_FORK);
         segment
@@ -2711,16 +3247,18 @@ impl GfaGraph {
         }
     }
 
-    fn split_right_suffix_push(&mut self, idx: usize, suffix_start: usize) -> Option<usize> {
-        if idx >= self.segments.len()
-            || suffix_start == 0
-            || suffix_start >= self.segments[idx].len()
+    fn split_right_suffix_push(
+        &mut self,
+        segment: &GfaSegmentRef,
+        suffix_start: usize,
+    ) -> Option<GfaSegmentRef> {
+        if suffix_start == 0
+            || suffix_start >= segment.lock().expect("GFA segment mutex poisoned").len()
         {
             return None;
         }
-        let suffix_idx = self.segments.len();
-        let (mut suffix, old_right) = {
-            let segment = &mut self.segments[idx];
+        let (suffix, old_right) = {
+            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
             segment.ensure_kmer_evidence_len();
             let suffix_seq = segment.seq.split_off(suffix_start);
             let suffix_forks = segment.forks.split_off(suffix_start);
@@ -2740,29 +3278,45 @@ impl GfaGraph {
             };
             (suffix, old_right)
         };
-        for &right_idx in &old_right {
-            if right_idx >= self.segments.len() {
-                continue;
-            }
-            for left in &mut self.segments[right_idx].left_connections {
-                if *left == idx {
-                    *left = suffix_idx;
+        let suffix_ref = self.push_segment_back(suffix);
+        for right in &old_right {
+            if let Some(right) = right.upgrade() {
+                let mut right_guard = right.lock().expect("GFA segment mutex poisoned");
+                let old_left = std::mem::take(&mut right_guard.left_connections);
+                for left in old_left {
+                    if left
+                        .upgrade()
+                        .is_some_and(|left| Arc::ptr_eq(&left, segment))
+                    {
+                        right_guard
+                            .left_connections
+                            .push_front(Arc::downgrade(&suffix_ref));
+                    } else {
+                        right_guard.left_connections.push_back(left);
+                    }
                 }
             }
         }
-        suffix.right_connections = old_right;
-        self.segments.push(suffix);
-        self.link_segments(idx, suffix_idx);
-        Some(suffix_idx)
+        suffix_ref
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections = old_right;
+        Self::link_segments(segment, &suffix_ref);
+        Some(suffix_ref)
     }
 
-    fn split_left_prefix_push(&mut self, idx: usize, prefix_len: usize) -> Option<usize> {
-        if idx >= self.segments.len() || prefix_len == 0 || prefix_len >= self.segments[idx].len() {
+    fn split_left_prefix_push(
+        &mut self,
+        segment: &GfaSegmentRef,
+        prefix_len: usize,
+    ) -> Option<GfaSegmentRef> {
+        if prefix_len == 0
+            || prefix_len >= segment.lock().expect("GFA segment mutex poisoned").len()
+        {
             return None;
         }
-        let prefix_idx = self.segments.len();
-        let (mut prefix, old_left) = {
-            let segment = &mut self.segments[idx];
+        let (prefix, old_left) = {
+            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
             segment.ensure_kmer_evidence_len();
             let prefix_seq: Vec<char> = segment.seq.drain(0..prefix_len).collect();
             let prefix_forks: Vec<i32> = segment.forks.drain(0..prefix_len).collect();
@@ -2783,32 +3337,43 @@ impl GfaGraph {
             }
             (prefix, old_left)
         };
-        for &left_idx in &old_left {
-            if left_idx >= self.segments.len() {
-                continue;
-            }
-            for right in &mut self.segments[left_idx].right_connections {
-                if *right == idx {
-                    *right = prefix_idx;
+        let prefix_ref = self.push_segment_back(prefix);
+        for left in &old_left {
+            if let Some(left) = left.upgrade() {
+                let mut left_guard = left.lock().expect("GFA segment mutex poisoned");
+                let old_right = std::mem::take(&mut left_guard.right_connections);
+                for right in old_right {
+                    if right
+                        .upgrade()
+                        .is_some_and(|right| Arc::ptr_eq(&right, segment))
+                    {
+                        left_guard
+                            .right_connections
+                            .push_front(Arc::downgrade(&prefix_ref));
+                    } else {
+                        left_guard.right_connections.push_back(right);
+                    }
                 }
             }
         }
-        prefix.left_connections = old_left;
-        self.segments.push(prefix);
-        self.link_segments(prefix_idx, idx);
-        Some(prefix_idx)
+        prefix_ref
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections = old_left;
+        Self::link_segments(&prefix_ref, segment);
+        Some(prefix_ref)
     }
 
     fn move_left_prefix_segment(
         &mut self,
-        idx: usize,
+        segment: &GfaSegmentRef,
         prefix_len: usize,
         group: i32,
     ) -> Option<GfaSegment> {
-        if idx >= self.segments.len() || prefix_len == 0 || prefix_len >= self.segments[idx].len() {
+        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
+        if prefix_len == 0 || prefix_len >= segment.len() {
             return None;
         }
-        let segment = &mut self.segments[idx];
         segment.ensure_kmer_evidence_len();
         let prefix_seq: Vec<char> = segment.seq.drain(0..prefix_len).collect();
         let prefix_forks: Vec<i32> = segment.forks.drain(0..prefix_len).collect();
@@ -2831,17 +3396,14 @@ impl GfaGraph {
 
     fn move_right_suffix_segment(
         &mut self,
-        idx: usize,
+        segment: &GfaSegmentRef,
         suffix_start: usize,
         group: i32,
     ) -> Option<GfaSegment> {
-        if idx >= self.segments.len()
-            || suffix_start == 0
-            || suffix_start >= self.segments[idx].len()
-        {
+        let mut segment = segment.lock().expect("GFA segment mutex poisoned");
+        if suffix_start == 0 || suffix_start >= segment.len() {
             return None;
         }
-        let segment = &mut self.segments[idx];
         segment.ensure_kmer_evidence_len();
         let suffix_seq = segment.seq.split_off(suffix_start);
         let suffix_forks = segment.forks.split_off(suffix_start);
@@ -2860,17 +3422,26 @@ impl GfaGraph {
     }
 
     fn calculate_segment_coverage<G: DBGraph>(&mut self, dbg_graph: &G) {
-        for idx in 0..self.segments.len() {
+        let kmer_len = dbg_graph.kmer_len();
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            self.calculate_segment_coverage_n::<G, N>(dbg_graph)
+        });
+    }
+
+    fn calculate_segment_coverage_n<G: DBGraph, const N: usize>(&mut self, dbg_graph: &G) {
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
             let mut counts = Vec::new();
-            self.segments[idx].ensure_kmer_evidence_len();
-            for pos in 0..self.segments[idx].len() {
-                let left_count: usize = self.segments[idx].left_kmers[pos]
+            let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            segment_guard.ensure_kmer_evidence_len();
+            for pos in 0..segment_guard.len() {
+                let left_count: usize = segment_guard.left_kmers[pos]
                     .iter()
-                    .map(|kmer| self.kmer_abundance(dbg_graph, kmer))
+                    .map(|kmer| self.kmer_abundance_n::<G, N>(dbg_graph, kmer))
                     .sum();
-                let right_count: usize = self.segments[idx].right_kmers[pos]
+                let right_count: usize = segment_guard.right_kmers[pos]
                     .iter()
-                    .map(|kmer| self.kmer_abundance(dbg_graph, kmer))
+                    .map(|kmer| self.kmer_abundance_n::<G, N>(dbg_graph, kmer))
                     .sum();
                 counts.push(left_count.max(right_count));
             }
@@ -2879,7 +3450,7 @@ impl GfaGraph {
             let split = counts.len().saturating_sub(last_chunk);
             let count1: usize = counts[..split].iter().sum();
             let count2: usize = counts[split..].iter().sum();
-            self.segments[idx].kmer_count = if count2 >= count1 {
+            segment_guard.kmer_count = if count2 >= count1 {
                 count1
             } else {
                 count1 + count2
@@ -2887,16 +3458,16 @@ impl GfaGraph {
         }
     }
 
-    fn kmer_abundance<G: DBGraph>(&self, dbg_graph: &G, kmer: &GfaKmerEvidence) -> usize {
-        let runtime_kmer = kmer.to_kmer(self.kmer_len);
-        let node = dbg_graph.get_node(&runtime_kmer);
+    fn kmer_abundance_n<G: DBGraph, const N: usize>(
+        &self,
+        dbg_graph: &G,
+        kmer: &GfaKmerEvidence,
+    ) -> usize {
+        let Some(kmer) = kmer.to_kmer_n::<N>() else {
+            return 0;
+        };
+        let node = dbg_graph.get_node_n(&kmer);
         dbg_graph.abundance(&node).max(0) as usize
-    }
-
-    fn merge_kmer_lists(into: &mut Vec<GfaKmerEvidence>, from: &[GfaKmerEvidence]) {
-        into.extend(from.iter().copied());
-        into.sort();
-        into.dedup();
     }
 
     fn merge_kmer_lists_from(into: &mut Vec<GfaKmerEvidence>, from: &mut Vec<GfaKmerEvidence>) {
@@ -2917,30 +3488,31 @@ impl GfaGraph {
     pub fn calculate_coverage_and_enumerate_segments(&mut self) {
         let mut left_frontier = Vec::new();
         let mut right_frontier = Vec::new();
-        for (idx, segment) in self.segments.iter_mut().enumerate() {
-            if segment.left_connections.is_empty() {
-                left_frontier.push(idx);
+        for segment in &self.segments {
+            let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if segment_guard.left_connections.is_empty() {
+                left_frontier.push(Arc::clone(segment));
             }
-            if segment.right_connections.is_empty() {
-                right_frontier.push(idx);
+            if segment_guard.right_connections.is_empty() {
+                right_frontier.push(Arc::clone(segment));
             }
-            segment.left_kmer_count = 0;
-            segment.right_kmer_count = 0;
+            segment_guard.left_kmer_count = 0;
+            segment_guard.right_kmer_count = 0;
         }
 
         while !left_frontier.is_empty() {
             let mut next = Vec::new();
-            for idx in left_frontier.drain(..) {
-                if idx >= self.segments.len() {
-                    continue;
-                }
-                let next_count = self.segments[idx].left_kmer_count + self.segments[idx].kmer_count;
-                let right_connections = self.segments[idx].right_connections.clone();
+            for current in left_frontier.drain(..) {
+                let current = current.lock().expect("GFA segment mutex poisoned");
+                let next_count = current.left_kmer_count + current.kmer_count;
+                let right_connections = current.right_connections.clone();
+                drop(current);
                 for connected in right_connections {
-                    if let Some(segment) = self.segments.get_mut(connected) {
-                        if next_count > segment.left_kmer_count {
-                            segment.left_kmer_count = next_count;
-                            next.push(connected);
+                    if let Some(segment) = connected.upgrade() {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        if next_count > segment_guard.left_kmer_count {
+                            segment_guard.left_kmer_count = next_count;
+                            next.push(Arc::clone(&segment));
                         }
                     }
                 }
@@ -2950,18 +3522,17 @@ impl GfaGraph {
 
         while !right_frontier.is_empty() {
             let mut next = Vec::new();
-            for idx in right_frontier.drain(..) {
-                if idx >= self.segments.len() {
-                    continue;
-                }
-                let next_count =
-                    self.segments[idx].right_kmer_count + self.segments[idx].kmer_count;
-                let left_connections = self.segments[idx].left_connections.clone();
+            for current in right_frontier.drain(..) {
+                let current = current.lock().expect("GFA segment mutex poisoned");
+                let next_count = current.right_kmer_count + current.kmer_count;
+                let left_connections = current.left_connections.clone();
+                drop(current);
                 for connected in left_connections {
-                    if let Some(segment) = self.segments.get_mut(connected) {
-                        if next_count > segment.right_kmer_count {
-                            segment.right_kmer_count = next_count;
-                            next.push(connected);
+                    if let Some(segment) = connected.upgrade() {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        if next_count > segment_guard.right_kmer_count {
+                            segment_guard.right_kmer_count = next_count;
+                            next.push(Arc::clone(&segment));
                         }
                     }
                 }
@@ -2974,46 +3545,55 @@ impl GfaGraph {
 
     pub fn enumerate_segments(&mut self) {
         self.max_num = 0;
-        for segment in &mut self.segments {
+        for segment in &self.segments {
             self.max_num += 1;
-            segment.num = self.max_num;
+            segment.lock().expect("GFA segment mutex poisoned").num = self.max_num;
         }
         self.size = self.max_num as usize;
     }
 
     /// Port of `GFAGraph::AssignGroupNumber`.
     pub fn assign_group_number(&mut self) -> i32 {
-        for segment in &mut self.segments {
-            segment.group = 0;
+        for segment in &self.segments {
+            segment.lock().expect("GFA segment mutex poisoned").group = 0;
         }
 
         let mut group = 0_i32;
-        for idx in 0..self.segments.len() {
-            if self.segments[idx].group > 0 {
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            if segment.lock().expect("GFA segment mutex poisoned").group > 0 {
                 continue;
             }
             group += 1;
-            self.segments[idx].group = group;
+            segment.lock().expect("GFA segment mutex poisoned").group = group;
             let mut links = Vec::new();
-            links.extend(self.segments[idx].left_connections.clone());
-            links.extend(self.segments[idx].right_connections.clone());
+            {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
+                links.extend(segment.left_connections.clone());
+                links.extend(segment.right_connections.clone());
+            }
             while let Some(link) = links.pop() {
-                if link >= self.segments.len() || self.segments[link].group != 0 {
+                let Some(link) = link.upgrade() else {
+                    continue;
+                };
+                if link.lock().expect("GFA segment mutex poisoned").group != 0 {
                     continue;
                 }
-                self.segments[link].group = group;
-                links.extend(self.segments[link].left_connections.clone());
-                links.extend(self.segments[link].right_connections.clone());
+                let mut link_guard = link.lock().expect("GFA segment mutex poisoned");
+                link_guard.group = group;
+                links.extend(link_guard.left_connections.clone());
+                links.extend(link_guard.right_connections.clone());
             }
         }
 
         group
     }
 
-    /// Port of `GFAGraph::TrimGroups` over the simplified segment storage.
+    /// Port of `GFAGraph::TrimGroups`.
     pub fn trim_groups(&mut self, fraction: f64, min_len: usize) {
         let mut group_len: BTreeMap<i32, i32> = BTreeMap::new();
         for segment in &self.segments {
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
             let seg_len = segment.left_len + segment.len() as i32 + segment.right_len;
             group_len
                 .entry(segment.group)
@@ -3022,62 +3602,77 @@ impl GfaGraph {
         }
 
         let mut remove = BTreeSet::new();
-        for (idx, segment) in self.segments.iter().enumerate() {
-            let graph_len = *group_len.get(&segment.group).unwrap_or(&0);
-            let seg_len = segment.left_len + segment.len() as i32 + segment.right_len;
+        for segment in &self.segments {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            let graph_len = *group_len.get(&segment_guard.group).unwrap_or(&0);
+            let seg_len =
+                segment_guard.left_len + segment_guard.len() as i32 + segment_guard.right_len;
+            drop(segment_guard);
             if seg_len < min_len as i32 || (seg_len as f64) < fraction * graph_len as f64 {
-                remove.insert(idx);
+                remove.insert(Arc::as_ptr(segment) as usize);
             }
         }
-        self.remove_segments(&remove);
+        self.remove_segments_by_key(&remove);
     }
 
     /// Port of `GFAGraph::RemoveShortChains`.
     pub fn remove_short_chains(&mut self, min_len: i32, mark_only: bool) -> i32 {
         let mut max_len = 0_i32;
         let mut remove = BTreeSet::new();
-        for idx in 0..self.segments.len() {
-            let chain_len = self.segments[idx].left_len
-                + self.segments[idx].len() as i32
-                + self.segments[idx].right_len;
+        for segment in &self.segments {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            let chain_len =
+                segment_guard.left_len + segment_guard.len() as i32 + segment_guard.right_len;
+            drop(segment_guard);
             max_len = max_len.max(chain_len);
             if chain_len >= min_len {
                 continue;
             }
 
             if mark_only {
-                if !self.segments[idx].marked_for_erase {
-                    self.segments[idx].marked_for_erase = true;
-                    self.remove_links_to_segment(idx);
-                    self.segments[idx].left_connections.clear();
-                    self.segments[idx].right_connections.clear();
+                let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                if !segment_guard.marked_for_erase {
+                    segment_guard.marked_for_erase = true;
+                    drop(segment_guard);
+                    Self::remove_links_to_segment(segment);
+                    let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                    segment_guard.left_connections.clear();
+                    segment_guard.right_connections.clear();
                 }
             } else {
-                remove.insert(idx);
+                remove.insert(Arc::as_ptr(segment) as usize);
             }
         }
 
-        self.remove_segments(&remove);
+        self.remove_segments_by_key(&remove);
         max_len
     }
 
     /// Port of `GFAGraph::MergeRedundantLinks`.
     pub fn merge_redundant_links(&mut self) {
         self.merge_forks();
-        self.dedup_connections();
         self.calculate_chain_length();
     }
 
     fn dedup_connections(&mut self) {
-        for segment in &mut self.segments {
+        for segment in &self.segments {
+            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
             Self::dedup_connection_list(&mut segment.left_connections);
             Self::dedup_connection_list(&mut segment.right_connections);
         }
     }
 
-    fn dedup_connection_list(connections: &mut Vec<usize>) {
+    fn dedup_connection_list(connections: &mut LinkedList<GfaSegmentWeakRef>) {
         let mut seen = BTreeSet::new();
-        connections.retain(|idx| seen.insert(*idx));
+        let old_connections = std::mem::take(connections);
+        for connection in old_connections {
+            let Some(upgraded) = connection.upgrade() else {
+                continue;
+            };
+            if seen.insert(Arc::as_ptr(&upgraded) as usize) {
+                connections.push_back(connection);
+            }
+        }
     }
 
     /// Port of `GFAGraph::MergeRedundantDuplicates`.
@@ -3085,72 +3680,128 @@ impl GfaGraph {
         let mut keep_doing = true;
         while keep_doing {
             keep_doing = false;
-            for iseg_idx in 0..self.segments.len() {
-                if self.segments[iseg_idx].right_connections.len() > 1 {
-                    let right_connections = self.segments[iseg_idx].right_connections.clone();
-                    for (pos, &is_idx) in right_connections.iter().enumerate() {
-                        if is_idx == iseg_idx || is_idx >= self.segments.len() {
+            let segments: Vec<_> = self.segments.iter().cloned().collect();
+            for iseg in segments {
+                let right_connections: Vec<_> = iseg
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_connections
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect();
+                if right_connections.len() > 1 {
+                    for (pos, is) in right_connections.iter().enumerate() {
+                        if Arc::ptr_eq(is, &iseg) {
                             continue;
                         }
-                        let mut ilc = self.segments[is_idx].left_connections.clone();
+                        let mut ilc: Vec<_> = is
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .map(|segment| Arc::as_ptr(&segment) as usize)
+                            .collect();
                         ilc.sort_unstable();
-                        for &js_idx in right_connections.iter().skip(pos + 1) {
-                            if js_idx == iseg_idx || js_idx >= self.segments.len() {
+                        for js in right_connections.iter().skip(pos + 1) {
+                            if Arc::ptr_eq(js, &iseg) {
                                 continue;
                             }
-                            if self.segments[is_idx].right_check
-                                != self.segments[js_idx].right_check
-                            {
+                            let is_right_check =
+                                is.lock().expect("GFA segment mutex poisoned").right_check;
+                            let js_right_check =
+                                js.lock().expect("GFA segment mutex poisoned").right_check;
+                            if is_right_check != js_right_check {
                                 continue;
                             }
-                            if !self.are_copies_of_same(is_idx, js_idx) {
+                            if !self.are_copies_of_same(is, js) {
                                 continue;
                             }
-                            let mut jlc = self.segments[js_idx].left_connections.clone();
+                            let mut jlc: Vec<_> = js
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .left_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .map(|segment| Arc::as_ptr(&segment) as usize)
+                                .collect();
                             jlc.sort_unstable();
                             if ilc != jlc {
                                 continue;
                             }
 
                             keep_doing = true;
-                            self.segments[js_idx].marked_for_erase = true;
-                            self.transfer_right_links(js_idx, is_idx);
-                            self.remove_links_to_segment(js_idx);
-                            self.segments[js_idx].left_connections.clear();
+                            js.lock()
+                                .expect("GFA segment mutex poisoned")
+                                .marked_for_erase = true;
+                            Self::transfer_right_links(js, is);
+                            Self::remove_links_to_segment(js);
+                            js.lock()
+                                .expect("GFA segment mutex poisoned")
+                                .left_connections
+                                .clear();
                         }
                     }
                 }
 
-                if self.segments[iseg_idx].left_connections.len() > 1 {
-                    let left_connections = self.segments[iseg_idx].left_connections.clone();
-                    for (pos, &is_idx) in left_connections.iter().enumerate() {
-                        if is_idx == iseg_idx || is_idx >= self.segments.len() {
+                let left_connections: Vec<_> = iseg
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect();
+                if left_connections.len() > 1 {
+                    for (pos, is) in left_connections.iter().enumerate() {
+                        if Arc::ptr_eq(is, &iseg) {
                             continue;
                         }
-                        let mut irc = self.segments[is_idx].right_connections.clone();
+                        let mut irc: Vec<_> = is
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .map(|segment| Arc::as_ptr(&segment) as usize)
+                            .collect();
                         irc.sort_unstable();
-                        for &js_idx in left_connections.iter().skip(pos + 1) {
-                            if js_idx == iseg_idx || js_idx >= self.segments.len() {
+                        for js in left_connections.iter().skip(pos + 1) {
+                            if Arc::ptr_eq(js, &iseg) {
                                 continue;
                             }
-                            if self.segments[is_idx].left_check != self.segments[js_idx].left_check
-                            {
+                            let is_left_check =
+                                is.lock().expect("GFA segment mutex poisoned").left_check;
+                            let js_left_check =
+                                js.lock().expect("GFA segment mutex poisoned").left_check;
+                            if is_left_check != js_left_check {
                                 continue;
                             }
-                            if !self.are_copies_of_same(is_idx, js_idx) {
+                            if !self.are_copies_of_same(is, js) {
                                 continue;
                             }
-                            let mut jrc = self.segments[js_idx].right_connections.clone();
+                            let mut jrc: Vec<_> = js
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .right_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .map(|segment| Arc::as_ptr(&segment) as usize)
+                                .collect();
                             jrc.sort_unstable();
                             if irc != jrc {
                                 continue;
                             }
 
                             keep_doing = true;
-                            self.segments[js_idx].marked_for_erase = true;
-                            self.transfer_left_links(js_idx, is_idx);
-                            self.remove_links_to_segment(js_idx);
-                            self.segments[js_idx].right_connections.clear();
+                            js.lock()
+                                .expect("GFA segment mutex poisoned")
+                                .marked_for_erase = true;
+                            Self::transfer_left_links(js, is);
+                            Self::remove_links_to_segment(js);
+                            js.lock()
+                                .expect("GFA segment mutex poisoned")
+                                .right_connections
+                                .clear();
                         }
                     }
                 }
@@ -3158,257 +3809,609 @@ impl GfaGraph {
         }
     }
 
-    /// Port of `GFAGraph::MergeForks` for vector-backed GFA storage.
+    /// Port of `GFAGraph::MergeForks`.
     pub fn merge_forks(&mut self) {
         self.merge_simple_links();
 
-        loop {
-            let mut changed = false;
-            while self.merge_one_fork_pass() {
-                changed = true;
+        let mut keep_doing = true;
+        while keep_doing {
+            keep_doing = false;
+            let mut cursor = self.segments.front().cloned();
+            while let Some(current_segment) = cursor {
+                let segment = Arc::clone(&current_segment);
+                if segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_fork()
+                {
+                    let mut is_cursor = segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections
+                        .front()
+                        .and_then(Weak::upgrade);
+                    let mut seen_is = HashSet::new();
+                    while let Some(is) = is_cursor {
+                        if !seen_is.insert(Arc::as_ptr(&is) as usize) {
+                            break;
+                        }
+                        let mut found_is = false;
+                        is_cursor = None;
+                        for candidate in &segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                        {
+                            let Some(candidate) = candidate.upgrade() else {
+                                continue;
+                            };
+                            if found_is {
+                                is_cursor = Some(candidate);
+                                break;
+                            }
+                            if Arc::ptr_eq(&candidate, &is) {
+                                found_is = true;
+                            }
+                        }
+
+                        let is_guard = is.lock().expect("GFA segment mutex poisoned");
+                        if !is_guard.left_connections.is_empty() || is_guard.right_fork() {
+                            continue;
+                        }
+                        let is_seq = is_guard.seq.clone();
+                        drop(is_guard);
+                        let mut js_cursor = segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                            .front()
+                            .and_then(Weak::upgrade);
+                        let mut seen_js = HashSet::new();
+                        while let Some(js) = js_cursor {
+                            if !seen_js.insert(Arc::as_ptr(&js) as usize) {
+                                break;
+                            }
+                            let mut found_js = false;
+                            js_cursor = None;
+                            for candidate in &segment
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .left_connections
+                            {
+                                let Some(candidate) = candidate.upgrade() else {
+                                    continue;
+                                };
+                                if found_js {
+                                    js_cursor = Some(candidate);
+                                    break;
+                                }
+                                if Arc::ptr_eq(&candidate, &js) {
+                                    found_js = true;
+                                }
+                            }
+                            if Arc::ptr_eq(&js, &is) {
+                                continue;
+                            }
+                            let js_seq = js.lock().expect("GFA segment mutex poisoned").seq.clone();
+                            if js_seq.len() < is_seq.len() {
+                                continue;
+                            }
+                            if Self::is_suffix(&is_seq, &js_seq) {
+                                self.remove_segment(&is);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                while segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_fork()
+                {
+                    let group = segment.lock().expect("GFA segment mutex poisoned").group;
+                    let mut is_cursor = segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections
+                        .front()
+                        .and_then(Weak::upgrade);
+                    let mut seen_is = HashSet::new();
+                    while let Some(is) = is_cursor {
+                        if !seen_is.insert(Arc::as_ptr(&is) as usize) {
+                            break;
+                        }
+                        let mut found_is = false;
+                        is_cursor = None;
+                        let mut js_cursor = None;
+                        for candidate in &segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                        {
+                            let Some(candidate) = candidate.upgrade() else {
+                                continue;
+                            };
+                            if found_is {
+                                if is_cursor.is_none() {
+                                    is_cursor = Some(Arc::clone(&candidate));
+                                }
+                                if js_cursor.is_none() {
+                                    js_cursor = Some(candidate);
+                                    break;
+                                }
+                            } else if Arc::ptr_eq(&candidate, &is) {
+                                found_is = true;
+                            }
+                        }
+
+                        if Arc::ptr_eq(&is, &segment) {
+                            continue;
+                        }
+                        let mut irc: Vec<_> = is
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .map(|segment| Arc::as_ptr(&segment) as usize)
+                            .collect();
+                        irc.sort_unstable();
+                        let mut seen_js = HashSet::new();
+                        while let Some(js) = js_cursor {
+                            if !seen_js.insert(Arc::as_ptr(&js) as usize) {
+                                break;
+                            }
+                            let mut found_js = false;
+                            js_cursor = None;
+                            for candidate in &segment
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .left_connections
+                            {
+                                let Some(candidate) = candidate.upgrade() else {
+                                    continue;
+                                };
+                                if found_js {
+                                    js_cursor = Some(candidate);
+                                    break;
+                                }
+                                if Arc::ptr_eq(&candidate, &js) {
+                                    found_js = true;
+                                }
+                            }
+                            if Arc::ptr_eq(&js, &segment) || Arc::ptr_eq(&js, &is) {
+                                continue;
+                            }
+                            let mut jrc: Vec<_> = js
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .right_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .map(|segment| Arc::as_ptr(&segment) as usize)
+                                .collect();
+                            jrc.sort_unstable();
+                            if irc != jrc {
+                                continue;
+                            }
+
+                            let (is_seq, js_seq) = {
+                                let is_seq =
+                                    is.lock().expect("GFA segment mutex poisoned").seq.clone();
+                                let js_seq =
+                                    js.lock().expect("GFA segment mutex poisoned").seq.clone();
+                                (is_seq, js_seq)
+                            };
+                            let matches = Self::common_suffix_len(&is_seq, &js_seq);
+                            if matches == 0 {
+                                continue;
+                            }
+
+                            let ilen = is_seq.len();
+                            let jlen = js_seq.len();
+                            if ilen > matches {
+                                let prefix_len = ilen - matches;
+                                let newi = self
+                                    .move_left_prefix_segment(&is, prefix_len, group)
+                                    .expect(
+                                        "left fork overlap prefix is non-empty and shorter than segment",
+                                    );
+                                let newi = self.push_segment_back(newi);
+                                Self::transfer_left_links(&is, &newi);
+                                Self::link_segments(&newi, &is);
+                            }
+
+                            if jlen > matches {
+                                let prefix_len = jlen - matches;
+                                let newj = self
+                                    .move_left_prefix_segment(&js, prefix_len, group)
+                                    .expect(
+                                        "left fork overlap prefix is non-empty and shorter than segment",
+                                    );
+                                if js.lock().expect("GFA segment mutex poisoned").cyclical {
+                                    is.lock().expect("GFA segment mutex poisoned").cyclical = true;
+                                }
+                                let newj = self.push_segment_back(newj);
+                                Self::transfer_left_links(&js, &newj);
+                                Self::link_segments(&newj, &is);
+                            } else {
+                                if js.lock().expect("GFA segment mutex poisoned").cyclical {
+                                    is.lock().expect("GFA segment mutex poisoned").cyclical = true;
+                                }
+                                Self::transfer_left_links(&js, &is);
+                            }
+                            self.merge_fork_metadata(&is, &js);
+                            self.remove_segment(&js);
+                            keep_doing = true;
+                        }
+                    }
+
+                    let left_single = {
+                        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        segment_guard
+                            .left_connections
+                            .front()
+                            .and_then(Weak::upgrade)
+                            .filter(|_| segment_guard.left_connections.len() == 1)
+                    };
+                    if let Some(left_seg) = left_single {
+                        let left_right_single = {
+                            let left_guard = left_seg.lock().expect("GFA segment mutex poisoned");
+                            left_guard.right_connections.len() == 1
+                        };
+                        if left_right_single {
+                            let (
+                                mut prepended,
+                                mut prepended_forks,
+                                mut prepended_left_kmers,
+                                mut prepended_right_kmers,
+                                frame,
+                            ) = {
+                                let mut left_guard =
+                                    left_seg.lock().expect("GFA segment mutex poisoned");
+                                left_guard.ensure_kmer_evidence_len();
+                                (
+                                    std::mem::take(&mut left_guard.seq),
+                                    std::mem::take(&mut left_guard.forks),
+                                    std::mem::take(&mut left_guard.left_kmers),
+                                    std::mem::take(&mut left_guard.right_kmers),
+                                    left_guard.frame,
+                                )
+                            };
+                            {
+                                let mut segment_guard =
+                                    segment.lock().expect("GFA segment mutex poisoned");
+                                segment_guard.ensure_kmer_evidence_len();
+                                prepended.extend(std::mem::take(&mut segment_guard.seq));
+                                prepended_forks.extend(std::mem::take(&mut segment_guard.forks));
+                                prepended_left_kmers
+                                    .extend(std::mem::take(&mut segment_guard.left_kmers));
+                                prepended_right_kmers
+                                    .extend(std::mem::take(&mut segment_guard.right_kmers));
+                                segment_guard.seq = prepended;
+                                segment_guard.forks = prepended_forks;
+                                segment_guard.left_kmers = prepended_left_kmers;
+                                segment_guard.right_kmers = prepended_right_kmers;
+                                segment_guard.frame = frame;
+                            }
+                            Self::transfer_left_links(&left_seg, &segment);
+                            self.remove_segment(&left_seg);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                if segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_fork()
+                {
+                    let mut is_cursor = segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections
+                        .front()
+                        .and_then(Weak::upgrade);
+                    let mut seen_is = HashSet::new();
+                    while let Some(is) = is_cursor {
+                        if !seen_is.insert(Arc::as_ptr(&is) as usize) {
+                            break;
+                        }
+                        let mut found_is = false;
+                        is_cursor = None;
+                        for candidate in &segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                        {
+                            let Some(candidate) = candidate.upgrade() else {
+                                continue;
+                            };
+                            if found_is {
+                                is_cursor = Some(candidate);
+                                break;
+                            }
+                            if Arc::ptr_eq(&candidate, &is) {
+                                found_is = true;
+                            }
+                        }
+
+                        let is_guard = is.lock().expect("GFA segment mutex poisoned");
+                        if !is_guard.right_connections.is_empty() || is_guard.left_fork() {
+                            continue;
+                        }
+                        let is_seq = is_guard.seq.clone();
+                        drop(is_guard);
+                        let mut js_cursor = segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                            .front()
+                            .and_then(Weak::upgrade);
+                        let mut seen_js = HashSet::new();
+                        while let Some(js) = js_cursor {
+                            if !seen_js.insert(Arc::as_ptr(&js) as usize) {
+                                break;
+                            }
+                            let mut found_js = false;
+                            js_cursor = None;
+                            for candidate in &segment
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .right_connections
+                            {
+                                let Some(candidate) = candidate.upgrade() else {
+                                    continue;
+                                };
+                                if found_js {
+                                    js_cursor = Some(candidate);
+                                    break;
+                                }
+                                if Arc::ptr_eq(&candidate, &js) {
+                                    found_js = true;
+                                }
+                            }
+                            if Arc::ptr_eq(&js, &is) {
+                                continue;
+                            }
+                            let js_seq = js.lock().expect("GFA segment mutex poisoned").seq.clone();
+                            if js_seq.len() < is_seq.len() {
+                                continue;
+                            }
+                            if Self::is_prefix(&is_seq, &js_seq) {
+                                self.remove_segment(&is);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                while segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_fork()
+                {
+                    let group = segment.lock().expect("GFA segment mutex poisoned").group;
+                    let mut is_cursor = segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections
+                        .front()
+                        .and_then(Weak::upgrade);
+                    let mut seen_is = HashSet::new();
+                    while let Some(is) = is_cursor {
+                        if !seen_is.insert(Arc::as_ptr(&is) as usize) {
+                            break;
+                        }
+                        let mut found_is = false;
+                        is_cursor = None;
+                        let mut js_cursor = None;
+                        for candidate in &segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .right_connections
+                        {
+                            let Some(candidate) = candidate.upgrade() else {
+                                continue;
+                            };
+                            if found_is {
+                                if is_cursor.is_none() {
+                                    is_cursor = Some(Arc::clone(&candidate));
+                                }
+                                if js_cursor.is_none() {
+                                    js_cursor = Some(candidate);
+                                    break;
+                                }
+                            } else if Arc::ptr_eq(&candidate, &is) {
+                                found_is = true;
+                            }
+                        }
+
+                        if Arc::ptr_eq(&is, &segment) {
+                            continue;
+                        }
+                        let mut ilc: Vec<_> = is
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .left_connections
+                            .iter()
+                            .filter_map(Weak::upgrade)
+                            .map(|segment| Arc::as_ptr(&segment) as usize)
+                            .collect();
+                        ilc.sort_unstable();
+                        let mut seen_js = HashSet::new();
+                        while let Some(js) = js_cursor {
+                            if !seen_js.insert(Arc::as_ptr(&js) as usize) {
+                                break;
+                            }
+                            let mut found_js = false;
+                            js_cursor = None;
+                            for candidate in &segment
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .right_connections
+                            {
+                                let Some(candidate) = candidate.upgrade() else {
+                                    continue;
+                                };
+                                if found_js {
+                                    js_cursor = Some(candidate);
+                                    break;
+                                }
+                                if Arc::ptr_eq(&candidate, &js) {
+                                    found_js = true;
+                                }
+                            }
+                            if Arc::ptr_eq(&js, &segment) || Arc::ptr_eq(&js, &is) {
+                                continue;
+                            }
+                            let mut jlc: Vec<_> = js
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .left_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .map(|segment| Arc::as_ptr(&segment) as usize)
+                                .collect();
+                            jlc.sort_unstable();
+                            if ilc != jlc {
+                                continue;
+                            }
+
+                            let (is_seq, js_seq) = {
+                                let is_seq =
+                                    is.lock().expect("GFA segment mutex poisoned").seq.clone();
+                                let js_seq =
+                                    js.lock().expect("GFA segment mutex poisoned").seq.clone();
+                                (is_seq, js_seq)
+                            };
+                            let matches = Self::common_prefix_len(&is_seq, &js_seq);
+                            if matches == 0 {
+                                continue;
+                            }
+
+                            let ilen = is_seq.len();
+                            let jlen = js_seq.len();
+                            if ilen > matches {
+                                let newi = self
+                                    .move_right_suffix_segment(&is, matches, group)
+                                    .expect(
+                                        "right fork overlap suffix is non-empty and shorter than segment",
+                                    );
+                                let newi = self.push_segment_back(newi);
+                                Self::transfer_right_links(&is, &newi);
+                                Self::link_segments(&is, &newi);
+                            }
+
+                            if jlen > matches {
+                                let newj = self
+                                    .move_right_suffix_segment(&js, matches, group)
+                                    .expect(
+                                        "right fork overlap suffix is non-empty and shorter than segment",
+                                    );
+                                if js.lock().expect("GFA segment mutex poisoned").cyclical {
+                                    is.lock().expect("GFA segment mutex poisoned").cyclical = true;
+                                }
+                                let newj = self.push_segment_back(newj);
+                                Self::transfer_right_links(&js, &newj);
+                                Self::link_segments(&is, &newj);
+                            } else {
+                                if js.lock().expect("GFA segment mutex poisoned").cyclical {
+                                    is.lock().expect("GFA segment mutex poisoned").cyclical = true;
+                                }
+                                Self::transfer_right_links(&js, &is);
+                            }
+                            self.merge_fork_metadata(&is, &js);
+                            self.remove_segment(&js);
+                            keep_doing = true;
+                        }
+                    }
+
+                    let right_single = {
+                        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        segment_guard
+                            .right_connections
+                            .front()
+                            .and_then(Weak::upgrade)
+                            .filter(|_| segment_guard.right_connections.len() == 1)
+                    };
+                    if let Some(right_seg) = right_single {
+                        let right_left_single = {
+                            let right_guard = right_seg.lock().expect("GFA segment mutex poisoned");
+                            right_guard.left_connections.len() == 1
+                        };
+                        if right_left_single {
+                            let (
+                                appended,
+                                appended_forks,
+                                appended_left_kmers,
+                                appended_right_kmers,
+                            ) = {
+                                let mut right_guard =
+                                    right_seg.lock().expect("GFA segment mutex poisoned");
+                                right_guard.ensure_kmer_evidence_len();
+                                (
+                                    std::mem::take(&mut right_guard.seq),
+                                    std::mem::take(&mut right_guard.forks),
+                                    std::mem::take(&mut right_guard.left_kmers),
+                                    std::mem::take(&mut right_guard.right_kmers),
+                                )
+                            };
+                            {
+                                let mut segment_guard =
+                                    segment.lock().expect("GFA segment mutex poisoned");
+                                segment_guard.ensure_kmer_evidence_len();
+                                segment_guard.seq.extend(appended);
+                                segment_guard.forks.extend(appended_forks);
+                                segment_guard.left_kmers.extend(appended_left_kmers);
+                                segment_guard.right_kmers.extend(appended_right_kmers);
+                            }
+                            Self::transfer_right_links(&right_seg, &segment);
+                            self.remove_segment(&right_seg);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+
+                let mut found_current = false;
+                cursor = None;
+                for candidate in &self.segments {
+                    if found_current {
+                        cursor = Some(Arc::clone(candidate));
+                        break;
+                    }
+                    if Arc::ptr_eq(candidate, &current_segment) {
+                        found_current = true;
+                    }
+                }
             }
+
             self.merge_simple_links();
-            if !changed {
-                break;
-            }
         }
-
-        self.merge_simple_links();
     }
 
-    fn merge_one_fork_pass(&mut self) -> bool {
-        for seg_idx in 0..self.segments.len() {
-            if self.remove_one_redundant_left_suffix(seg_idx)
-                || self.merge_one_left_fork_overlap(seg_idx)
-                || self.remove_one_redundant_right_prefix(seg_idx)
-                || self.merge_one_right_fork_overlap(seg_idx)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn remove_one_redundant_left_suffix(&mut self, seg_idx: usize) -> bool {
-        if seg_idx >= self.segments.len() || !self.segments[seg_idx].left_fork() {
-            return false;
-        }
-        let left_connections = self.segments[seg_idx].left_connections.clone();
-        for &is_idx in &left_connections {
-            if is_idx >= self.segments.len()
-                || !self.segments[is_idx].left_connections.is_empty()
-                || self.segments[is_idx].right_fork()
-            {
-                continue;
-            }
-            for &js_idx in &left_connections {
-                if js_idx == is_idx
-                    || js_idx >= self.segments.len()
-                    || self.segments[js_idx].len() < self.segments[is_idx].len()
-                {
-                    continue;
-                }
-                if Self::is_suffix(&self.segments[is_idx].seq, &self.segments[js_idx].seq) {
-                    self.remove_segment_in_place(is_idx);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn merge_one_left_fork_overlap(&mut self, seg_idx: usize) -> bool {
-        if seg_idx >= self.segments.len() || !self.segments[seg_idx].left_fork() {
-            return false;
-        }
-        let left_connections = self.segments[seg_idx].left_connections.clone();
-        for (pos, &is_idx) in left_connections.iter().enumerate() {
-            if is_idx == seg_idx || is_idx >= self.segments.len() {
-                continue;
-            }
-            let mut irc = self.segments[is_idx].right_connections.clone();
-            irc.sort_unstable();
-            for &js_idx in left_connections.iter().skip(pos + 1) {
-                if js_idx == seg_idx || js_idx == is_idx || js_idx >= self.segments.len() {
-                    continue;
-                }
-                let mut jrc = self.segments[js_idx].right_connections.clone();
-                jrc.sort_unstable();
-                if irc != jrc {
-                    continue;
-                }
-
-                let matches =
-                    Self::common_suffix_len(&self.segments[is_idx].seq, &self.segments[js_idx].seq);
-                if matches == 0 {
-                    continue;
-                }
-
-                let ilen = self.segments[is_idx].len();
-                let jlen = self.segments[js_idx].len();
-                if ilen > matches {
-                    let prefix_len = ilen - matches;
-                    let newi = self
-                        .move_left_prefix_segment(is_idx, prefix_len, self.segments[seg_idx].group)
-                        .expect("left fork overlap prefix is non-empty and shorter than segment");
-                    let newi_idx = self.push_segment_back(newi);
-                    self.transfer_left_links(is_idx, newi_idx);
-                    self.link_segments(newi_idx, is_idx);
-                }
-
-                if jlen > matches {
-                    let prefix_len = jlen - matches;
-                    let newj = self
-                        .move_left_prefix_segment(js_idx, prefix_len, self.segments[seg_idx].group)
-                        .expect("left fork overlap prefix is non-empty and shorter than segment");
-                    if self.segments[js_idx].cyclical {
-                        self.segments[is_idx].cyclical = true;
-                    }
-                    let newj_idx = self.push_segment_back(newj);
-                    self.transfer_left_links(js_idx, newj_idx);
-                    self.link_segments(newj_idx, is_idx);
-                } else {
-                    if self.segments[js_idx].cyclical {
-                        self.segments[is_idx].cyclical = true;
-                    }
-                    self.transfer_left_links(js_idx, is_idx);
-                }
-                self.merge_fork_metadata(is_idx, js_idx);
-                self.remove_segment_in_place(js_idx);
-                return true;
-            }
-        }
-        false
-    }
-
-    fn remove_one_redundant_right_prefix(&mut self, seg_idx: usize) -> bool {
-        if seg_idx >= self.segments.len() || !self.segments[seg_idx].right_fork() {
-            return false;
-        }
-        let right_connections = self.segments[seg_idx].right_connections.clone();
-        for &is_idx in &right_connections {
-            if is_idx >= self.segments.len()
-                || !self.segments[is_idx].right_connections.is_empty()
-                || self.segments[is_idx].left_fork()
-            {
-                continue;
-            }
-            for &js_idx in &right_connections {
-                if js_idx == is_idx
-                    || js_idx >= self.segments.len()
-                    || self.segments[js_idx].len() < self.segments[is_idx].len()
-                {
-                    continue;
-                }
-                if Self::is_prefix(&self.segments[is_idx].seq, &self.segments[js_idx].seq) {
-                    self.remove_segment_in_place(is_idx);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    fn merge_one_right_fork_overlap(&mut self, seg_idx: usize) -> bool {
-        if seg_idx >= self.segments.len() || !self.segments[seg_idx].right_fork() {
-            return false;
-        }
-        let right_connections = self.segments[seg_idx].right_connections.clone();
-        for (pos, &is_idx) in right_connections.iter().enumerate() {
-            if is_idx == seg_idx || is_idx >= self.segments.len() {
-                continue;
-            }
-            let mut ilc = self.segments[is_idx].left_connections.clone();
-            ilc.sort_unstable();
-            for &js_idx in right_connections.iter().skip(pos + 1) {
-                if js_idx == seg_idx || js_idx == is_idx || js_idx >= self.segments.len() {
-                    continue;
-                }
-                let mut jlc = self.segments[js_idx].left_connections.clone();
-                jlc.sort_unstable();
-                if ilc != jlc {
-                    continue;
-                }
-
-                let matches =
-                    Self::common_prefix_len(&self.segments[is_idx].seq, &self.segments[js_idx].seq);
-                if matches == 0 {
-                    continue;
-                }
-
-                let ilen = self.segments[is_idx].len();
-                let jlen = self.segments[js_idx].len();
-                if ilen > matches {
-                    let newi = self
-                        .move_right_suffix_segment(is_idx, matches, self.segments[seg_idx].group)
-                        .expect("right fork overlap suffix is non-empty and shorter than segment");
-                    let newi_idx = self.push_segment_back(newi);
-                    self.transfer_right_links(is_idx, newi_idx);
-                    self.link_segments(is_idx, newi_idx);
-                }
-
-                if jlen > matches {
-                    let newj = self
-                        .move_right_suffix_segment(js_idx, matches, self.segments[seg_idx].group)
-                        .expect("right fork overlap suffix is non-empty and shorter than segment");
-                    if self.segments[js_idx].cyclical {
-                        self.segments[is_idx].cyclical = true;
-                    }
-                    let newj_idx = self.push_segment_back(newj);
-                    self.transfer_right_links(js_idx, newj_idx);
-                    self.link_segments(is_idx, newj_idx);
-                } else {
-                    if self.segments[js_idx].cyclical {
-                        self.segments[is_idx].cyclical = true;
-                    }
-                    self.transfer_right_links(js_idx, is_idx);
-                }
-                self.merge_fork_metadata(is_idx, js_idx);
-                self.remove_segment_in_place(js_idx);
-                return true;
-            }
-        }
-        false
-    }
-
-    fn merge_fork_metadata(&mut self, into_idx: usize, from_idx: usize) {
-        if into_idx >= self.segments.len() || from_idx >= self.segments.len() {
-            return;
-        }
-        let len = self.segments[into_idx]
-            .forks
-            .len()
-            .min(self.segments[from_idx].forks.len());
+    fn merge_fork_metadata(&mut self, into: &GfaSegmentRef, from: &GfaSegmentRef) {
+        let mut into = into.lock().expect("GFA segment mutex poisoned");
+        let mut from = from.lock().expect("GFA segment mutex poisoned");
+        let len = into.forks.len().min(from.forks.len());
         for pos in 0..len {
-            self.segments[into_idx].forks[pos] |= self.segments[from_idx].forks[pos];
+            into.forks[pos] |= from.forks[pos];
         }
-        self.segments[into_idx].ensure_kmer_evidence_len();
-        self.segments[from_idx].ensure_kmer_evidence_len();
-        let kmer_len = self.segments[into_idx]
-            .left_kmers
-            .len()
-            .min(self.segments[from_idx].left_kmers.len());
+        into.ensure_kmer_evidence_len();
+        from.ensure_kmer_evidence_len();
+        let kmer_len = into.left_kmers.len().min(from.left_kmers.len());
         for pos in 0..kmer_len {
-            let mut left_from = std::mem::take(&mut self.segments[from_idx].left_kmers[pos]);
-            let mut right_from = std::mem::take(&mut self.segments[from_idx].right_kmers[pos]);
-            Self::merge_kmer_lists_from(
-                &mut self.segments[into_idx].left_kmers[pos],
-                &mut left_from,
-            );
-            Self::merge_kmer_lists_from(
-                &mut self.segments[into_idx].right_kmers[pos],
-                &mut right_from,
-            );
+            let mut left_from = std::mem::take(&mut from.left_kmers[pos]);
+            let mut right_from = std::mem::take(&mut from.right_kmers[pos]);
+            Self::merge_kmer_lists_from(&mut into.left_kmers[pos], &mut left_from);
+            Self::merge_kmer_lists_from(&mut into.right_kmers[pos], &mut right_from);
         }
-        self.segments[into_idx].kmer_count = self.segments[into_idx]
-            .kmer_count
-            .max(self.segments[from_idx].kmer_count);
-        self.segments[into_idx].left_kmer_count = self.segments[into_idx]
-            .left_kmer_count
-            .max(self.segments[from_idx].left_kmer_count);
-        self.segments[into_idx].right_kmer_count = self.segments[into_idx]
-            .right_kmer_count
-            .max(self.segments[from_idx].right_kmer_count);
+        into.kmer_count = into.kmer_count.max(from.kmer_count);
+        into.left_kmer_count = into.left_kmer_count.max(from.left_kmer_count);
+        into.right_kmer_count = into.right_kmer_count.max(from.right_kmer_count);
     }
 
     fn common_suffix_len(left: &[char], right: &[char]) -> usize {
@@ -3443,7 +4446,7 @@ impl GfaGraph {
                 .all(|(left, right)| left == right)
     }
 
-    /// Port of `GFAGraph::SnpsToAmbig` for vector-backed GFA storage.
+    /// Port of `GFAGraph::SnpsToAmbig`.
     pub fn snps_to_ambig(&mut self) {
         while self.snps_to_ambig_one_premerge_pass() {}
         self.merge_forks();
@@ -3451,9 +4454,10 @@ impl GfaGraph {
     }
 
     fn snps_to_ambig_one_premerge_pass(&mut self) -> bool {
-        for seg_idx in 0..self.segments.len() {
-            if self.snps_to_ambig_one_left_branch(seg_idx)
-                || self.snps_to_ambig_one_right_branch(seg_idx)
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            if self.snps_to_ambig_one_left_branch(&segment)
+                || self.snps_to_ambig_one_right_branch(&segment)
             {
                 return true;
             }
@@ -3461,43 +4465,46 @@ impl GfaGraph {
         false
     }
 
-    fn snps_to_ambig_one_left_branch(&mut self, seg_idx: usize) -> bool {
-        if seg_idx >= self.segments.len() || self.segments[seg_idx].left_connections.len() != 2 {
+    fn snps_to_ambig_one_left_branch(&mut self, segment: &GfaSegmentRef) -> bool {
+        let left_connections: Vec<_> = segment
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        if left_connections.len() != 2 {
             return false;
         }
-        let left_connections = self.segments[seg_idx].left_connections.clone();
-        for &is_idx in &left_connections {
-            if is_idx >= self.segments.len()
-                || !self.segments[is_idx].left_connections.is_empty()
-                || !self.segments[is_idx].right_single()
-            {
+        for is in &left_connections {
+            let is_guard = is.lock().expect("GFA segment mutex poisoned");
+            if !is_guard.left_connections.is_empty() || !is_guard.right_single() {
                 return false;
             }
-            for &js_idx in &left_connections {
-                if js_idx == is_idx
-                    || js_idx >= self.segments.len()
-                    || self.segments[js_idx].len() < self.segments[is_idx].len()
-                {
+            let is_seq = is_guard.seq.clone();
+            let is_kmer_count = is_guard.kmer_count;
+            drop(is_guard);
+            for js in &left_connections {
+                if Arc::ptr_eq(js, is) {
                     continue;
                 }
-                if self.segments[js_idx].len() == 1
-                    || self.segments[is_idx].len() == 1
-                    || Self::suffix_after_last_matches(
-                        &self.segments[is_idx].seq,
-                        &self.segments[js_idx].seq,
-                    )
+                let js_seq = js.lock().expect("GFA segment mutex poisoned").seq.clone();
+                if js_seq.len() < is_seq.len() {
+                    continue;
+                }
+                if js_seq.len() == 1
+                    || is_seq.len() == 1
+                    || Self::suffix_after_last_matches(&is_seq, &js_seq)
                 {
-                    let merged = Self::ambiguous_pair(
-                        *self.segments[is_idx].seq.last().unwrap(),
-                        *self.segments[js_idx].seq.last().unwrap(),
-                    );
-                    let jlast = self.segments[js_idx].len() - 1;
-                    self.segments[js_idx].seq[jlast] = merged;
-                    self.segments[js_idx].kmer_count = self.segments[js_idx]
-                        .kmer_count
-                        .max(self.segments[is_idx].kmer_count);
-                    self.merge_fork_metadata(js_idx, is_idx);
-                    self.remove_segment_in_place(is_idx);
+                    let merged =
+                        Self::ambiguous_pair(*is_seq.last().unwrap(), *js_seq.last().unwrap());
+                    let mut js_guard = js.lock().expect("GFA segment mutex poisoned");
+                    let jlast = js_guard.len() - 1;
+                    js_guard.seq[jlast] = merged;
+                    js_guard.kmer_count = js_guard.kmer_count.max(is_kmer_count);
+                    drop(js_guard);
+                    self.merge_fork_metadata(js, is);
+                    self.remove_segment(is);
                     return true;
                 }
             }
@@ -3505,41 +4512,44 @@ impl GfaGraph {
         false
     }
 
-    fn snps_to_ambig_one_right_branch(&mut self, seg_idx: usize) -> bool {
-        if seg_idx >= self.segments.len() || self.segments[seg_idx].right_connections.len() != 2 {
+    fn snps_to_ambig_one_right_branch(&mut self, segment: &GfaSegmentRef) -> bool {
+        let right_connections: Vec<_> = segment
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        if right_connections.len() != 2 {
             return false;
         }
-        let right_connections = self.segments[seg_idx].right_connections.clone();
-        for &is_idx in &right_connections {
-            if is_idx >= self.segments.len()
-                || !self.segments[is_idx].right_connections.is_empty()
-                || !self.segments[is_idx].left_single()
-            {
+        for is in &right_connections {
+            let is_guard = is.lock().expect("GFA segment mutex poisoned");
+            if !is_guard.right_connections.is_empty() || !is_guard.left_single() {
                 return false;
             }
-            for &js_idx in &right_connections {
-                if js_idx == is_idx
-                    || js_idx >= self.segments.len()
-                    || self.segments[js_idx].len() < self.segments[is_idx].len()
-                {
+            let is_seq = is_guard.seq.clone();
+            let is_kmer_count = is_guard.kmer_count;
+            drop(is_guard);
+            for js in &right_connections {
+                if Arc::ptr_eq(js, is) {
                     continue;
                 }
-                if self.segments[js_idx].len() == 1
-                    || self.segments[is_idx].len() == 1
-                    || Self::prefix_after_first_matches(
-                        &self.segments[is_idx].seq,
-                        &self.segments[js_idx].seq,
-                    )
+                let js_seq = js.lock().expect("GFA segment mutex poisoned").seq.clone();
+                if js_seq.len() < is_seq.len() {
+                    continue;
+                }
+                if js_seq.len() == 1
+                    || is_seq.len() == 1
+                    || Self::prefix_after_first_matches(&is_seq, &js_seq)
                 {
-                    self.segments[js_idx].seq[0] = Self::ambiguous_pair(
-                        self.segments[is_idx].seq[0],
-                        self.segments[js_idx].seq[0],
-                    );
-                    self.segments[js_idx].kmer_count = self.segments[js_idx]
-                        .kmer_count
-                        .max(self.segments[is_idx].kmer_count);
-                    self.merge_fork_metadata(js_idx, is_idx);
-                    self.remove_segment_in_place(is_idx);
+                    let merged = Self::ambiguous_pair(is_seq[0], js_seq[0]);
+                    let mut js_guard = js.lock().expect("GFA segment mutex poisoned");
+                    js_guard.seq[0] = merged;
+                    js_guard.kmer_count = js_guard.kmer_count.max(is_kmer_count);
+                    drop(js_guard);
+                    self.merge_fork_metadata(js, is);
+                    self.remove_segment(is);
                     return true;
                 }
             }
@@ -3548,103 +4558,114 @@ impl GfaGraph {
     }
 
     fn collapse_one_single_base_snp_bubble(&mut self) -> bool {
-        for seg_idx in 0..self.segments.len() {
-            let Some(inext_idx) = self
-                .segments
-                .get(seg_idx)
-                .and_then(|segment| segment.right_connections.first().copied())
-                .and_then(|first_right| {
-                    self.segments
-                        .get(first_right)
-                        .and_then(|segment| segment.right_connections.first().copied())
-                })
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            let right_connections: Vec<_> = segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            let Some(first_right) = right_connections.first() else {
+                continue;
+            };
+            let Some(inext) = first_right
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .front()
+                .and_then(Weak::upgrade)
             else {
                 continue;
             };
-            if inext_idx >= self.segments.len() || inext_idx == seg_idx {
+            if Arc::ptr_eq(&inext, &segment) {
                 continue;
             }
-            let right_connection_count = self.segments[seg_idx].right_connections.len();
-            if right_connection_count == 0
-                || right_connection_count != self.segments[inext_idx].left_connections.len()
-            {
+            let inext_left_connections = inext
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .count();
+            if right_connections.is_empty() || right_connections.len() != inext_left_connections {
                 continue;
             }
+
             let mut ambig = Vec::new();
             let mut kcount = 0_usize;
             let mut is_snp = true;
             let mut ambiguous_left_kmers = Vec::new();
             let mut ambiguous_right_kmers = Vec::new();
-            for right_pos in 0..right_connection_count {
-                let rc_idx = self.segments[seg_idx].right_connections[right_pos];
-                if rc_idx >= self.segments.len()
-                    || !self.segments[rc_idx].left_single()
-                    || !self.segments[rc_idx].right_single()
-                    || self.segments[rc_idx].len() != 1
-                    || self.segments[rc_idx].right_connections[0] != inext_idx
+            for rc in &right_connections {
+                let mut rc_guard = rc.lock().expect("GFA segment mutex poisoned");
+                let rc_right = rc_guard.right_connections.front().and_then(Weak::upgrade);
+                if !rc_guard.left_single()
+                    || !rc_guard.right_single()
+                    || rc_guard.len() != 1
+                    || !rc_right.is_some_and(|right| Arc::ptr_eq(&right, &inext))
                 {
                     is_snp = false;
                     break;
                 }
-                ambig.push(self.segments[rc_idx].seq[0]);
-                self.segments[rc_idx].ensure_kmer_evidence_len();
-                Self::merge_kmer_lists(
-                    &mut ambiguous_left_kmers,
-                    &self.segments[rc_idx].left_kmers[0],
-                );
-                Self::merge_kmer_lists(
+                ambig.push(rc_guard.seq[0]);
+                rc_guard.ensure_kmer_evidence_len();
+                Self::merge_kmer_lists_from(&mut ambiguous_left_kmers, &mut rc_guard.left_kmers[0]);
+                Self::merge_kmer_lists_from(
                     &mut ambiguous_right_kmers,
-                    &self.segments[rc_idx].right_kmers[0],
+                    &mut rc_guard.right_kmers[0],
                 );
-                kcount = kcount.max(self.segments[rc_idx].kmer_count);
+                kcount = kcount.max(rc_guard.kmer_count);
             }
             if !is_snp {
                 continue;
             }
 
             let ambiguous = Self::ambiguous_chars(ambig);
-            let right_connections = std::mem::take(&mut self.segments[seg_idx].right_connections);
-            self.segments[inext_idx].ensure_kmer_evidence_len();
-            let inext_seq = std::mem::take(&mut self.segments[inext_idx].seq);
-            let inext_forks = std::mem::take(&mut self.segments[inext_idx].forks);
-            let inext_left_kmers = std::mem::take(&mut self.segments[inext_idx].left_kmers);
-            let inext_right_kmers = std::mem::take(&mut self.segments[inext_idx].right_kmers);
-            let inext_right_connections =
-                std::mem::take(&mut self.segments[inext_idx].right_connections);
-            let inext_kmer_count = self.segments[inext_idx].kmer_count;
-            let inext_right_kmer_count = self.segments[inext_idx].right_kmer_count;
-            let inext_right_len = self.segments[inext_idx].right_len;
+            let (
+                inext_seq,
+                inext_forks,
+                inext_left_kmers,
+                inext_right_kmers,
+                inext_kmer_count,
+                inext_right_kmer_count,
+                inext_right_len,
+            ) = {
+                let mut inext_guard = inext.lock().expect("GFA segment mutex poisoned");
+                inext_guard.ensure_kmer_evidence_len();
+                (
+                    std::mem::take(&mut inext_guard.seq),
+                    std::mem::take(&mut inext_guard.forks),
+                    std::mem::take(&mut inext_guard.left_kmers),
+                    std::mem::take(&mut inext_guard.right_kmers),
+                    inext_guard.kmer_count,
+                    inext_guard.right_kmer_count,
+                    inext_guard.right_len,
+                )
+            };
 
-            self.segments[seg_idx].ensure_kmer_evidence_len();
-            self.segments[seg_idx].seq.push(ambiguous);
-            self.segments[seg_idx].forks.push(GFA_NO_FORK);
-            self.segments[seg_idx].left_kmers.push(ambiguous_left_kmers);
-            self.segments[seg_idx]
-                .right_kmers
-                .push(ambiguous_right_kmers);
-            self.segments[seg_idx].seq.extend(inext_seq);
-            self.segments[seg_idx].forks.extend(inext_forks);
-            self.segments[seg_idx].left_kmers.extend(inext_left_kmers);
-            self.segments[seg_idx].right_kmers.extend(inext_right_kmers);
-            self.segments[seg_idx].kmer_count += kcount + inext_kmer_count;
-            self.segments[seg_idx].right_kmer_count = inext_right_kmer_count;
-            self.segments[seg_idx].right_len = inext_right_len;
-            for &right_idx in &inext_right_connections {
-                if right_idx < self.segments.len() {
-                    for link in &mut self.segments[right_idx].left_connections {
-                        if *link == inext_idx {
-                            *link = seg_idx;
-                        }
-                    }
-                }
+            {
+                let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                segment_guard.ensure_kmer_evidence_len();
+                segment_guard.seq.push(ambiguous);
+                segment_guard.forks.push(GFA_NO_FORK);
+                segment_guard.left_kmers.push(ambiguous_left_kmers);
+                segment_guard.right_kmers.push(ambiguous_right_kmers);
+                segment_guard.seq.extend(inext_seq);
+                segment_guard.forks.extend(inext_forks);
+                segment_guard.left_kmers.extend(inext_left_kmers);
+                segment_guard.right_kmers.extend(inext_right_kmers);
+                segment_guard.kmer_count += kcount + inext_kmer_count;
+                segment_guard.right_kmer_count = inext_right_kmer_count;
+                segment_guard.right_len = inext_right_len;
             }
-            self.segments[seg_idx].right_connections = inext_right_connections;
-            let mut remove = BTreeSet::new();
-            remove.insert(inext_idx);
-            for rc_idx in right_connections {
-                remove.insert(rc_idx);
+
+            for rc in right_connections {
+                self.remove_segment(&rc);
             }
-            self.remove_segments(&remove);
+            Self::transfer_right_links(&inext, &segment);
+            self.remove_segment(&inext);
             return true;
         }
         false
@@ -3688,17 +4709,21 @@ impl GfaGraph {
         let mut removed = 0_i32;
         let mut segments_to_erase = BTreeSet::new();
 
-        for seg_idx in 0..self.segments.len() {
-            if segments_to_erase.contains(&seg_idx) || seg_idx >= self.segments.len() {
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            if segments_to_erase.contains(&(Arc::as_ptr(&segment) as usize)) {
                 continue;
             }
-            let seg_len = self.segments[seg_idx].len() as i32;
-            if seg_len < kmer_len - 1 || !self.segments[seg_idx].right_fork() {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            let seg_len = segment_guard.len() as i32;
+            let right_fork = segment_guard.right_fork();
+            drop(segment_guard);
+            if seg_len < kmer_len - 1 || !right_fork {
                 continue;
             }
 
             let mut paths = self.expand(
-                seg_idx,
+                &segment,
                 seg_len - 1,
                 kmer_len - 2,
                 expand - kmer_len + 1,
@@ -3711,61 +4736,75 @@ impl GfaGraph {
             let path_num = paths.len() as i32;
             let mut segments_path_count: BTreeMap<usize, i32> = BTreeMap::new();
             for path in &paths {
-                for &segment in &path.segments {
-                    if segment != seg_idx
-                        && self
-                            .segments
-                            .get(segment)
-                            .map(|segment| segment.len() as i32 >= kmer_len - 1)
-                            .unwrap_or(false)
+                for path_segment in &path.segments {
+                    if !Arc::ptr_eq(path_segment, &segment)
+                        && path_segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .len() as i32
+                            >= kmer_len - 1
                     {
-                        *segments_path_count.entry(segment).or_insert(0) += 1;
+                        *segments_path_count
+                            .entry(Arc::as_ptr(path_segment) as usize)
+                            .or_insert(0) += 1;
                     }
                 }
             }
-            let Some(inext_idx) = paths[0].segments.iter().copied().find(|&segment| {
-                segment != seg_idx && segments_path_count.get(&segment) == Some(&path_num)
+            let Some(inext) = paths[0].segments.iter().find(|path_segment| {
+                !Arc::ptr_eq(path_segment, &segment)
+                    && segments_path_count.get(&(Arc::as_ptr(*path_segment) as usize))
+                        == Some(&path_num)
             }) else {
                 continue;
             };
+            let inext = Arc::clone(inext);
+            let inext_key = Arc::as_ptr(&inext) as usize;
 
             let mut all_segments = BTreeSet::new();
             for path in &mut paths {
-                if path.segments.last().copied() == Some(inext_idx) && path.right < kmer_len - 2 {
+                if path
+                    .segments
+                    .back()
+                    .is_some_and(|path_segment| Arc::ptr_eq(path_segment, &inext))
+                    && path.right < kmer_len - 2
+                {
                     path.len += kmer_len - 2 - path.right;
                     path.right = kmer_len - 1;
                 } else {
                     let mut len = 2 * (kmer_len - 1);
-                    for &segment in path.segments.iter().skip(1) {
-                        if segment == inext_idx {
+                    for path_segment in path.segments.iter().skip(1) {
+                        if Arc::ptr_eq(path_segment, &inext) {
                             break;
                         }
-                        len += self
-                            .segments
-                            .get(segment)
-                            .map(|segment| segment.len() as i32)
-                            .unwrap_or(0);
+                        len += path_segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .len() as i32;
                     }
                     path.clip_right(self, path.length() - len);
                 }
-                all_segments.extend(path.segments.iter().copied());
+                all_segments.extend(
+                    path.segments
+                        .iter()
+                        .map(|path_segment| Arc::as_ptr(path_segment) as usize),
+                );
             }
 
             let mut goes_outside = false;
             for path in &paths {
-                for &segment in path
+                for path_segment in path
                     .segments
                     .iter()
                     .skip(1)
                     .take(path.segments.len().saturating_sub(2))
                 {
-                    let Some(gfa_segment) = self.segments.get(segment) else {
-                        continue;
-                    };
-                    if gfa_segment
+                    if path_segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
                         .left_connections
                         .iter()
-                        .any(|left| !all_segments.contains(left))
+                        .filter_map(Weak::upgrade)
+                        .any(|left| !all_segments.contains(&(Arc::as_ptr(&left) as usize)))
                     {
                         goes_outside = true;
                         break;
@@ -3785,7 +4824,11 @@ impl GfaGraph {
                 if self.path_has_low_coverage_kmer(dbg_graph, path, kmer_len as usize) {
                     paths_to_erase.push(path);
                 } else {
-                    segments_to_keep.extend(path.segments.iter().copied());
+                    segments_to_keep.extend(
+                        path.segments
+                            .iter()
+                            .map(|path_segment| Arc::as_ptr(path_segment) as usize),
+                    );
                 }
             }
 
@@ -3794,20 +4837,23 @@ impl GfaGraph {
             }
 
             for path in paths_to_erase {
-                for &segment in &path.segments {
-                    if !segments_to_keep.contains(&segment) {
-                        segments_to_erase.insert(segment);
+                for path_segment in &path.segments {
+                    let path_segment_key = Arc::as_ptr(path_segment) as usize;
+                    if !segments_to_keep.contains(&path_segment_key) {
+                        segments_to_erase.insert(path_segment_key);
                     }
                 }
                 if path.segments.len() == 2 {
                     removed += 1;
-                    self.unlink_segments(seg_idx, inext_idx);
+                    Self::unlink_segments(&segment, &inext);
                 }
             }
+            segments_to_erase.remove(&(Arc::as_ptr(&segment) as usize));
+            segments_to_erase.remove(&inext_key);
         }
 
         removed += segments_to_erase.len() as i32;
-        self.remove_segments(&segments_to_erase);
+        self.remove_segments_by_key(&segments_to_erase);
         if removed > 0 {
             self.merge_forks();
         }
@@ -3820,14 +4866,24 @@ impl GfaGraph {
         path: &GfaPath,
         kmer_len: usize,
     ) -> bool {
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            self.path_has_low_coverage_kmer_n::<G, N>(dbg_graph, path, kmer_len)
+        })
+    }
+
+    fn path_has_low_coverage_kmer_n<G: DBGraph, const N: usize>(
+        &self,
+        dbg_graph: &G,
+        path: &GfaPath,
+        kmer_len: usize,
+    ) -> bool {
         let sequence = path.sequence(self);
-        let chars: Vec<char> = sequence.chars().collect();
-        if chars.len() < kmer_len {
+        if sequence.len() < kmer_len {
             return true;
         }
-        chars.windows(kmer_len).any(|window| {
-            let kmer_string: String = window.iter().collect();
-            let node = dbg_graph.get_node(&Kmer::from_kmer_str(&kmer_string));
+        sequence.as_bytes().windows(kmer_len).any(|window| {
+            let kmer = KmerN::<N>::from_ascii_bytes(window);
+            let node = dbg_graph.get_node_n::<N>(&kmer);
             dbg_graph.abundance(&node) < 2
         })
     }
@@ -3843,14 +4899,16 @@ impl GfaGraph {
         let mut removed = 0_i32;
         let mut segments_to_erase = BTreeSet::new();
 
-        for seg_idx in 0..self.segments.len() {
-            if seg_idx >= self.segments.len() {
-                continue;
-            }
-            if self.segments[seg_idx].left_fork() {
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_fork()
+            {
                 removed += self.remove_homopolymer_indels_left(
                     dbg_graph,
-                    seg_idx,
+                    &segment,
                     kmer_len,
                     threshold,
                     min_poly_len,
@@ -3858,13 +4916,14 @@ impl GfaGraph {
                 );
             }
 
-            if seg_idx >= self.segments.len() {
-                continue;
-            }
-            if self.segments[seg_idx].right_fork() {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_fork()
+            {
                 removed += self.remove_homopolymer_indels_right(
                     dbg_graph,
-                    seg_idx,
+                    &segment,
                     kmer_len,
                     threshold,
                     min_poly_len,
@@ -3873,7 +4932,7 @@ impl GfaGraph {
             }
         }
 
-        self.remove_segments(&segments_to_erase);
+        self.remove_segments_by_key(&segments_to_erase);
         if removed > 0 {
             self.merge_forks();
         }
@@ -3883,40 +4942,48 @@ impl GfaGraph {
     fn remove_homopolymer_indels_left<G: DBGraph>(
         &mut self,
         dbg_graph: &G,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         kmer_len: i32,
         threshold: f64,
         min_poly_len: i32,
         segments_to_erase: &mut BTreeSet<usize>,
     ) -> i32 {
-        let paths = self.expand(seg_idx, 0, kmer_len - 1, 0, usize::MAX, false);
-        let Some(inext_idx) = paths
+        let paths = self.expand(segment, 0, kmer_len - 1, 0, usize::MAX, false);
+        let Some(inext) = paths
             .first()
-            .and_then(|path| path.segments.first())
-            .copied()
+            .and_then(|path| path.segments.front())
+            .map(Arc::clone)
         else {
             return 0;
         };
         let mut max_insert = 0_i32;
         let mut min_insert = i32::MAX;
         for path in &paths {
-            if path.length() != kmer_len || path.segments.first().copied() != Some(inext_idx) {
+            if path.length() != kmer_len
+                || !path
+                    .segments
+                    .front()
+                    .is_some_and(|path_segment| Arc::ptr_eq(path_segment, &inext))
+            {
                 return 0;
             }
-            let first_chunk = self
-                .segments
-                .get(inext_idx)
-                .map(|segment| segment.len() as i32 - path.left)
-                .unwrap_or(0);
+            let first_chunk =
+                inext.lock().expect("GFA segment mutex poisoned").len() as i32 - path.left;
             let insert = kmer_len - first_chunk - 1;
             max_insert = max_insert.max(insert);
             min_insert = min_insert.min(insert);
         }
-        if min_insert >= max_insert || inext_idx >= self.segments.len() {
+        if min_insert >= max_insert {
             return 0;
         }
 
-        let Some(&c) = self.segments[inext_idx].seq.last() else {
+        let Some(c) = inext
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .seq
+            .last()
+            .copied()
+        else {
             return 0;
         };
         let poly_len = self.left_homopolymer_len(paths.clone(), c, kmer_len);
@@ -3928,8 +4995,8 @@ impl GfaGraph {
             paths,
             threshold,
             true,
-            inext_idx,
-            seg_idx,
+            &inext,
+            segment,
             segments_to_erase,
         )
     }
@@ -3937,21 +5004,30 @@ impl GfaGraph {
     fn remove_homopolymer_indels_right<G: DBGraph>(
         &mut self,
         dbg_graph: &G,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         kmer_len: i32,
         threshold: f64,
         min_poly_len: i32,
         segments_to_erase: &mut BTreeSet<usize>,
     ) -> i32 {
-        let seg_len = self.segments[seg_idx].len() as i32;
-        let paths = self.expand(seg_idx, seg_len - 1, 0, kmer_len - 1, usize::MAX, false);
-        let Some(inext_idx) = paths.first().and_then(|path| path.segments.last()).copied() else {
+        let seg_len = segment.lock().expect("GFA segment mutex poisoned").len() as i32;
+        let paths = self.expand(segment, seg_len - 1, 0, kmer_len - 1, usize::MAX, false);
+        let Some(inext) = paths
+            .first()
+            .and_then(|path| path.segments.back())
+            .map(Arc::clone)
+        else {
             return 0;
         };
         let mut max_insert = 0_i32;
         let mut min_insert = i32::MAX;
         for path in &paths {
-            if path.length() != kmer_len || path.segments.last().copied() != Some(inext_idx) {
+            if path.length() != kmer_len
+                || !path
+                    .segments
+                    .back()
+                    .is_some_and(|path_segment| Arc::ptr_eq(path_segment, &inext))
+            {
                 return 0;
             }
             let last_chunk = path.right + 1;
@@ -3959,11 +5035,17 @@ impl GfaGraph {
             max_insert = max_insert.max(insert);
             min_insert = min_insert.min(insert);
         }
-        if min_insert >= max_insert || inext_idx >= self.segments.len() {
+        if min_insert >= max_insert {
             return 0;
         }
 
-        let Some(&c) = self.segments[inext_idx].seq.first() else {
+        let Some(c) = inext
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .seq
+            .first()
+            .copied()
+        else {
             return 0;
         };
         let poly_len = self.right_homopolymer_len(paths.clone(), c, kmer_len);
@@ -3975,8 +5057,8 @@ impl GfaGraph {
             paths,
             threshold,
             false,
-            seg_idx,
-            inext_idx,
+            segment,
+            &inext,
             segments_to_erase,
         )
     }
@@ -3990,7 +5072,13 @@ impl GfaGraph {
                     all_same = false;
                     break;
                 };
-                if self.segments[pos.segment].seq[pos.pos as usize] != c {
+                let Some(pos_segment) = pos.segment else {
+                    all_same = false;
+                    break;
+                };
+                if pos_segment.lock().expect("GFA segment mutex poisoned").seq[pos.pos as usize]
+                    != c
+                {
                     all_same = false;
                     break;
                 }
@@ -4013,7 +5101,13 @@ impl GfaGraph {
                     all_same = false;
                     break;
                 };
-                if self.segments[pos.segment].seq[pos.pos as usize] != c {
+                let Some(pos_segment) = pos.segment else {
+                    all_same = false;
+                    break;
+                };
+                if pos_segment.lock().expect("GFA segment mutex poisoned").seq[pos.pos as usize]
+                    != c
+                {
                     all_same = false;
                     break;
                 }
@@ -4033,15 +5127,40 @@ impl GfaGraph {
         paths: Vec<GfaPath>,
         threshold: f64,
         _left_side: bool,
-        unlink_left: usize,
-        unlink_right: usize,
+        unlink_left: &GfaSegmentRef,
+        unlink_right: &GfaSegmentRef,
+        segments_to_erase: &mut BTreeSet<usize>,
+    ) -> i32 {
+        let kmer_len = dbg_graph.kmer_len();
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            self.remove_low_abundance_indel_paths_n::<G, N>(
+                dbg_graph,
+                paths,
+                threshold,
+                _left_side,
+                unlink_left,
+                unlink_right,
+                segments_to_erase,
+            )
+        })
+    }
+
+    fn remove_low_abundance_indel_paths_n<G: DBGraph, const N: usize>(
+        &mut self,
+        dbg_graph: &G,
+        paths: Vec<GfaPath>,
+        threshold: f64,
+        _left_side: bool,
+        unlink_left: &GfaSegmentRef,
+        unlink_right: &GfaSegmentRef,
         segments_to_erase: &mut BTreeSet<usize>,
     ) -> i32 {
         let mut count_path: Vec<(i32, GfaPath)> = paths
             .into_iter()
             .map(|path| {
                 let sequence = path.sequence(self);
-                let node = dbg_graph.get_node(&Kmer::from_kmer_str(&sequence));
+                let kmer = KmerN::<N>::from_ascii_bytes(sequence.as_bytes());
+                let node = dbg_graph.get_node_n::<N>(&kmer);
                 (dbg_graph.abundance(&node), path)
             })
             .collect();
@@ -4061,140 +5180,171 @@ impl GfaGraph {
         for (count, path) in count_path {
             if (count as f64) < threshold * (highest as f64) {
                 removed += 1;
-                for &segment in path
+                for segment in path
                     .segments
                     .iter()
                     .skip(1)
                     .take(path.segments.len().saturating_sub(2))
                 {
-                    segments_to_erase.insert(segment);
+                    segments_to_erase.insert(Arc::as_ptr(segment) as usize);
                 }
                 if path.segments.len() == 2 {
-                    self.unlink_segments(unlink_left, unlink_right);
+                    Self::unlink_segments(unlink_left, unlink_right);
                 }
             } else {
-                for &segment in path
+                for segment in path
                     .segments
                     .iter()
                     .skip(1)
                     .take(path.segments.len().saturating_sub(2))
                 {
-                    segments_to_erase.remove(&segment);
+                    segments_to_erase.remove(&(Arc::as_ptr(segment) as usize));
                 }
             }
         }
         removed
     }
 
-    fn are_copies_of_same(&self, left_idx: usize, right_idx: usize) -> bool {
-        if left_idx >= self.segments.len() || right_idx >= self.segments.len() {
-            return false;
-        }
-        match (
-            self.segments[left_idx].copy_of,
-            self.segments[right_idx].copy_of,
-        ) {
-            (Some(left_copy), Some(right_copy)) if left_copy == right_copy => true,
-            (Some(copy), _) if copy == right_idx => true,
-            (_, Some(copy)) if copy == left_idx => true,
+    fn are_copies_of_same(&self, left: &GfaSegmentRef, right: &GfaSegmentRef) -> bool {
+        let left_copy = left
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let right_copy = right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade);
+        match (left_copy, right_copy) {
+            (Some(left_copy), Some(right_copy)) if Arc::ptr_eq(&left_copy, &right_copy) => true,
+            (Some(copy), _) if Arc::ptr_eq(&copy, right) => true,
+            (_, Some(copy)) if Arc::ptr_eq(&copy, left) => true,
             _ => false,
         }
     }
 
-    /// Port of `GFAGraph::MergeSimpleLinks` for stable-index GFA storage.
+    /// Port of `GFAGraph::MergeSimpleLinks`.
     pub fn merge_simple_links(&mut self) {
-        loop {
-            let mut merged = false;
-            for idx in 0..self.segments.len() {
-                if self.segments[idx].left_connections.len() == 1 {
-                    let left_idx = self.segments[idx].left_connections[0];
-                    if left_idx != idx
-                        && left_idx < self.segments.len()
-                        && self.segments[left_idx].right_connections.len() == 1
-                        && self.segments[left_idx].right_connections[0] == idx
-                    {
-                        self.segments[idx].ensure_kmer_evidence_len();
-                        self.segments[left_idx].ensure_kmer_evidence_len();
-                        let right_links = std::mem::take(&mut self.segments[idx].right_connections);
-                        let appended = std::mem::take(&mut self.segments[idx].seq);
-                        let appended_forks = std::mem::take(&mut self.segments[idx].forks);
-                        let appended_left_kmers =
-                            std::mem::take(&mut self.segments[idx].left_kmers);
-                        let appended_right_kmers =
-                            std::mem::take(&mut self.segments[idx].right_kmers);
-                        self.segments[left_idx].seq.extend(appended);
-                        self.segments[left_idx].forks.extend(appended_forks);
-                        self.segments[left_idx]
-                            .left_kmers
-                            .extend(appended_left_kmers);
-                        self.segments[left_idx]
-                            .right_kmers
-                            .extend(appended_right_kmers);
-                        for &right in &right_links {
-                            if let Some(segment) = self.segments.get_mut(right) {
-                                for link in &mut segment.left_connections {
-                                    if *link == idx {
-                                        *link = left_idx;
-                                    }
-                                }
-                            }
-                        }
-                        self.segments[left_idx].right_connections = right_links;
-                        let mut remove = BTreeSet::new();
-                        remove.insert(idx);
-                        self.remove_segments(&remove);
-                        merged = true;
-                        break;
-                    }
+        let mut cursor = self.segments.front().cloned();
+        while let Some(current_segment) = cursor {
+            let segment = Arc::clone(&current_segment);
+            let mut found_current = false;
+            cursor = None;
+            for candidate in &self.segments {
+                if found_current {
+                    cursor = Some(Arc::clone(candidate));
+                    break;
                 }
-
-                if self.segments[idx].right_connections.len() == 1 {
-                    let right_idx = self.segments[idx].right_connections[0];
-                    if right_idx != idx
-                        && right_idx < self.segments.len()
-                        && self.segments[right_idx].left_connections.len() == 1
-                        && self.segments[right_idx].left_connections[0] == idx
-                    {
-                        self.segments[idx].ensure_kmer_evidence_len();
-                        self.segments[right_idx].ensure_kmer_evidence_len();
-                        let left_links = std::mem::take(&mut self.segments[idx].left_connections);
-                        let mut prepended = std::mem::take(&mut self.segments[idx].seq);
-                        prepended.extend(std::mem::take(&mut self.segments[right_idx].seq));
-                        let mut prepended_forks = std::mem::take(&mut self.segments[idx].forks);
-                        prepended_forks.extend(std::mem::take(&mut self.segments[right_idx].forks));
-                        let mut prepended_left_kmers =
-                            std::mem::take(&mut self.segments[idx].left_kmers);
-                        prepended_left_kmers
-                            .extend(std::mem::take(&mut self.segments[right_idx].left_kmers));
-                        let mut prepended_right_kmers =
-                            std::mem::take(&mut self.segments[idx].right_kmers);
-                        prepended_right_kmers
-                            .extend(std::mem::take(&mut self.segments[right_idx].right_kmers));
-                        self.segments[right_idx].seq = prepended;
-                        self.segments[right_idx].forks = prepended_forks;
-                        self.segments[right_idx].left_kmers = prepended_left_kmers;
-                        self.segments[right_idx].right_kmers = prepended_right_kmers;
-                        self.segments[right_idx].frame = self.segments[idx].frame;
-                        for &left in &left_links {
-                            if let Some(segment) = self.segments.get_mut(left) {
-                                for link in &mut segment.right_connections {
-                                    if *link == idx {
-                                        *link = right_idx;
-                                    }
-                                }
-                            }
-                        }
-                        self.segments[right_idx].left_connections = left_links;
-                        let mut remove = BTreeSet::new();
-                        remove.insert(idx);
-                        self.remove_segments(&remove);
-                        merged = true;
-                        break;
-                    }
+                if Arc::ptr_eq(candidate, &current_segment) {
+                    found_current = true;
                 }
             }
-            if !merged {
-                break;
+
+            let left_connection = {
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                if segment_guard.left_connections.len() == 1 {
+                    segment_guard
+                        .left_connections
+                        .front()
+                        .and_then(Weak::upgrade)
+                } else {
+                    None
+                }
+            };
+            if let Some(left) = left_connection {
+                let left_right_single_to_segment = {
+                    let left_guard = left.lock().expect("GFA segment mutex poisoned");
+                    left_guard.right_connections.len() == 1
+                        && left_guard
+                            .right_connections
+                            .front()
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|right| Arc::ptr_eq(&right, &segment))
+                };
+                if !Arc::ptr_eq(&left, &segment) && left_right_single_to_segment {
+                    let (appended, appended_forks, appended_left_kmers, appended_right_kmers) = {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        segment_guard.ensure_kmer_evidence_len();
+                        (
+                            std::mem::take(&mut segment_guard.seq),
+                            std::mem::take(&mut segment_guard.forks),
+                            std::mem::take(&mut segment_guard.left_kmers),
+                            std::mem::take(&mut segment_guard.right_kmers),
+                        )
+                    };
+                    {
+                        let mut left_guard = left.lock().expect("GFA segment mutex poisoned");
+                        left_guard.ensure_kmer_evidence_len();
+                        left_guard.seq.extend(appended);
+                        left_guard.forks.extend(appended_forks);
+                        left_guard.left_kmers.extend(appended_left_kmers);
+                        left_guard.right_kmers.extend(appended_right_kmers);
+                    }
+                    Self::transfer_right_links(&segment, &left);
+                    self.remove_segment(&segment);
+                    continue;
+                }
+            }
+
+            let right_connection = {
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                if segment_guard.right_connections.len() == 1 {
+                    segment_guard
+                        .right_connections
+                        .front()
+                        .and_then(Weak::upgrade)
+                } else {
+                    None
+                }
+            };
+            if let Some(right) = right_connection {
+                let right_left_single_to_segment = {
+                    let right_guard = right.lock().expect("GFA segment mutex poisoned");
+                    right_guard.left_connections.len() == 1
+                        && right_guard
+                            .left_connections
+                            .front()
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|left| Arc::ptr_eq(&left, &segment))
+                };
+                if !Arc::ptr_eq(&right, &segment) && right_left_single_to_segment {
+                    let (
+                        mut prepended,
+                        mut prepended_forks,
+                        mut prepended_left_kmers,
+                        mut prepended_right_kmers,
+                        frame,
+                    ) = {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        segment_guard.ensure_kmer_evidence_len();
+                        (
+                            std::mem::take(&mut segment_guard.seq),
+                            std::mem::take(&mut segment_guard.forks),
+                            std::mem::take(&mut segment_guard.left_kmers),
+                            std::mem::take(&mut segment_guard.right_kmers),
+                            segment_guard.frame,
+                        )
+                    };
+                    {
+                        let mut right_guard = right.lock().expect("GFA segment mutex poisoned");
+                        right_guard.ensure_kmer_evidence_len();
+                        prepended.extend(std::mem::take(&mut right_guard.seq));
+                        prepended_forks.extend(std::mem::take(&mut right_guard.forks));
+                        prepended_left_kmers.extend(std::mem::take(&mut right_guard.left_kmers));
+                        prepended_right_kmers.extend(std::mem::take(&mut right_guard.right_kmers));
+                        right_guard.seq = prepended;
+                        right_guard.forks = prepended_forks;
+                        right_guard.left_kmers = prepended_left_kmers;
+                        right_guard.right_kmers = prepended_right_kmers;
+                        right_guard.frame = frame;
+                    }
+                    Self::transfer_left_links(&segment, &right);
+                    self.remove_segment(&segment);
+                    continue;
+                }
             }
         }
     }
@@ -4203,32 +5353,36 @@ impl GfaGraph {
     pub fn clip_to_codons(&mut self) -> Result<(), String> {
         loop {
             let mut remove = BTreeSet::new();
-            for idx in 0..self.segments.len() {
-                if self.segments[idx].frame < 0 {
+            for segment in &self.segments {
+                let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                if segment_guard.frame < 0 {
                     return Err("Unknown frame".to_string());
                 }
 
-                if self.segments[idx].left_connections.is_empty() && self.segments[idx].frame > 0 {
-                    let lclip = (3 - self.segments[idx].frame) as usize;
-                    if self.segments[idx].len() > lclip {
-                        self.segments[idx].seq.drain(0..lclip);
-                        self.segments[idx].forks.drain(0..lclip);
-                        self.segments[idx].frame = 0;
+                if segment_guard.left_connections.is_empty() && segment_guard.frame > 0 {
+                    let lclip = (3 - segment_guard.frame) as usize;
+                    if segment_guard.len() > lclip {
+                        segment_guard.seq.drain(0..lclip);
+                        segment_guard.forks.drain(0..lclip);
+                        segment_guard.left_kmers.drain(0..lclip);
+                        segment_guard.right_kmers.drain(0..lclip);
+                        segment_guard.frame = 0;
                     } else {
-                        remove.insert(idx);
+                        remove.insert(Arc::as_ptr(segment) as usize);
                         continue;
                     }
                 }
 
-                let right_remainder =
-                    (self.segments[idx].frame as usize + self.segments[idx].len()) % 3;
-                if self.segments[idx].right_connections.is_empty() && right_remainder > 0 {
-                    if self.segments[idx].len() > right_remainder {
-                        let new_len = self.segments[idx].len() - right_remainder;
-                        self.segments[idx].seq.truncate(new_len);
-                        self.segments[idx].forks.truncate(new_len);
+                let right_remainder = (segment_guard.frame as usize + segment_guard.len()) % 3;
+                if segment_guard.right_connections.is_empty() && right_remainder > 0 {
+                    if segment_guard.len() > right_remainder {
+                        let new_len = segment_guard.len() - right_remainder;
+                        segment_guard.seq.truncate(new_len);
+                        segment_guard.forks.truncate(new_len);
+                        segment_guard.left_kmers.truncate(new_len);
+                        segment_guard.right_kmers.truncate(new_len);
                     } else {
-                        remove.insert(idx);
+                        remove.insert(Arc::as_ptr(segment) as usize);
                     }
                 }
             }
@@ -4236,7 +5390,7 @@ impl GfaGraph {
             if remove.is_empty() {
                 break;
             }
-            self.remove_segments(&remove);
+            self.remove_segments_by_key(&remove);
         }
         self.merge_redundant_links();
         Ok(())
@@ -4248,155 +5402,171 @@ impl GfaGraph {
             return;
         }
 
-        let mut remove = BTreeSet::new();
-        let initial_len = self.segments.len();
-        let mut idx = 0;
-        let mut original_remaining = initial_len;
-        while original_remaining > 0 {
-            if idx >= self.segments.len() || remove.contains(&idx) {
-                original_remaining -= 1;
-                idx += 1;
-                continue;
-            }
-            let seg_len = self.segments[idx].len();
-            let frame = self.segments[idx].frame;
-            self.segments[idx].frame = -1;
+        let original_segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in original_segments {
+            let (mut seg_len, frame) = {
+                let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                let seg_len = segment_guard.len();
+                let frame = segment_guard.frame;
+                segment_guard.frame = -1;
+                (seg_len, frame)
+            };
 
-            let reset_frame = self.segments[idx].frame;
-            if self.segments[idx].left_fork() && reset_frame > 0 {
+            let reset_frame = segment.lock().expect("GFA segment mutex poisoned").frame;
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_fork()
+                && reset_frame > 0
+            {
                 let shift = (3 - reset_frame) as usize;
-                if seg_len > shift || self.segments[idx].right_connections.is_empty() {
+                let right_connections_empty = segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_connections
+                    .is_empty();
+                if seg_len > shift || right_connections_empty {
                     let delta_len = shift.min(seg_len);
-                    let delta_seq = self.segments[idx].seq[..delta_len].to_vec();
-                    let left_connections = self.segments[idx].left_connections.clone();
-                    let mut front_insertions = 0;
-                    for left_idx in left_connections {
-                        let mut left_idx = left_idx + front_insertions;
-                        if left_idx >= self.segments.len() {
-                            continue;
-                        }
+                    let (delta_seq, left_connections, group) = {
+                        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        (
+                            segment_guard.seq[..delta_len].to_vec(),
+                            segment_guard
+                                .left_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .collect::<Vec<_>>(),
+                            segment_guard.group,
+                        )
+                    };
+                    for left in left_connections {
                         let mut new_segment = GfaSegment::new(delta_seq.clone());
-                        new_segment.group = self.segments[idx].group;
-                        let new_idx = self.push_segment_front_tracking(
-                            new_segment,
-                            &mut remove,
-                            &mut [&mut idx, &mut left_idx],
-                        );
-                        front_insertions += 1;
-                        self.unlink_segments(left_idx, idx);
-                        self.link_segments(left_idx, new_idx);
-                        self.link_segments(new_idx, idx);
+                        new_segment.group = group;
+                        let new_segment = self.push_segment_front(new_segment);
+                        Self::unlink_segments(&left, &segment);
+                        Self::link_segments(&left, &new_segment);
+                        Self::link_segments(&new_segment, &segment);
                     }
                 } else {
-                    let left_connections = self.segments[idx].left_connections.clone();
-                    let right_connections = self.segments[idx].right_connections.clone();
-                    let mut front_insertions = 0;
+                    let (left_connections, right_connections, segment_copy) = {
+                        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        (
+                            segment_guard
+                                .left_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .collect::<Vec<_>>(),
+                            segment_guard
+                                .right_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .collect::<Vec<_>>(),
+                            segment_guard.clone(),
+                        )
+                    };
                     for left_idx in left_connections {
-                        for right_idx in right_connections.iter().copied() {
-                            let mut left_idx = left_idx + front_insertions;
-                            let mut right_idx = right_idx + front_insertions;
-                            if left_idx >= self.segments.len() || right_idx >= self.segments.len() {
-                                continue;
-                            }
-                            let mut new_segment = self.segments[idx].clone();
+                        for right_idx in &right_connections {
+                            let mut new_segment = segment_copy.clone();
                             new_segment.left_connections.clear();
                             new_segment.right_connections.clear();
-                            let new_idx = self.push_segment_front_tracking(
-                                new_segment,
-                                &mut remove,
-                                &mut [&mut idx, &mut left_idx, &mut right_idx],
-                            );
-                            front_insertions += 1;
-                            self.link_segments(left_idx, new_idx);
-                            self.link_segments(new_idx, right_idx);
+                            let new_segment = self.push_segment_front(new_segment);
+                            Self::link_segments(&left_idx, &new_segment);
+                            Self::link_segments(&new_segment, right_idx);
                         }
                     }
                 }
 
                 if seg_len > shift {
-                    self.segments[idx].seq.drain(0..shift);
-                    self.segments[idx].forks.drain(0..shift);
-                    self.segments[idx].left_kmers.drain(0..shift);
-                    self.segments[idx].right_kmers.drain(0..shift);
+                    let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                    segment_guard.seq.drain(0..shift);
+                    segment_guard.forks.drain(0..shift);
+                    segment_guard.left_kmers.drain(0..shift);
+                    segment_guard.right_kmers.drain(0..shift);
+                    seg_len -= shift;
                 } else {
-                    remove.insert(idx);
-                    original_remaining -= 1;
-                    idx += 1;
+                    self.remove_segment(&segment);
                     continue;
                 }
             }
 
-            let seg_len = self.segments[idx].len();
             let right_shift = ((frame.max(0) as usize) + seg_len) % 3;
-            if self.segments[idx].right_fork() && right_shift > 0 {
-                if seg_len > right_shift || self.segments[idx].left_connections.is_empty() {
-                    let delta_seq = self.segments[idx].seq[seg_len - right_shift..].to_vec();
-                    let right_connections = self.segments[idx].right_connections.clone();
-                    let mut front_insertions = 0;
-                    for right_idx in right_connections {
-                        let mut right_idx = right_idx + front_insertions;
-                        if right_idx >= self.segments.len() {
-                            continue;
-                        }
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_fork()
+                && right_shift > 0
+            {
+                let left_connections_empty = segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections
+                    .is_empty();
+                if seg_len > right_shift || left_connections_empty {
+                    let (delta_seq, right_connections, group) = {
+                        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        (
+                            segment_guard.seq[seg_len - right_shift..].to_vec(),
+                            segment_guard
+                                .right_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .collect::<Vec<_>>(),
+                            segment_guard.group,
+                        )
+                    };
+                    for right in right_connections {
                         let mut new_segment = GfaSegment::new(delta_seq.clone());
-                        new_segment.group = self.segments[idx].group;
-                        let new_idx = self.push_segment_front_tracking(
-                            new_segment,
-                            &mut remove,
-                            &mut [&mut idx, &mut right_idx],
-                        );
-                        front_insertions += 1;
-                        self.unlink_segments(idx, right_idx);
-                        self.link_segments(new_idx, right_idx);
-                        self.link_segments(idx, new_idx);
+                        new_segment.group = group;
+                        let new_segment = self.push_segment_front(new_segment);
+                        Self::unlink_segments(&segment, &right);
+                        Self::link_segments(&new_segment, &right);
+                        Self::link_segments(&segment, &new_segment);
                     }
                 } else {
-                    let left_connections = self.segments[idx].left_connections.clone();
-                    let right_connections = self.segments[idx].right_connections.clone();
-                    let mut front_insertions = 0;
+                    let (left_connections, right_connections, segment_copy) = {
+                        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        (
+                            segment_guard
+                                .left_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .collect::<Vec<_>>(),
+                            segment_guard
+                                .right_connections
+                                .iter()
+                                .filter_map(Weak::upgrade)
+                                .collect::<Vec<_>>(),
+                            segment_guard.clone(),
+                        )
+                    };
                     for left_idx in left_connections {
-                        for right_idx in right_connections.iter().copied() {
-                            let mut left_idx = left_idx + front_insertions;
-                            let mut right_idx = right_idx + front_insertions;
-                            if left_idx >= self.segments.len() || right_idx >= self.segments.len() {
-                                continue;
-                            }
-                            let mut new_segment = self.segments[idx].clone();
+                        for right_idx in &right_connections {
+                            let mut new_segment = segment_copy.clone();
                             new_segment.left_connections.clear();
                             new_segment.right_connections.clear();
-                            let new_idx = self.push_segment_front_tracking(
-                                new_segment,
-                                &mut remove,
-                                &mut [&mut idx, &mut left_idx, &mut right_idx],
-                            );
-                            front_insertions += 1;
-                            self.link_segments(left_idx, new_idx);
-                            self.link_segments(new_idx, right_idx);
+                            let new_segment = self.push_segment_front(new_segment);
+                            Self::link_segments(&left_idx, &new_segment);
+                            Self::link_segments(&new_segment, right_idx);
                         }
                     }
                 }
 
                 if seg_len > right_shift {
-                    self.segments[idx].seq.truncate(seg_len - right_shift);
-                    self.segments[idx].forks.truncate(seg_len - right_shift);
-                    self.segments[idx]
-                        .left_kmers
-                        .truncate(seg_len - right_shift);
-                    self.segments[idx]
-                        .right_kmers
-                        .truncate(seg_len - right_shift);
+                    let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                    segment_guard.seq.truncate(seg_len - right_shift);
+                    segment_guard.forks.truncate(seg_len - right_shift);
+                    segment_guard.left_kmers.truncate(seg_len - right_shift);
+                    segment_guard.right_kmers.truncate(seg_len - right_shift);
                 } else {
-                    remove.insert(idx);
+                    self.remove_segment(&segment);
                 }
             }
-            original_remaining -= 1;
-            idx += 1;
         }
-        self.remove_segments(&remove);
         self.merge_simple_links();
         self.generate_kmers(dbg_graph);
 
-        for segment in &mut self.segments {
+        for segment in &self.segments {
+            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
             let nuc_seq: String = segment.seq.iter().collect();
             let prot_seq: Vec<char> = genetic_code.translate(&nuc_seq, false).chars().collect();
             let mut left_kmers = vec![Vec::new(); prot_seq.len()];
@@ -4426,7 +5596,7 @@ impl GfaGraph {
         self.calculate_coverage_and_enumerate_segments();
     }
 
-    /// Port of `GFAGraph::SplitGroups` for vector-backed segments.
+    /// Port of `GFAGraph::SplitGroups` on a copied graph.
     pub fn split_groups(&self) -> Vec<GfaGraph> {
         self.clone().split_groups_into()
     }
@@ -4438,80 +5608,28 @@ impl GfaGraph {
         let GfaGraph {
             segments,
             target,
-            k_signature,
             kmer_len,
-            score,
-            id,
-            sentinel,
-            size,
-            is_aa,
-            max_num,
+            ..
         } = self;
 
-        let mut groups: HashMap<i32, Vec<(usize, GfaSegment)>> = HashMap::new();
+        let mut groups: HashMap<i32, LinkedList<GfaSegmentRef>> = HashMap::new();
         let mut group_order = Vec::new();
-        for (idx, segment) in segments.into_iter().enumerate() {
-            if !groups.contains_key(&segment.group) {
-                group_order.push(segment.group);
+        for segment in segments {
+            let group = segment.lock().expect("GFA segment mutex poisoned").group;
+            if !groups.contains_key(&group) {
+                group_order.push(group);
             }
-            groups
-                .entry(segment.group)
-                .or_default()
-                .push((idx, segment));
+            groups.entry(group).or_default().push_back(segment);
         }
 
         let mut result = Vec::new();
-        let mut target = Some(target);
-        let mut k_signature = Some(k_signature);
-        for (group_position, group) in group_order.iter().rev().enumerate() {
+        for group in group_order.iter().rev() {
             let Some(entries) = groups.remove(group) else {
                 continue;
             };
-            let index_map: BTreeMap<usize, usize> = entries
-                .iter()
-                .enumerate()
-                .map(|(new_idx, (old_idx, _))| (*old_idx, new_idx))
-                .collect();
-            let is_last_group = group_position + 1 == group_order.len();
-            let graph_target = if is_last_group {
-                target.take().unwrap_or_default()
-            } else {
-                target.as_ref().cloned().unwrap_or_default()
-            };
-            let graph_k_signature = if is_last_group {
-                k_signature.take().unwrap_or_default()
-            } else {
-                k_signature.as_ref().cloned().unwrap_or_default()
-            };
-            let segments = entries
-                .into_iter()
-                .map(|(_, mut segment)| {
-                    segment.left_connections = segment
-                        .left_connections
-                        .into_iter()
-                        .filter_map(|idx| index_map.get(&idx).copied())
-                        .collect();
-                    segment.right_connections = segment
-                        .right_connections
-                        .into_iter()
-                        .filter_map(|idx| index_map.get(&idx).copied())
-                        .collect();
-                    segment
-                })
-                .collect::<Vec<_>>();
-            let graph_size = segments.len();
-            let mut graph = GfaGraph {
-                segments,
-                target: graph_target,
-                k_signature: graph_k_signature,
-                kmer_len,
-                score,
-                id,
-                sentinel,
-                size,
-                is_aa,
-                max_num,
-            };
+            let graph_size = entries.len();
+            let mut graph = GfaGraph::new_with_target(target.clone(), kmer_len);
+            graph.segments = entries;
             graph.size = graph_size;
             result.push(graph);
         }
@@ -4526,17 +5644,27 @@ impl GfaGraph {
         if word_size == 0 || self.segments.is_empty() {
             return;
         }
-        let Some(best_idx) = self
+        let Some(best_segment) = self
             .segments
             .iter()
-            .enumerate()
-            .filter(|(_, segment)| segment.left_connections.is_empty())
-            .max_by_key(|(_, segment)| segment.kmer_count + segment.right_kmer_count)
-            .map(|(idx, _)| idx)
+            .filter(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .left_connections
+                    .is_empty()
+            })
+            .max_by_key(|segment| {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
+                segment.kmer_count + segment.right_kmer_count
+            })
         else {
             return;
         };
-        let consensus: String = self.segments[best_idx].sequence_string();
+        let consensus: String = best_segment
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .sequence_string();
         if consensus.len() < word_size {
             return;
         }
@@ -4563,21 +5691,31 @@ impl GfaGraph {
     pub fn number_of_variants(&self) -> VarNum {
         let mut total = VarNum::zero();
         let mut counts: BTreeMap<usize, VarNum> = BTreeMap::new();
-        for (idx, segment) in self.segments.iter().enumerate() {
-            if segment.left_connections.is_empty() {
-                counts.insert(idx, VarNum::new(1));
+        for segment in &self.segments {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .is_empty()
+            {
+                counts.insert(Arc::as_ptr(segment) as usize, VarNum::new(1));
             }
         }
 
         while !counts.is_empty() {
             let mut new_counts: BTreeMap<usize, VarNum> = BTreeMap::new();
-            for (idx, count) in counts {
-                let Some(segment) = self.segments.get(idx) else {
+            for (segment_key, count) in counts {
+                let Some(segment) = self
+                    .segments
+                    .iter()
+                    .find(|segment| Arc::as_ptr(segment) as usize == segment_key)
+                else {
                     continue;
                 };
-                for &right in &segment.right_connections {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
+                for right in segment.right_connections.iter().filter_map(Weak::upgrade) {
                     new_counts
-                        .entry(right)
+                        .entry(Arc::as_ptr(&right) as usize)
                         .or_insert_with(VarNum::zero)
                         .add_assign(&count);
                 }
@@ -4592,26 +5730,29 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::LeftBranchSegments`.
-    pub fn left_branch_segments(&self, start_idx: usize) -> BTreeSet<usize> {
-        if start_idx >= self.segments.len() {
-            return BTreeSet::new();
-        }
-
-        let mut branch = BTreeSet::from([start_idx]);
+    pub fn left_branch_segments(&self, start: &GfaSegmentRef) -> BTreeSet<usize> {
+        let mut branch = BTreeSet::from([Arc::as_ptr(start) as usize]);
         let mut inlets = BTreeSet::new();
-        let mut stack = vec![start_idx];
-        while let Some(idx) = stack.pop() {
-            let Some(segment) = self.segments.get(idx) else {
-                continue;
-            };
-            for &connected in &segment.left_connections {
-                if connected >= self.segments.len() {
-                    continue;
-                }
-                if branch.insert(connected) {
-                    stack.push(connected);
-                    for &inlet in &self.segments[connected].right_connections {
-                        inlets.insert(inlet);
+        let mut stack = vec![Arc::clone(start)];
+        while let Some(segment) = stack.pop() {
+            let left_connections: Vec<_> = segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            for connected in left_connections {
+                if branch.insert(Arc::as_ptr(&connected) as usize) {
+                    stack.push(Arc::clone(&connected));
+                    for inlet in connected
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                    {
+                        inlets.insert(Arc::as_ptr(&inlet) as usize);
                     }
                 }
             }
@@ -4625,26 +5766,29 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RightBranchSegments`.
-    pub fn right_branch_segments(&self, start_idx: usize) -> BTreeSet<usize> {
-        if start_idx >= self.segments.len() {
-            return BTreeSet::new();
-        }
-
-        let mut branch = BTreeSet::from([start_idx]);
+    pub fn right_branch_segments(&self, start: &GfaSegmentRef) -> BTreeSet<usize> {
+        let mut branch = BTreeSet::from([Arc::as_ptr(start) as usize]);
         let mut inlets = BTreeSet::new();
-        let mut stack = vec![start_idx];
-        while let Some(idx) = stack.pop() {
-            let Some(segment) = self.segments.get(idx) else {
-                continue;
-            };
-            for &connected in &segment.right_connections {
-                if connected >= self.segments.len() {
-                    continue;
-                }
-                if branch.insert(connected) {
-                    stack.push(connected);
-                    for &inlet in &self.segments[connected].left_connections {
-                        inlets.insert(inlet);
+        let mut stack = vec![Arc::clone(start)];
+        while let Some(segment) = stack.pop() {
+            let right_connections: Vec<_> = segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            for connected in right_connections {
+                if branch.insert(Arc::as_ptr(&connected) as usize) {
+                    stack.push(Arc::clone(&connected));
+                    for inlet in connected
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                    {
+                        inlets.insert(Arc::as_ptr(&inlet) as usize);
                     }
                 }
             }
@@ -4680,69 +5824,86 @@ impl GfaGraph {
         let mut segments_to_remove = BTreeSet::new();
         let mut links_to_unlink = Vec::new();
 
-        for seg_idx in 0..self.segments.len() {
-            if seg_idx >= self.segments.len() {
-                continue;
-            }
-            for jseg_idx in self.segments[seg_idx].left_connections.clone() {
-                if jseg_idx >= self.segments.len() {
-                    continue;
-                }
-                let jcount =
-                    self.segments[jseg_idx].kmer_count + self.segments[jseg_idx].left_kmer_count;
-                let jlen = self.segments[jseg_idx].len() as i32 + self.segments[jseg_idx].left_len;
-                let low_count = eps * self.segments[seg_idx].left_kmer_count as f64 > jcount as f64;
+        let segments: Vec<_> = self.segments.iter().cloned().collect();
+        for segment in segments {
+            let (
+                left_connections,
+                right_connections,
+                segment_left_kmer_count,
+                segment_right_kmer_count,
+            ) = {
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                (
+                    segment_guard
+                        .left_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .collect::<Vec<_>>(),
+                    segment_guard
+                        .right_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .collect::<Vec<_>>(),
+                    segment_guard.left_kmer_count,
+                    segment_guard.right_kmer_count,
+                )
+            };
+            for jseg in left_connections {
+                let jseg_guard = jseg.lock().expect("GFA segment mutex poisoned");
+                let jcount = jseg_guard.kmer_count + jseg_guard.left_kmer_count;
+                let jlen = jseg_guard.len() as i32 + jseg_guard.left_len;
+                let jseg_right_fork = jseg_guard.right_fork();
+                drop(jseg_guard);
+                let low_count = eps * segment_left_kmer_count as f64 > jcount as f64;
                 let short_len = jlen <= self.kmer_len as i32 && jlen > secondary_kmer_len;
                 if !low_count && !short_len {
                     continue;
                 }
-                let branch = self.left_branch_segments(jseg_idx);
+                let branch = self.left_branch_segments(&jseg);
                 if branch.is_empty() {
                     continue;
                 }
                 let deleted = low_count
                     || self.left_hair_has_no_secondary_support(
-                        jseg_idx,
+                        &jseg,
                         secondary_kmer_len,
                         &mut reversible_successors,
                     );
                 if deleted {
                     some_deleted = true;
-                    if self.segments[jseg_idx].right_fork() {
-                        links_to_unlink.push((jseg_idx, seg_idx));
+                    if jseg_right_fork {
+                        links_to_unlink.push((Arc::clone(&jseg), Arc::clone(&segment)));
                     } else {
                         segments_to_remove.extend(branch);
                     }
                 }
             }
 
-            for jseg_idx in self.segments[seg_idx].right_connections.clone() {
-                if jseg_idx >= self.segments.len() {
-                    continue;
-                }
-                let jcount =
-                    self.segments[jseg_idx].kmer_count + self.segments[jseg_idx].right_kmer_count;
-                let jlen = self.segments[jseg_idx].len() as i32 + self.segments[jseg_idx].right_len;
-                let low_count =
-                    eps * self.segments[seg_idx].right_kmer_count as f64 > jcount as f64;
+            for jseg in right_connections {
+                let jseg_guard = jseg.lock().expect("GFA segment mutex poisoned");
+                let jcount = jseg_guard.kmer_count + jseg_guard.right_kmer_count;
+                let jlen = jseg_guard.len() as i32 + jseg_guard.right_len;
+                let jseg_left_fork = jseg_guard.left_fork();
+                drop(jseg_guard);
+                let low_count = eps * segment_right_kmer_count as f64 > jcount as f64;
                 let short_len = jlen <= self.kmer_len as i32 && jlen > secondary_kmer_len;
                 if !low_count && !short_len {
                     continue;
                 }
-                let branch = self.right_branch_segments(jseg_idx);
+                let branch = self.right_branch_segments(&jseg);
                 if branch.is_empty() {
                     continue;
                 }
                 let deleted = low_count
                     || self.right_hair_has_no_secondary_support(
-                        jseg_idx,
+                        &jseg,
                         secondary_kmer_len,
                         &mut reversible_successors,
                     );
                 if deleted {
                     some_deleted = true;
-                    if self.segments[jseg_idx].left_fork() {
-                        links_to_unlink.push((seg_idx, jseg_idx));
+                    if jseg_left_fork {
+                        links_to_unlink.push((Arc::clone(&segment), Arc::clone(&jseg)));
                     } else {
                         segments_to_remove.extend(branch);
                     }
@@ -4751,28 +5912,31 @@ impl GfaGraph {
         }
 
         for (left, right) in links_to_unlink {
-            self.unlink_segments(left, right);
+            Self::unlink_segments(&left, &right);
         }
-        self.remove_segments(&segments_to_remove);
+        self.remove_segments_by_key(&segments_to_remove);
         some_deleted
     }
 
     fn left_hair_has_no_secondary_support<F>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         secondary_kmer_len: i32,
         reversible_successors: &mut F,
     ) -> bool
     where
         F: FnMut(&str, bool) -> Vec<char>,
     {
-        if seg_idx >= self.segments.len() || self.segments[seg_idx].is_empty() {
+        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if segment_guard.is_empty() {
             return false;
         }
-        let c = *self.segments[seg_idx].seq.last().unwrap();
+        let c = *segment_guard.seq.last().unwrap();
+        let segment_len = segment_guard.len() as i32;
+        drop(segment_guard);
         let paths = self.expand(
-            seg_idx,
-            self.segments[seg_idx].len() as i32 - 1,
+            segment,
+            segment_len - 1,
             secondary_kmer_len,
             0,
             usize::MAX,
@@ -4785,12 +5949,16 @@ impl GfaGraph {
             let Some(left_end) = path.left_end() else {
                 return false;
             };
-            if left_end.segment >= self.segments.len() || left_end.pos < 0 {
+            if left_end.pos < 0 {
                 return false;
             }
-            self.segments[left_end.segment].ensure_kmer_evidence_len();
+            let Some(left_segment) = left_end.segment else {
+                return false;
+            };
+            let mut left_segment = left_segment.lock().expect("GFA segment mutex poisoned");
+            left_segment.ensure_kmer_evidence_len();
             let pos = left_end.pos as usize;
-            let Some(kmers) = self.segments[left_end.segment].left_kmers.get(pos) else {
+            let Some(kmers) = left_segment.left_kmers.get(pos) else {
                 return false;
             };
             for kmer in kmers {
@@ -4805,18 +5973,20 @@ impl GfaGraph {
 
     fn right_hair_has_no_secondary_support<F>(
         &mut self,
-        seg_idx: usize,
+        segment: &GfaSegmentRef,
         secondary_kmer_len: i32,
         reversible_successors: &mut F,
     ) -> bool
     where
         F: FnMut(&str, bool) -> Vec<char>,
     {
-        if seg_idx >= self.segments.len() || self.segments[seg_idx].is_empty() {
+        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if segment_guard.is_empty() {
             return false;
         }
-        let c = self.segments[seg_idx].seq[0];
-        let paths = self.expand(seg_idx, 0, 0, secondary_kmer_len, usize::MAX, false);
+        let c = segment_guard.seq[0];
+        drop(segment_guard);
+        let paths = self.expand(segment, 0, 0, secondary_kmer_len, usize::MAX, false);
         for path in paths {
             if path.length() != secondary_kmer_len + 1 {
                 return false;
@@ -4824,12 +5994,16 @@ impl GfaGraph {
             let Some(right_end) = path.right_end() else {
                 return false;
             };
-            if right_end.segment >= self.segments.len() || right_end.pos < 0 {
+            if right_end.pos < 0 {
                 return false;
             }
-            self.segments[right_end.segment].ensure_kmer_evidence_len();
+            let Some(right_segment) = right_end.segment else {
+                return false;
+            };
+            let mut right_segment = right_segment.lock().expect("GFA segment mutex poisoned");
+            right_segment.ensure_kmer_evidence_len();
             let pos = right_end.pos as usize;
-            let Some(kmers) = self.segments[right_end.segment].right_kmers.get(pos) else {
+            let Some(kmers) = right_segment.right_kmers.get(pos) else {
                 return false;
             };
             for kmer in kmers {
@@ -4851,26 +6025,25 @@ impl GfaGraph {
         }
 
         let mut collapsed = 0_i32;
-        let left_pass_len = self.segments.len();
-        for idx in 0..left_pass_len {
-            if idx >= self.segments.len()
-                || !self.segments[idx].left_connections.is_empty()
-                || self.segments[idx].len() < self.kmer_len
-            {
+        let left_pass_segments: Vec<_> = self.segments.iter().cloned().collect();
+        for (idx, segment) in left_pass_segments.iter().enumerate() {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if !segment_guard.left_connections.is_empty() || segment_guard.len() < self.kmer_len {
                 continue;
             }
+            let prefix: Vec<char> = segment_guard.seq[..self.kmer_len].to_vec();
+            let first_base = segment_guard.seq[0];
+            let group = segment_guard.group;
+            drop(segment_guard);
 
-            let prefix: Vec<char> = self.segments[idx].seq[..self.kmer_len].to_vec();
             let mut ends = Vec::new();
-            for other in idx + 1..left_pass_len {
-                if other >= self.segments.len()
-                    || !self.segments[other].left_connections.is_empty()
-                    || self.segments[other].len() < self.kmer_len
-                {
+            for other in left_pass_segments.iter().skip(idx + 1) {
+                let other_guard = other.lock().expect("GFA segment mutex poisoned");
+                if !other_guard.left_connections.is_empty() || other_guard.len() < self.kmer_len {
                     continue;
                 }
-                if self.segments[other].seq[..self.kmer_len] == prefix[..] {
-                    ends.push(other);
+                if other_guard.seq[..self.kmer_len] == prefix[..] {
+                    ends.push(Arc::clone(other));
                 }
             }
             if ends.is_empty() {
@@ -4878,40 +6051,42 @@ impl GfaGraph {
             }
 
             collapsed += 1;
-            let mut new_segment = GfaSegment::new(vec![self.segments[idx].seq[0]]);
-            new_segment.group = self.segments[idx].group;
-            let new_idx = self.segments.len();
-            self.segments.push(new_segment);
-            ends.push(idx);
+            let mut new_segment = GfaSegment::new(vec![first_base]);
+            new_segment.group = group;
+            let new_segment = self.push_segment_back(new_segment);
+            ends.push(Arc::clone(segment));
             for end in ends {
-                if self.segments[end].pop_front_base_row().is_some() {
-                    self.link_segments(new_idx, end);
+                if end
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .pop_front_base_row()
+                    .is_some()
+                {
+                    Self::link_segments(&new_segment, &end);
                 }
             }
         }
 
-        let right_pass_len = self.segments.len();
-        for idx in 0..right_pass_len {
-            if idx >= self.segments.len()
-                || !self.segments[idx].right_connections.is_empty()
-                || self.segments[idx].len() < self.kmer_len
-            {
+        let right_pass_segments: Vec<_> = self.segments.iter().cloned().collect();
+        for (idx, segment) in right_pass_segments.iter().enumerate() {
+            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            if !segment_guard.right_connections.is_empty() || segment_guard.len() < self.kmer_len {
                 continue;
             }
-
-            let len = self.segments[idx].len();
-            let suffix: Vec<char> = self.segments[idx].seq[len - self.kmer_len..].to_vec();
+            let len = segment_guard.len();
+            let suffix: Vec<char> = segment_guard.seq[len - self.kmer_len..].to_vec();
+            let last_base = segment_guard.seq[len - 1];
+            let group = segment_guard.group;
+            drop(segment_guard);
             let mut ends = Vec::new();
-            for other in idx + 1..right_pass_len {
-                if other >= self.segments.len()
-                    || !self.segments[other].right_connections.is_empty()
-                    || self.segments[other].len() < self.kmer_len
-                {
+            for other in right_pass_segments.iter().skip(idx + 1) {
+                let other_guard = other.lock().expect("GFA segment mutex poisoned");
+                if !other_guard.right_connections.is_empty() || other_guard.len() < self.kmer_len {
                     continue;
                 }
-                let other_len = self.segments[other].len();
-                if self.segments[other].seq[other_len - self.kmer_len..] == suffix[..] {
-                    ends.push(other);
+                let other_len = other_guard.len();
+                if other_guard.seq[other_len - self.kmer_len..] == suffix[..] {
+                    ends.push(Arc::clone(other));
                 }
             }
             if ends.is_empty() {
@@ -4919,14 +6094,18 @@ impl GfaGraph {
             }
 
             collapsed += 1;
-            let mut new_segment = GfaSegment::new(vec![self.segments[idx].seq[len - 1]]);
-            new_segment.group = self.segments[idx].group;
-            let new_idx = self.segments.len();
-            self.segments.push(new_segment);
-            ends.push(idx);
+            let mut new_segment = GfaSegment::new(vec![last_base]);
+            new_segment.group = group;
+            let new_segment = self.push_segment_back(new_segment);
+            ends.push(Arc::clone(segment));
             for end in ends {
-                if self.segments[end].pop_back_base_row().is_some() {
-                    self.link_segments(end, new_idx);
+                if end
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .pop_back_base_row()
+                    .is_some()
+                {
+                    Self::link_segments(&end, &new_segment);
                 }
             }
         }
@@ -4934,78 +6113,32 @@ impl GfaGraph {
         collapsed
     }
 
-    fn remove_segments(&mut self, remove: &BTreeSet<usize>) {
-        self.remove_segments_with_mapping(remove);
-    }
-
-    fn remove_segments_with_mapping(&mut self, remove: &BTreeSet<usize>) -> Vec<Option<usize>> {
-        let mut old_to_new = vec![None; self.segments.len()];
+    fn remove_segments_by_key(&mut self, remove: &BTreeSet<usize>) {
         if remove.is_empty() {
-            for (idx, mapped) in old_to_new.iter_mut().enumerate() {
-                *mapped = Some(idx);
+            return;
+        }
+
+        let removed_segments: Vec<_> = self
+            .segments
+            .iter()
+            .filter(|segment| remove.contains(&(Arc::as_ptr(segment) as usize)))
+            .cloned()
+            .collect();
+        for segment in &removed_segments {
+            Self::remove_links_to_segment(segment);
+        }
+
+        let old_segments = std::mem::take(&mut self.segments);
+        for segment in old_segments {
+            if !remove.contains(&(Arc::as_ptr(&segment) as usize)) {
+                self.segments.push_back(segment);
             }
-            return old_to_new;
         }
-        let mut old_segments = std::mem::take(&mut self.segments);
-        let mut kept = Vec::with_capacity(old_segments.len().saturating_sub(remove.len()));
-        for (old_idx, segment) in old_segments.drain(..).enumerate() {
-            if remove.contains(&old_idx) {
-                continue;
-            }
-            old_to_new[old_idx] = Some(kept.len());
-            kept.push(segment);
-        }
-        for segment in &mut kept {
-            segment.left_connections = segment
-                .left_connections
-                .iter()
-                .filter_map(|idx| old_to_new.get(*idx).and_then(|mapped| *mapped))
-                .collect();
-            segment.right_connections = segment
-                .right_connections
-                .iter()
-                .filter_map(|idx| old_to_new.get(*idx).and_then(|mapped| *mapped))
-                .collect();
-            segment.copy_of = segment
-                .copy_of
-                .and_then(|idx| old_to_new.get(idx).and_then(|mapped| *mapped));
-        }
-        self.segments = kept;
-        old_to_new
+        self.size = self.segments.len();
     }
 
-    fn remap_copy_info(copies: &mut GfaCopyInfo, old_to_new: &[Option<usize>]) {
-        let mut remapped = GfaCopyInfo::new();
-        for (&old_key, (not_checked, checked)) in copies.iter() {
-            let Some(new_key) = old_to_new.get(old_key).and_then(|mapped| *mapped) else {
-                continue;
-            };
-            let entry = remapped.entry(new_key).or_default();
-            entry.0.extend(
-                not_checked
-                    .iter()
-                    .filter_map(|idx| old_to_new.get(*idx).and_then(|mapped| *mapped)),
-            );
-            entry.1.extend(
-                checked
-                    .iter()
-                    .filter_map(|idx| old_to_new.get(*idx).and_then(|mapped| *mapped)),
-            );
-            entry.0.sort_unstable();
-            entry.0.dedup();
-            entry.1.sort_unstable();
-            entry.1.dedup();
-        }
-        *copies = remapped;
-    }
-
-    /// Port of `GFAGraph::ReduceGraph` for vector-backed segment storage.
-    pub fn reduce_graph(
-        &mut self,
-        min_len: i32,
-        copies: &mut GfaCopyInfo,
-        next_idx: usize,
-    ) -> usize {
+    /// Port of `GFAGraph::ReduceGraph`.
+    pub fn reduce_graph(&mut self, min_len: i32, copies: &mut GfaCopyInfo) {
         self.merge_redundant_duplicates();
         if min_len > 0 {
             self.calculate_chain_length();
@@ -5015,16 +6148,16 @@ impl GfaGraph {
         let erased = self
             .segments
             .iter()
-            .enumerate()
-            .filter_map(|(idx, segment)| segment.marked_for_erase.then_some(idx))
+            .filter_map(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .marked_for_erase
+                    .then_some(Arc::as_ptr(segment) as usize)
+            })
             .collect::<BTreeSet<_>>();
         self.recalculate_copy_info(copies, &erased);
-        let old_to_new = self.remove_segments_with_mapping(&erased);
-        let next_idx = (next_idx..old_to_new.len())
-            .find_map(|idx| old_to_new[idx])
-            .unwrap_or(self.segments.len());
-        Self::remap_copy_info(copies, &old_to_new);
-        next_idx
+        self.remove_segments_by_key(&erased);
     }
 }
 
@@ -6333,8 +7466,8 @@ impl GraphCleaner {
             graph.enumerate_segments();
             let group = target_groups.entry(graph.target.clone()).or_default();
             *group += 1;
-            for segment in &mut graph.segments {
-                segment.group = *group;
+            for segment in &graph.segments {
+                segment.lock().expect("GFA segment mutex poisoned").group = *group;
             }
         }
         results
@@ -6407,11 +7540,7 @@ impl GraphCleaner {
                 &mut last_gsize,
             );
             if !interrupted {
-                graph.reduce_graph(
-                    min_len.min(i32::MAX as usize) as i32,
-                    &mut copies,
-                    graph.segments.len(),
-                );
+                graph.reduce_graph(min_len.min(i32::MAX as usize) as i32, &mut copies);
                 last_gsize = graph.segments.len();
             } else {
                 read_interrupted = true;
@@ -6420,7 +7549,8 @@ impl GraphCleaner {
         }
         if !read_interrupted && !self.no_pairs && self.insert_length > 0 {
             graph_copy = graph.clone();
-            for segment in &mut graph.segments {
+            for segment in &graph.segments {
+                let mut segment = segment.lock().expect("GFA segment mutex poisoned");
                 segment.left_check = false;
                 segment.right_check = false;
             }
@@ -6442,11 +7572,7 @@ impl GraphCleaner {
                 &mut last_gsize,
             );
             if !interrupted {
-                graph.reduce_graph(
-                    min_len.min(i32::MAX as usize) as i32,
-                    &mut copies,
-                    graph.segments.len(),
-                );
+                graph.reduce_graph(min_len.min(i32::MAX as usize) as i32, &mut copies);
             } else {
                 graph = graph_copy;
             }
@@ -6458,35 +7584,47 @@ impl GraphCleaner {
     }
 
     fn align_reads_same_pair_bubble_pass(&self, graph: &mut GfaGraph, maxp: usize) {
-        let mut idx = 0usize;
-        while idx < graph.segments.len() {
-            if graph.segments[idx].marked_for_erase {
-                idx += 1;
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        for segment in segments {
+            if segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+            {
                 continue;
             }
-            self.align_reads_same_pair_right(graph, idx, maxp);
-            if idx < graph.segments.len() && !graph.segments[idx].marked_for_erase {
-                self.align_reads_same_pair_left(graph, idx, maxp);
+            self.align_reads_same_pair_right(graph, &segment, maxp);
+            if !segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+            {
+                self.align_reads_same_pair_left(graph, &segment, maxp);
             }
-            idx += 1;
         }
     }
 
-    fn align_reads_same_pair_right(&self, graph: &mut GfaGraph, idx: usize, maxp: usize) {
-        if idx >= graph.segments.len()
-            || graph.segments[idx].right_connections_num() != 2
-            || graph.segments[idx]
+    fn align_reads_same_pair_right(
+        &self,
+        graph: &mut GfaGraph,
+        segment: &GfaSegmentRef,
+        maxp: usize,
+    ) {
+        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if segment_guard.right_connections_num() != 2
+            || segment_guard
                 .forks
                 .last()
                 .is_none_or(|fork| fork & GFA_RIGHT_FORK == 0)
         {
             return;
         }
+        let seglen = segment_guard.len();
+        drop(segment_guard);
 
-        let seglen = graph.segments[idx].len();
-        let mut shift = self.align_reads_right_homopolymer_shift(graph, idx);
+        let mut shift = self.align_reads_right_homopolymer_shift(graph, segment);
         let mut paths = graph.expand(
-            idx,
+            segment,
             seglen as i32 - 1,
             shift as i32,
             self.kmer_len.saturating_sub(1 + shift) as i32,
@@ -6501,7 +7639,7 @@ impl GraphCleaner {
         if minpath < self.kmer_len && seglen.saturating_sub(shift + 1) >= self.kmer_len - minpath {
             shift += self.kmer_len - minpath;
             paths = graph.expand(
-                idx,
+                segment,
                 seglen as i32 - 1,
                 shift as i32,
                 self.kmer_len.saturating_sub(1 + shift) as i32,
@@ -6512,39 +7650,46 @@ impl GraphCleaner {
         self.remove_unique_same_pair_path(graph, paths, true, |graph, path| {
             path.segments
                 .iter()
-                .copied()
                 .skip(1)
                 .take(path.segments.len().saturating_sub(2))
-                .all(|seg_idx| {
-                    graph
-                        .segments
-                        .get(seg_idx)
-                        .is_some_and(|seg| seg.left_connections_num() == 1)
+                .all(|segment| {
+                    let _ = graph;
+                    segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .left_connections_num()
+                        == 1
                 })
         });
     }
 
-    fn align_reads_same_pair_left(&self, graph: &mut GfaGraph, idx: usize, maxp: usize) {
-        if idx >= graph.segments.len()
-            || graph.segments[idx].left_connections_num() != 2
-            || graph.segments[idx]
+    fn align_reads_same_pair_left(
+        &self,
+        graph: &mut GfaGraph,
+        segment: &GfaSegmentRef,
+        maxp: usize,
+    ) {
+        let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+        if segment_guard.left_connections_num() != 2
+            || segment_guard
                 .forks
                 .first()
                 .is_none_or(|fork| fork & GFA_LEFT_FORK == 0)
         {
             return;
         }
+        let seglen = segment_guard.len();
+        drop(segment_guard);
 
-        let mut shift = self.align_reads_left_homopolymer_shift(graph, idx);
+        let mut shift = self.align_reads_left_homopolymer_shift(graph, segment);
         let mut paths = graph.expand(
-            idx,
+            segment,
             0,
             self.kmer_len.saturating_sub(1 + shift) as i32,
             shift as i32,
             maxp,
             false,
         );
-        let seglen = graph.segments[idx].len();
         let minpath = paths
             .iter()
             .map(|path| path.length().max(0) as usize)
@@ -6553,7 +7698,7 @@ impl GraphCleaner {
         if minpath < self.kmer_len && seglen.saturating_sub(shift + 1) >= self.kmer_len - minpath {
             shift += self.kmer_len - minpath;
             paths = graph.expand(
-                idx,
+                segment,
                 0,
                 self.kmer_len.saturating_sub(1 + shift) as i32,
                 shift as i32,
@@ -6564,22 +7709,25 @@ impl GraphCleaner {
         self.remove_unique_same_pair_path(graph, paths, false, |graph, path| {
             path.segments
                 .iter()
-                .copied()
                 .skip(1)
                 .take(path.segments.len().saturating_sub(2))
-                .all(|seg_idx| {
-                    graph
-                        .segments
-                        .get(seg_idx)
-                        .is_some_and(|seg| seg.right_connections_num() == 1)
+                .all(|segment| {
+                    let _ = graph;
+                    segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .right_connections_num()
+                        == 1
                 })
         });
     }
 
-    fn align_reads_right_homopolymer_shift(&self, graph: &GfaGraph, idx: usize) -> usize {
-        let Some(segment) = graph.segments.get(idx) else {
-            return 0;
-        };
+    fn align_reads_right_homopolymer_shift(
+        &self,
+        graph: &GfaGraph,
+        segment: &GfaSegmentRef,
+    ) -> usize {
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
         let seglen = segment.len();
         if seglen <= 1 {
             return 0;
@@ -6587,13 +7735,20 @@ impl GraphCleaner {
         let Some(&lastc) = segment.seq.last() else {
             return 0;
         };
-        if !segment.right_connections.iter().any(|conn| {
-            graph
-                .segments
-                .get(*conn)
-                .and_then(|right| right.seq.first())
-                .is_some_and(|base| *base == lastc)
-        }) {
+        if !segment
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|right| {
+                let _ = graph;
+                right
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .seq
+                    .first()
+                    .is_some_and(|base| *base == lastc)
+            })
+        {
             return 0;
         }
         let mut shift = 0usize;
@@ -6605,10 +7760,12 @@ impl GraphCleaner {
         shift
     }
 
-    fn align_reads_left_homopolymer_shift(&self, graph: &GfaGraph, idx: usize) -> usize {
-        let Some(segment) = graph.segments.get(idx) else {
-            return 0;
-        };
+    fn align_reads_left_homopolymer_shift(
+        &self,
+        graph: &GfaGraph,
+        segment: &GfaSegmentRef,
+    ) -> usize {
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
         let seglen = segment.len();
         if seglen <= 1 {
             return 0;
@@ -6616,13 +7773,19 @@ impl GraphCleaner {
         let Some(&firstc) = segment.seq.first() else {
             return 0;
         };
-        if !segment.left_connections.iter().any(|conn| {
-            graph
-                .segments
-                .get(*conn)
-                .and_then(|left| left.seq.last())
-                .is_some_and(|base| *base == firstc)
-        }) {
+        if !segment
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|left| {
+                let _ = graph;
+                left.lock()
+                    .expect("GFA segment mutex poisoned")
+                    .seq
+                    .last()
+                    .is_some_and(|base| *base == firstc)
+            })
+        {
             return 0;
         }
         let mut shift = 0usize;
@@ -6667,17 +7830,17 @@ impl GraphCleaner {
             let remove = path
                 .segments
                 .iter()
-                .copied()
                 .skip(1)
                 .take(path.segments.len() - 2)
+                .map(|segment| Arc::as_ptr(segment) as usize)
                 .collect::<BTreeSet<_>>();
-            graph.remove_segments(&remove);
+            graph.remove_segments_by_key(&remove);
         } else if to_right {
-            if let (Some(&left), Some(&right)) = (path.segments.first(), path.segments.last()) {
-                graph.unlink_segments(left, right);
+            if let (Some(left), Some(right)) = (path.segments.front(), path.segments.back()) {
+                GfaGraph::unlink_segments(left, right);
             }
-        } else if let (Some(&left), Some(&right)) = (path.segments.first(), path.segments.last()) {
-            graph.unlink_segments(left, right);
+        } else if let (Some(left), Some(right)) = (path.segments.front(), path.segments.back()) {
+            GfaGraph::unlink_segments(left, right);
         }
     }
 
@@ -6722,55 +7885,111 @@ impl GraphCleaner {
         last_gsize: &mut usize,
     ) -> bool {
         let cutoff_for_break = 15usize;
-        let mut idx = 0usize;
-        while idx < graph.segments.len() {
-            if graph.segments[idx].marked_for_erase
-                || (graph.segments[idx].left_check && graph.segments[idx].right_check)
-            {
-                idx += 1;
-                continue;
+        loop {
+            let Some(segment) = graph.segments.iter().find_map(|segment| {
+                let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                (!segment_guard.marked_for_erase
+                    && !(segment_guard.left_check && segment_guard.right_check))
+                    .then(|| Arc::clone(segment))
+            }) else {
+                break;
+            };
+            let segment_key = Arc::as_ptr(&segment) as usize;
+            let copy_of = segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .copy_of
+                .as_ref()
+                .and_then(Weak::upgrade);
+            let copy_key = copy_of
+                .as_ref()
+                .map(|copy| Arc::as_ptr(copy) as usize)
+                .filter(|key| copies.contains_key(key))
+                .or_else(|| copies.contains_key(&segment_key).then_some(segment_key));
+            let mut segments = Vec::new();
+            if let Some(copy_key) = copy_key {
+                if let Some(copy_segment) = graph
+                    .segments
+                    .iter()
+                    .find(|segment| Arc::as_ptr(segment) as usize == copy_key)
+                    .cloned()
+                {
+                    if !copy_segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .marked_for_erase
+                    {
+                        segments.push(copy_segment);
+                    }
+                }
+                if let Some((not_checked, _checked)) = copies.get(&copy_key) {
+                    for copy_segment in not_checked {
+                        if !copy_segment
+                            .lock()
+                            .expect("GFA segment mutex poisoned")
+                            .marked_for_erase
+                            && !segments
+                                .iter()
+                                .any(|segment| Arc::ptr_eq(segment, copy_segment))
+                        {
+                            segments.push(Arc::clone(copy_segment));
+                        }
+                    }
+                }
+            } else {
+                segments.push(Arc::clone(&segment));
             }
-            let (copy_key, segments) = Self::align_reads_copy_group(graph, copies, idx);
             for to_right in [false, true] {
                 let mut accepted = BTreeSet::new();
-                let mut not_supported = BTreeMap::<String, usize>::new();
-                for seg_idx in segments.iter().copied() {
-                    if seg_idx >= graph.segments.len() || graph.segments[seg_idx].marked_for_erase {
+                let mut not_supported = BTreeMap::<GfaPathKey, usize>::new();
+                for segment in &segments {
+                    if segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .marked_for_erase
+                    {
                         continue;
                     }
-                    if to_right {
-                        graph.segments[seg_idx].right_check = graph.segments[seg_idx]
-                            .forks
-                            .last()
-                            .is_none_or(|fork| fork & GFA_LEFT_BRANCH == 0);
-                    } else {
-                        graph.segments[seg_idx].left_check = graph.segments[seg_idx]
-                            .forks
-                            .first()
-                            .is_none_or(|fork| fork & GFA_RIGHT_BRANCH == 0);
+                    {
+                        let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                        if to_right {
+                            segment_guard.right_check = segment_guard
+                                .forks
+                                .last()
+                                .is_none_or(|fork| fork & GFA_LEFT_BRANCH == 0);
+                        } else {
+                            segment_guard.left_check = segment_guard
+                                .forks
+                                .first()
+                                .is_none_or(|fork| fork & GFA_RIGHT_BRANCH == 0);
+                        }
                     }
 
                     loop {
-                        let check = if to_right {
-                            graph.segments[seg_idx].right_check
-                        } else {
-                            graph.segments[seg_idx].left_check
+                        let check = {
+                            let segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+                            if to_right {
+                                segment_guard.right_check
+                            } else {
+                                segment_guard.left_check
+                            }
                         };
                         if check {
                             break;
                         }
-                        if to_right {
-                            graph.segments[seg_idx].right_check = true;
-                        } else {
-                            graph.segments[seg_idx].left_check = true;
-                        }
-                        let start_pos = if to_right {
-                            graph.segments[seg_idx].len() as i32 - 1
-                        } else {
-                            0
+                        let start_pos = {
+                            let mut segment_guard =
+                                segment.lock().expect("GFA segment mutex poisoned");
+                            if to_right {
+                                segment_guard.right_check = true;
+                                segment_guard.len() as i32 - 1
+                            } else {
+                                segment_guard.left_check = true;
+                                0
+                            }
                         };
                         let paths = graph.expand(
-                            seg_idx,
+                            segment,
                             start_pos,
                             if to_right { 0 } else { extend as i32 },
                             if to_right { extend as i32 } else { 0 },
@@ -6778,16 +7997,16 @@ impl GraphCleaner {
                             true,
                         );
                         let mut retry_not_intact = false;
-                        let mut removed_path = false;
                         for mut path in paths {
                             let path_len = path.length().max(0) as usize;
-                            if path_len < self.kmer_len || !path.intact_path(graph) {
-                                if !path.intact_path(graph) {
-                                    retry_not_intact = true;
-                                }
+                            if path_len < self.kmer_len {
                                 continue;
                             }
-                            let key = path.sequence(graph);
+                            if !path.intact_path(graph) {
+                                retry_not_intact = true;
+                                continue;
+                            }
+                            let key = path.path_key();
                             if accepted.contains(&key) {
                                 continue;
                             }
@@ -6816,7 +8035,7 @@ impl GraphCleaner {
                                     )
                                 };
                                 if rslt.0 == GraphCleanerReadSupport::NotSupported {
-                                    not_supported.insert(key.clone(), rslt.1);
+                                    not_supported.insert(key, rslt.1);
                                     Some(rslt.1)
                                 } else {
                                     accepted.insert(key);
@@ -6833,97 +8052,53 @@ impl GraphCleaner {
                                     }
                                 }
                                 graph.remove_path(&mut path, to_right, copies);
-                                removed_path = true;
-                                accepted.insert(path.sequence(graph));
+                                accepted.insert(path.path_key());
                             }
                         }
-                        if retry_not_intact && removed_path && seg_idx < graph.segments.len() {
+                        if retry_not_intact {
+                            let mut segment_guard =
+                                segment.lock().expect("GFA segment mutex poisoned");
                             if to_right {
-                                graph.segments[seg_idx].right_check = false;
+                                segment_guard.right_check = false;
                             } else {
-                                graph.segments[seg_idx].left_check = false;
+                                segment_guard.left_check = false;
                             }
                         }
                     }
                 }
             }
             if let Some(copy_key) = copy_key {
-                Self::align_reads_mark_copies_checked(copies, copy_key, &segments);
+                if let Some((not_checked, checked)) = copies.get_mut(&copy_key) {
+                    let processed = segments
+                        .iter()
+                        .map(|segment| Arc::as_ptr(segment) as usize)
+                        .filter(|key| *key != copy_key)
+                        .collect::<BTreeSet<_>>();
+                    let mut newly_checked = Vec::new();
+                    not_checked.retain(|segment| {
+                        if processed.contains(&(Arc::as_ptr(segment) as usize)) {
+                            newly_checked.push(Arc::clone(segment));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    for segment in newly_checked {
+                        if !checked.iter().any(|checked| Arc::ptr_eq(checked, &segment)) {
+                            checked.push(segment);
+                        }
+                    }
+                }
             }
-            let next_idx = idx + 1;
             if graph.segments.len() > 2 * (*last_gsize).max(1) {
-                idx = graph.reduce_graph(min_len, copies, next_idx);
+                graph.reduce_graph(min_len, copies);
                 *last_gsize = graph.segments.len();
-            } else {
-                idx = next_idx;
             }
             if graph.segments.len() > cutoff_for_break * initial_gsize.max(1) {
                 return true;
             }
         }
         false
-    }
-
-    fn align_reads_copy_group(
-        graph: &GfaGraph,
-        copies: &GfaCopyInfo,
-        idx: usize,
-    ) -> (Option<usize>, Vec<usize>) {
-        let Some(segment) = graph.segments.get(idx) else {
-            return (None, Vec::new());
-        };
-        let copy_key = segment
-            .copy_of
-            .filter(|key| copies.contains_key(key))
-            .or_else(|| copies.contains_key(&idx).then_some(idx));
-        let Some(copy_key) = copy_key else {
-            return (None, vec![idx]);
-        };
-
-        let mut segments = Vec::new();
-        if copy_key < graph.segments.len() && !graph.segments[copy_key].marked_for_erase {
-            segments.push(copy_key);
-        }
-        if let Some((not_checked, _checked)) = copies.get(&copy_key) {
-            for &copy_idx in not_checked {
-                if copy_idx < graph.segments.len()
-                    && !graph.segments[copy_idx].marked_for_erase
-                    && !segments.contains(&copy_idx)
-                {
-                    segments.push(copy_idx);
-                }
-            }
-        }
-        (Some(copy_key), segments)
-    }
-
-    fn align_reads_mark_copies_checked(
-        copies: &mut GfaCopyInfo,
-        copy_key: usize,
-        processed: &[usize],
-    ) {
-        let Some((not_checked, checked)) = copies.get_mut(&copy_key) else {
-            return;
-        };
-        let processed = processed
-            .iter()
-            .copied()
-            .filter(|idx| *idx != copy_key)
-            .collect::<BTreeSet<_>>();
-        let mut newly_checked = Vec::new();
-        not_checked.retain(|idx| {
-            if processed.contains(idx) {
-                newly_checked.push(*idx);
-                false
-            } else {
-                true
-            }
-        });
-        for idx in newly_checked {
-            if !checked.contains(&idx) {
-                checked.push(idx);
-            }
-        }
     }
 
     fn index_one_read_n<const N: usize>(
@@ -7296,6 +8471,7 @@ impl GraphCleaner {
 fn graph_evidence_kmers_n<const N: usize>(graph: &GfaGraph) -> BTreeSet<KmerN<N>> {
     let mut kmers = BTreeSet::new();
     for segment in &graph.segments {
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
         for side_kmers in segment.left_kmers.iter().chain(segment.right_kmers.iter()) {
             for kmer in side_kmers {
                 if let Some(kmer) = kmer.to_kmer_n::<N>() {
@@ -7324,7 +8500,7 @@ fn nxx_from_lengths(lengths: &[usize], xx: f64) -> usize {
 }
 
 fn graph_cleaner_read_counts(
-    graph: &GfaGraph,
+    _graph: &GfaGraph,
     path: &GfaPath,
     to_right: bool,
 ) -> BTreeMap<usize, (usize, usize)> {
@@ -7333,20 +8509,17 @@ fn graph_cleaner_read_counts(
         return counts;
     }
     if to_right {
-        let Some(first) = graph.segments.get(path.segments[0]) else {
-            return counts;
-        };
+        let first = path.segments[0].lock().expect("GFA segment mutex poisoned");
         let mut len = first.len().saturating_sub(path.left.max(0) as usize);
+        drop(first);
         counts.insert(len, (0, 0));
-        for &seg_idx in path
+        for segment in path
             .segments
             .iter()
             .take(path.segments.len().saturating_sub(1))
             .skip(1)
         {
-            let Some(segment) = graph.segments.get(seg_idx) else {
-                continue;
-            };
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
             len += segment.len();
             if segment
                 .forks
@@ -7359,16 +8532,14 @@ fn graph_cleaner_read_counts(
     } else {
         let mut len = (path.right + 1).max(0) as usize;
         counts.insert(len, (0, 0));
-        for &seg_idx in path
+        for segment in path
             .segments
             .iter()
             .rev()
             .skip(1)
             .take(path.segments.len().saturating_sub(2))
         {
-            let Some(segment) = graph.segments.get(seg_idx) else {
-                continue;
-            };
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
             len += segment.len();
             if segment
                 .forks
@@ -7383,7 +8554,7 @@ fn graph_cleaner_read_counts(
 }
 
 fn graph_cleaner_read_support_seed(
-    graph: &GfaGraph,
+    _graph: &GfaGraph,
     path: &GfaPath,
     seq: &str,
     to_right: bool,
@@ -7394,7 +8565,7 @@ fn graph_cleaner_read_support_seed(
         return None;
     }
     if to_right {
-        let first = graph.segments.get(path.segments[0])?;
+        let first = path.segments[0].lock().expect("GFA segment mutex poisoned");
         let shift = extra_len.min(first.len().saturating_sub(1));
         let mut seed = String::new();
         for pos in first.len().saturating_sub(shift + 1)..first.len().saturating_sub(1) {
@@ -7403,7 +8574,8 @@ fn graph_cleaner_read_support_seed(
         seed.push_str(seq.get(0..kmer_len - shift)?);
         Some((seed, shift))
     } else {
-        let last = graph.segments.get(*path.segments.last()?)?;
+        let last_ref = path.segments.back()?;
+        let last = last_ref.lock().expect("GFA segment mutex poisoned");
         let shift = extra_len.min(last.len().saturating_sub(1));
         let mut seed = seq
             .get(seq.len().saturating_sub(kmer_len - shift)..)?
@@ -7459,19 +8631,19 @@ fn graph_cleaner_pair_starting_kmers_n<const N: usize>(
     }
 
     if to_right {
-        let Some(&first_idx) = path.segments.first() else {
+        let Some(first_ref) = path.segments.front() else {
             return Vec::new();
         };
-        let Some(first) = graph.segments.get(first_idx) else {
-            return Vec::new();
-        };
+        let first = first_ref.lock().expect("GFA segment mutex poisoned");
         let ex_shift = extra_len.min(first.len().saturating_sub(1));
         let Some(rend) = seq.get(1..kmer_len.saturating_sub(ex_shift)) else {
             return Vec::new();
         };
+        let first_len = first.len();
+        drop(first);
         for extra_path in graph.expand(
-            first_idx,
-            first.len() as i32 - 1,
+            first_ref,
+            first_len as i32 - 1,
             kmer_len.saturating_sub(2) as i32,
             0,
             usize::MAX,
@@ -7491,20 +8663,19 @@ fn graph_cleaner_pair_starting_kmers_n<const N: usize>(
             }
         }
     } else {
-        let Some(&last_idx) = path.segments.last() else {
+        let Some(last_ref) = path.segments.back() else {
             return Vec::new();
         };
-        let Some(last) = graph.segments.get(last_idx) else {
-            return Vec::new();
-        };
+        let last = last_ref.lock().expect("GFA segment mutex poisoned");
         let ex_shift = extra_len.min(last.len().saturating_sub(1));
+        drop(last);
         let Some(rend_seq) = seq.get(seq.len().saturating_sub(kmer_len.saturating_sub(ex_shift))..)
         else {
             return Vec::new();
         };
         let rend = reverse_complement_string(rend_seq);
         for extra_path in graph.expand(
-            last_idx,
+            last_ref,
             0,
             0,
             kmer_len.saturating_sub(2) as i32,
@@ -7742,12 +8913,17 @@ mod tests {
         middle.right_kmers[2].push(GfaKmerEvidence::from("TAC"));
         let mut right = GfaSegment::new("GTA".chars().collect());
         right.right_kmers[2].push(GfaKmerEvidence::from("GTA"));
-        graph.push_segment_back(left);
-        graph.push_segment_back(middle);
-        graph.push_segment_back(right);
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        let path = GfaPath::new(vec![0, 1, 2], 0, 2, 9);
+        let left = graph.push_segment_back(left);
+        let middle = graph.push_segment_back(middle);
+        let right = graph.push_segment_back(right);
+        GfaGraph::link_segments(&left, &middle);
+        GfaGraph::link_segments(&middle, &right);
+        let path = GfaPath::new(
+            VecDeque::from([Arc::clone(&left), Arc::clone(&middle), Arc::clone(&right)]),
+            0,
+            2,
+            9,
+        );
         (graph, path)
     }
 
@@ -7762,13 +8938,22 @@ mod tests {
         let mut right = GfaSegment::new("GTACGTACGTACGTACGTACGTAC".chars().collect());
         let right_last = right.len() - 1;
         right.right_kmers[right_last].push(GfaKmerEvidence::from("TAC"));
-        graph.push_segment_back(left);
-        graph.push_segment_back(middle);
-        graph.push_segment_back(right);
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        let len = graph.segments.iter().map(GfaSegment::len).sum::<usize>() as i32;
-        let path = GfaPath::new(vec![0, 1, 2], 0, graph.segments[2].len() as i32 - 1, len);
+        let left = graph.push_segment_back(left);
+        let middle = graph.push_segment_back(middle);
+        let right = graph.push_segment_back(right);
+        GfaGraph::link_segments(&left, &middle);
+        GfaGraph::link_segments(&middle, &right);
+        let len = [Arc::clone(&left), Arc::clone(&middle), Arc::clone(&right)]
+            .iter()
+            .map(|segment| segment.lock().expect("GFA segment mutex poisoned").len())
+            .sum::<usize>() as i32;
+        let right_end = right.lock().expect("GFA segment mutex poisoned").len() as i32 - 1;
+        let path = GfaPath::new(
+            VecDeque::from([Arc::clone(&left), Arc::clone(&middle), Arc::clone(&right)]),
+            0,
+            right_end,
+            len,
+        );
         (graph, path)
     }
 
@@ -7781,11 +8966,11 @@ mod tests {
         same_pair_branch.right_kmers[1].push(GfaKmerEvidence::from("ACG"));
         let mut ordinary_branch = GfaSegment::new("TT".chars().collect());
         ordinary_branch.right_kmers[1].push(GfaKmerEvidence::from("ATT"));
-        graph.push_segment_back(start);
-        graph.push_segment_back(same_pair_branch);
-        graph.push_segment_back(ordinary_branch);
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
+        let start = graph.push_segment_back(start);
+        let same_pair_branch = graph.push_segment_back(same_pair_branch);
+        let ordinary_branch = graph.push_segment_back(ordinary_branch);
+        GfaGraph::link_segments(&start, &same_pair_branch);
+        GfaGraph::link_segments(&start, &ordinary_branch);
         graph
     }
 
@@ -7798,11 +8983,11 @@ mod tests {
         let mut end = GfaSegment::new("AA".chars().collect());
         end.forks[0] = GFA_LEFT_FORK;
         end.left_kmers[0].push(GfaKmerEvidence::from("AAA"));
-        graph.push_segment_back(same_pair_branch);
-        graph.push_segment_back(ordinary_branch);
-        graph.push_segment_back(end);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 2);
+        let same_pair_branch = graph.push_segment_back(same_pair_branch);
+        let ordinary_branch = graph.push_segment_back(ordinary_branch);
+        let end = graph.push_segment_back(end);
+        GfaGraph::link_segments(&same_pair_branch, &end);
+        GfaGraph::link_segments(&ordinary_branch, &end);
         graph
     }
 
@@ -8114,12 +9299,21 @@ mod tests {
         middle_segment.right_kmers[32].push(GfaKmerEvidence::from(middle.as_str()));
         let mut right_segment = GfaSegment::new(right.chars().collect());
         right_segment.right_kmers[32].push(GfaKmerEvidence::from(right.as_str()));
-        graph.push_segment_back(left_segment);
-        graph.push_segment_back(middle_segment);
-        graph.push_segment_back(right_segment);
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        let path = GfaPath::new(vec![0, 1, 2], 0, 32, 99);
+        let left_segment = graph.push_segment_back(left_segment);
+        let middle_segment = graph.push_segment_back(middle_segment);
+        let right_segment = graph.push_segment_back(right_segment);
+        GfaGraph::link_segments(&left_segment, &middle_segment);
+        GfaGraph::link_segments(&middle_segment, &right_segment);
+        let path = GfaPath::new(
+            VecDeque::from([
+                Arc::clone(&left_segment),
+                Arc::clone(&middle_segment),
+                Arc::clone(&right_segment),
+            ]),
+            0,
+            32,
+            99,
+        );
         let read = path.sequence(&graph);
         let mut unpaired = ReadHolder::new(false);
         unpaired.push_back_str(&read);
@@ -8144,7 +9338,11 @@ mod tests {
     #[test]
     fn test_graph_cleaner_length_supported_by_reads_detects_not_aligned_tail() {
         let (mut graph, path) = graph_cleaner_support_graph();
-        graph.segments[2].right_kmers[2].push(GfaKmerEvidence::from("CCC"));
+        path.segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[2]
+            .push(GfaKmerEvidence::from("CCC"));
         let mut unpaired = ReadHolder::new(false);
         unpaired.push_back_str("ACGCCCC");
         let mut reads = vec![[ReadHolder::new(true), unpaired]];
@@ -8219,9 +9417,8 @@ mod tests {
     #[test]
     fn test_graph_cleaner_pair_starting_kmers_marks_shifted_seeds_terminal_only() {
         let (mut graph, path) = graph_cleaner_support_graph();
-        let prefix = GfaSegment::new("GA".chars().collect());
-        graph.push_segment_back(prefix);
-        graph.link_segments(3, 0);
+        let prefix = graph.push_segment_back(GfaSegment::new("GA".chars().collect()));
+        GfaGraph::link_segments(&prefix, &path.segments[0]);
         let path_seq = path.sequence(&graph);
 
         let starting = graph_cleaner_pair_starting_kmers(&graph, &path, &path_seq, true, 5, 1);
@@ -8251,8 +9448,10 @@ mod tests {
     #[test]
     fn test_graph_cleaner_length_supported_by_pairs_falls_back_to_first_mate_tail() {
         let (mut graph, path) = graph_cleaner_long_pair_graph();
-        let right_last = graph.segments[2].len() - 1;
-        graph.segments[2].right_kmers[right_last].push(GfaKmerEvidence::from("CCC"));
+        let mut right = path.segments[2].lock().expect("GFA segment mutex poisoned");
+        let right_last = right.len() - 1;
+        right.right_kmers[right_last].push(GfaKmerEvidence::from("CCC"));
+        drop(right);
         let mut paired = ReadHolder::new(true);
         paired.push_back_str("ACGCCCCCCCCCCCCCCCCCCCCCCCC");
         paired.push_back_str("CCCCCCCCCCCCCCCCCCCCCC");
@@ -8275,9 +9474,16 @@ mod tests {
 
     #[test]
     fn test_graph_cleaner_align_reads_support_pass_prunes_unsupported_tail() {
-        let (mut graph, _) = graph_cleaner_support_graph();
-        graph.segments[0].forks[2] = GFA_LEFT_BRANCH;
-        graph.segments[2].right_kmers[2].push(GfaKmerEvidence::from("CCC"));
+        let (mut graph, path) = graph_cleaner_support_graph();
+        path.segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .forks[2] = GFA_LEFT_BRANCH;
+        path.segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[2]
+            .push(GfaKmerEvidence::from("CCC"));
         let mut graph_for_cleaner = graph.clone();
         let mut unpaired = ReadHolder::new(false);
         unpaired.push_back_str("GTACCCC");
@@ -8292,7 +9498,7 @@ mod tests {
             1,
         );
         let mut copies = GfaCopyInfo::new();
-        let paths = graph.expand(0, 2, 0, 9, 20, true);
+        let paths = graph.expand(&path.segments[0], 2, 0, 9, 20, true);
         assert_eq!(
             paths
                 .iter()
@@ -8327,27 +9533,40 @@ mod tests {
         );
 
         assert!(!interrupted);
-        assert!(!GfaPath::new(vec![0, 1, 2], 0, 2, 9).intact_path(&graph));
+        assert!(!path.intact_path(&graph));
         assert!(graph.check_connections());
     }
 
     #[test]
-    fn test_graph_cleaner_align_reads_support_pass_reuses_not_supported_sequence_cache() {
-        let (mut graph, _) = graph_cleaner_support_graph();
-        graph.segments[0].forks[2] = GFA_LEFT_BRANCH;
-        graph.segments[2].right_kmers[2].push(GfaKmerEvidence::from("CCC"));
-        let mut dup_mid_segment = graph.segments[1].clone();
+    fn test_graph_cleaner_align_reads_support_pass_keys_not_supported_paths_by_identity() {
+        let (mut graph, path) = graph_cleaner_support_graph();
+        path.segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .forks[2] = GFA_LEFT_BRANCH;
+        path.segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[2]
+            .push(GfaKmerEvidence::from("CCC"));
+        let mut dup_mid_segment = path.segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .clone();
         dup_mid_segment.left_connections.clear();
         dup_mid_segment.right_connections.clear();
-        let mut dup_right_segment = graph.segments[2].clone();
+        let mut dup_right_segment = path.segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .clone();
         dup_right_segment.left_connections.clear();
         dup_right_segment.right_connections.clear();
         let dup_mid = graph.push_segment_back(dup_mid_segment);
         let dup_right = graph.push_segment_back(dup_right_segment);
-        graph.link_segments(0, dup_mid);
-        graph.link_segments(dup_mid, dup_right);
+        GfaGraph::link_segments(&path.segments[0], &dup_mid);
+        GfaGraph::link_segments(&dup_mid, &dup_right);
 
-        let paths = graph.expand(0, 2, 0, 9, 20, true);
+        let paths = graph.expand(&path.segments[0], 2, 0, 9, 20, true);
         assert_eq!(
             paths
                 .iter()
@@ -8389,15 +9608,24 @@ mod tests {
         );
 
         assert!(!interrupted);
-        assert!(!GfaPath::new(vec![0, 1, 2], 0, 2, 9).intact_path(&graph));
-        assert!(!GfaPath::new(vec![0, dup_mid, dup_right], 0, 2, 9).intact_path(&graph));
+        assert!(!path.intact_path(&graph));
+        assert!(!GfaPath::new(
+            VecDeque::from([Arc::clone(&path.segments[0]), dup_mid, dup_right]),
+            0,
+            2,
+            9
+        )
+        .intact_path(&graph));
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_graph_cleaner_align_reads_support_pass_keeps_supported_tail() {
-        let (mut graph, _) = graph_cleaner_support_graph();
-        graph.segments[0].forks[2] = GFA_LEFT_BRANCH;
+        let (mut graph, path) = graph_cleaner_support_graph();
+        path.segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .forks[2] = GFA_LEFT_BRANCH;
         let mut graph_for_cleaner = graph.clone();
         let mut unpaired = ReadHolder::new(false);
         unpaired.push_back_str("ACGTACGTA");
@@ -8431,18 +9659,31 @@ mod tests {
         );
 
         assert!(!interrupted);
-        assert!(!graph.segments[1].marked_for_erase);
-        assert!(graph.segments[1].right_connections.contains(&2));
-        assert!(graph.segments[2].left_connections.contains(&1));
+        let middle = path.segments[1].lock().expect("GFA segment mutex poisoned");
+        let right = Arc::clone(&path.segments[2]);
+        assert!(!middle.marked_for_erase);
+        assert!(middle
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &right)));
+        drop(middle);
+        assert!(right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &path.segments[1])));
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_graph_cleaner_align_reads_support_pass_promotes_unchecked_copies() {
         let mut graph = GfaGraph::new_with_target("target1".to_string(), 3);
-        graph.push_segment_back(GfaSegment::new("ACG".chars().collect()));
-        graph.push_segment_back(GfaSegment::new("ACG".chars().collect()));
-        graph.segments[1].copy_of = Some(0);
+        let original = graph.push_segment_back(GfaSegment::new("ACG".chars().collect()));
+        let copy = graph.push_segment_back(GfaSegment::new("ACG".chars().collect()));
+        copy.lock().expect("GFA segment mutex poisoned").copy_of = Some(Arc::downgrade(&original));
         let mut graph_for_cleaner = graph.clone();
         let mut reads = Vec::<ReadPair>::new();
         let cleaner = GraphCleaner::new(
@@ -8454,7 +9695,8 @@ mod tests {
             true,
             1,
         );
-        let mut copies = GfaCopyInfo::from([(0, (vec![1], Vec::new()))]);
+        let copy_key = Arc::as_ptr(&original) as usize;
+        let mut copies = GfaCopyInfo::from([(copy_key, (vec![Arc::clone(&copy)], Vec::new()))]);
 
         let initial_gsize = graph.segments.len();
         let mut last_gsize = initial_gsize;
@@ -8474,18 +9716,37 @@ mod tests {
         );
 
         assert!(!interrupted);
-        assert_eq!(copies, GfaCopyInfo::from([(0, (Vec::new(), vec![1]))]));
-        assert!(graph.segments[0].left_check && graph.segments[0].right_check);
-        assert!(graph.segments[1].left_check && graph.segments[1].right_check);
+        let (not_checked, checked) = copies.get(&copy_key).expect("copy group remains");
+        assert!(not_checked.is_empty());
+        assert_eq!(checked.len(), 1);
+        assert!(Arc::ptr_eq(&checked[0], &copy));
+        assert!(
+            original
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_check
+                && original
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .right_check
+        );
+        assert!(
+            copy.lock().expect("GFA segment mutex poisoned").left_check
+                && copy.lock().expect("GFA segment mutex poisoned").right_check
+        );
     }
 
     #[test]
     fn test_graph_cleaner_align_reads_support_pass_reduces_when_graph_doubles() {
         let mut graph = GfaGraph::new_with_target("target1".to_string(), 3);
+        let mut segments = Vec::new();
         for base in ["A", "C", "G", "T"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.segments[2].marked_for_erase = true;
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .marked_for_erase = true;
         let mut graph_for_cleaner = graph.clone();
         let mut reads = Vec::<ReadPair>::new();
         let cleaner = GraphCleaner::new(
@@ -8521,7 +9782,12 @@ mod tests {
             graph
                 .segments
                 .iter()
-                .map(GfaSegment::sequence_string)
+                .map(|segment| {
+                    segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .sequence_string()
+                })
                 .collect::<Vec<_>>(),
             vec!["A", "C", "T"]
         );
@@ -8548,7 +9814,16 @@ mod tests {
 
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].segments.len(), 1);
-        assert_eq!(filtered[0].segments[0].sequence_string(), "ACGT");
+        assert_eq!(
+            filtered[0]
+                .segments
+                .front()
+                .expect("filtered segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "ACGT"
+        );
     }
 
     #[test]
@@ -8572,12 +9847,37 @@ mod tests {
         assert!(cleaner.path_kmer_has_exact_mate_pair("ACG".to_string()));
         assert!(!cleaner.path_kmer_has_exact_mate_pair("ATT".to_string()));
 
+        let segments = graph.segments.iter().cloned().collect::<Vec<_>>();
         cleaner.align_reads_same_pair_bubble_pass(&mut graph, 20);
 
-        assert!(!graph.segments[0].right_connections.contains(&1));
-        assert!(!graph.segments[1].left_connections.contains(&0));
-        assert!(graph.segments[0].right_connections.contains(&2));
-        assert!(graph.segments[2].left_connections.contains(&0));
+        assert!(!segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[1])));
+        assert!(!segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
         assert!(graph.check_connections());
     }
 
@@ -8627,12 +9927,37 @@ mod tests {
         assert!(cleaner.path_kmer_has_exact_mate_pair("CGA".to_string()));
         assert!(!cleaner.path_kmer_has_exact_mate_pair("TTA".to_string()));
 
+        let segments = graph.segments.iter().cloned().collect::<Vec<_>>();
         cleaner.align_reads_same_pair_bubble_pass(&mut graph, 20);
 
-        assert!(!graph.segments[0].right_connections.contains(&2));
-        assert!(!graph.segments[2].left_connections.contains(&0));
-        assert!(graph.segments[1].right_connections.contains(&2));
-        assert!(graph.segments[2].left_connections.contains(&1));
+        assert!(!segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(!segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[1])));
         assert!(graph.check_connections());
     }
 
@@ -8686,18 +10011,20 @@ mod tests {
 
         assert_eq!(filtered.len(), 2);
         for graph in &filtered {
-            for (idx, segment) in graph.segments.iter().enumerate() {
+            for segment in &graph.segments {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
                 if segment.sequence_string() == "AA" {
-                    assert!(!segment.right_connections.iter().any(|right| {
-                        graph
-                            .segments
-                            .get(*right)
-                            .is_some_and(|seg| seg.sequence_string() == "CG")
-                    }));
-                    assert!(graph
-                        .segments
-                        .get(idx)
-                        .is_some_and(|seg| seg.sequence_string() == "AA"));
+                    assert!(!segment
+                        .right_connections
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .any(|right| {
+                            right
+                                .lock()
+                                .expect("GFA segment mutex poisoned")
+                                .sequence_string()
+                                == "CG"
+                        }));
                 }
             }
             assert!(graph.check_connections());
@@ -8712,12 +10039,15 @@ mod tests {
     }
 
     impl FakeDbGraph {
-        fn new(kmer_len: usize, counts: impl IntoIterator<Item = (&'static str, i32)>) -> Self {
+        fn new<S: Into<String>>(
+            kmer_len: usize,
+            counts: impl IntoIterator<Item = (S, i32)>,
+        ) -> Self {
             Self {
                 kmer_len,
                 counts: counts
                     .into_iter()
-                    .map(|(sequence, count)| (sequence.to_string(), count))
+                    .map(|(sequence, count)| (sequence.into(), count))
                     .collect(),
                 bins: Vec::new(),
             }
@@ -8788,9 +10118,10 @@ mod tests {
     fn test_gfa_segment_comparison_uses_sequence_only() {
         let mut left = GfaSegment::new("ACG".chars().collect());
         let mut right = GfaSegment::new("ACG".chars().collect());
-        left.left_connections = vec![1];
+        left.left_connections.push_back(Weak::new());
         left.kmer_count = 10;
-        right.right_connections = vec![2, 3];
+        right.right_connections.push_back(Weak::new());
+        right.right_connections.push_back(Weak::new());
         right.kmer_count = 1;
 
         assert_eq!(left, right);
@@ -8800,24 +10131,22 @@ mod tests {
     }
 
     #[test]
-    fn test_gfa_segment_connection_helpers_and_hash_key() {
+    fn test_gfa_segment_connection_helpers() {
         let mut segment = GfaSegment::new("A".chars().collect());
         assert_eq!(segment.left_connections_num(), 0);
         assert!(!segment.left_single());
         assert!(!segment.left_fork());
-        segment.left_connections = vec![3];
+        segment.left_connections.push_back(Weak::new());
         assert!(segment.left_single());
-        segment.left_connections.push(4);
+        segment.left_connections.push_back(Weak::new());
         assert!(segment.left_fork());
         assert_eq!(segment.left_connections_num(), 2);
 
-        segment.right_connections = vec![5, 6];
+        segment.right_connections.push_back(Weak::new());
+        segment.right_connections.push_back(Weak::new());
         assert!(segment.right_fork());
         assert!(!segment.right_single());
         assert_eq!(segment.right_connections_num(), 2);
-        assert_eq!(segment.hash(7), 7);
-        segment.copy_of = Some(2);
-        assert_eq!(segment.hash(7), 2);
     }
 
     #[test]
@@ -8853,8 +10182,9 @@ mod tests {
     #[test]
     fn test_gfa_segment_reverse_complement_swaps_sides() {
         let mut segment = GfaSegment::new("AAGT".chars().collect());
-        segment.left_connections = vec![1, 2];
-        segment.right_connections = vec![3];
+        segment.left_connections.push_back(Weak::new());
+        segment.left_connections.push_back(Weak::new());
+        segment.right_connections.push_back(Weak::new());
         segment.left_kmer_count = 4;
         segment.right_kmer_count = 5;
         segment.left_len = 6;
@@ -8865,8 +10195,8 @@ mod tests {
         segment.reverse_complement(3);
 
         assert_eq!(segment.sequence_string(), "ACTT");
-        assert_eq!(segment.left_connections, vec![3]);
-        assert_eq!(segment.right_connections, vec![1, 2]);
+        assert_eq!(segment.left_connections.len(), 1);
+        assert_eq!(segment.right_connections.len(), 2);
         assert_eq!(segment.left_kmer_count, 5);
         assert_eq!(segment.right_kmer_count, 4);
         assert_eq!(segment.left_len, 7);
@@ -8909,75 +10239,116 @@ mod tests {
     #[test]
     fn test_gfa_path_walks_across_segments_and_reports_ends() {
         let mut graph = GfaGraph::new();
-        graph
-            .segments
-            .push(GfaSegment::new("AAC".chars().collect()));
-        graph.segments.push(GfaSegment::new("GT".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("TTA".chars().collect()));
-        let mut path = GfaPath::new(vec![0, 1, 2], 1, 1, 6);
+        let first = graph.push_segment_back(GfaSegment::new("AAC".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("GT".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("TTA".chars().collect()));
+        let mut path = GfaPath::new(
+            VecDeque::from([Arc::clone(&first), Arc::clone(&middle), Arc::clone(&right)]),
+            1,
+            1,
+            6,
+        );
 
-        assert_eq!(path.current_position(), Some(GfaPosition::new(0, 1)));
+        assert_eq!(
+            path.current_position(),
+            Some(GfaPosition::new(Arc::clone(&first), 1))
+        );
         assert_eq!(path.sequence(&graph), "ACGTTT");
         assert_eq!(path.length(), 6);
-        assert_eq!(path.left_end(), Some(GfaPosition::new(0, 1)));
-        assert_eq!(path.right_end(), Some(GfaPosition::new(2, 1)));
+        assert_eq!(
+            path.left_end(),
+            Some(GfaPosition::new(Arc::clone(&first), 1))
+        );
+        assert_eq!(
+            path.right_end(),
+            Some(GfaPosition::new(Arc::clone(&right), 1))
+        );
 
-        assert_eq!(path.step_right(&graph), Some(GfaPosition::new(0, 2)));
-        assert_eq!(path.step_right(&graph), Some(GfaPosition::new(1, 0)));
-        assert_eq!(path.jump_to_right_end(), Some(GfaPosition::new(2, 1)));
+        assert_eq!(
+            path.step_right(&graph),
+            Some(GfaPosition::new(Arc::clone(&first), 2))
+        );
+        assert_eq!(
+            path.step_right(&graph),
+            Some(GfaPosition::new(Arc::clone(&middle), 0))
+        );
+        assert_eq!(
+            path.jump_to_right_end(),
+            Some(GfaPosition::new(Arc::clone(&right), 1))
+        );
         assert_eq!(path.step_right(&graph), None);
-        assert_eq!(path.jump_to_left_end(), Some(GfaPosition::new(0, 1)));
+        assert_eq!(
+            path.jump_to_left_end(),
+            Some(GfaPosition::new(Arc::clone(&first), 1))
+        );
         assert_eq!(path.step_left(&graph), None);
     }
 
     #[test]
     fn test_gfa_path_clip_right_and_left_update_current_position() {
         let mut graph = GfaGraph::new();
-        graph
-            .segments
-            .push(GfaSegment::new("AAC".chars().collect()));
-        graph.segments.push(GfaSegment::new("GT".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("TTA".chars().collect()));
-        let mut path = GfaPath::new(vec![0, 1, 2], 1, 2, 7);
+        let first = graph.push_segment_back(GfaSegment::new("AAC".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("GT".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("TTA".chars().collect()));
+        let mut path = GfaPath::new(
+            VecDeque::from([Arc::clone(&first), Arc::clone(&middle), Arc::clone(&right)]),
+            1,
+            2,
+            7,
+        );
 
         path.jump_to_right_end();
         path.clip_right(&graph, 4);
-        assert_eq!(path.segments, vec![0, 1]);
+        assert_eq!(path.segments.len(), 2);
+        assert!(Arc::ptr_eq(&path.segments[0], &first));
+        assert!(Arc::ptr_eq(&path.segments[1], &middle));
         assert_eq!(path.right, 0);
         assert_eq!(path.length(), 3);
-        assert_eq!(path.current_position(), Some(GfaPosition::new(1, 0)));
+        assert_eq!(
+            path.current_position(),
+            Some(GfaPosition::new(Arc::clone(&middle), 0))
+        );
         assert_eq!(path.sequence(&graph), "ACG");
 
         path.jump_to_left_end();
         path.clip_left(&graph, 2);
-        assert_eq!(path.segments, vec![1]);
+        assert_eq!(path.segments.len(), 1);
+        assert!(Arc::ptr_eq(&path.segments[0], &middle));
         assert_eq!(path.left, 0);
         assert_eq!(path.length(), 1);
-        assert_eq!(path.current_position(), Some(GfaPosition::new(1, 0)));
+        assert_eq!(
+            path.current_position(),
+            Some(GfaPosition::new(Arc::clone(&middle), 0))
+        );
         assert_eq!(path.sequence(&graph), "G");
     }
 
     #[test]
     fn test_gfa_path_intact_and_copy_aware_equivalence() {
         let mut graph = GfaGraph::new();
-        for base in ["A", "C", "G"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
-        }
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
-        graph.segments[2].copy_of = Some(1);
+        let first = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        let copy = graph.push_segment_back(GfaSegment::new("G".chars().collect()));
+        GfaGraph::link_segments(&first, &middle);
+        GfaGraph::link_segments(&middle, &copy);
+        copy.lock().expect("GFA segment mutex poisoned").copy_of = Some(Arc::downgrade(&middle));
 
-        let path = GfaPath::new(vec![0, 1], 0, 0, 2);
+        let path = GfaPath::new(
+            VecDeque::from([Arc::clone(&first), Arc::clone(&middle)]),
+            0,
+            0,
+            2,
+        );
         assert!(path.intact_path(&graph));
-        assert!(!GfaPath::new(vec![0, 2], 0, 0, 2).intact_path(&graph));
+        assert!(!GfaPath::new(
+            VecDeque::from([Arc::clone(&first), Arc::clone(&copy)]),
+            0,
+            0,
+            2
+        )
+        .intact_path(&graph));
 
-        let copy_path = GfaPath::new(vec![0, 2], 0, 0, 2);
+        let copy_path = GfaPath::new(VecDeque::from([first, copy]), 0, 0, 2);
         assert!(path.equivalent(&copy_path, &graph));
         assert_eq!(path.hash(&graph), copy_path.hash(&graph));
     }
@@ -9013,42 +10384,85 @@ mod tests {
     #[test]
     fn test_gfa_graph_reverse_complement_reverses_each_segment_only() {
         let mut graph = GfaGraph::new();
-        graph
-            .segments
-            .push(GfaSegment::new("ACG".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("TTA".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[0].forks[0] = GFA_LEFT_FORK;
+        let first = graph.push_segment_back(GfaSegment::new("ACG".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("TTA".chars().collect()));
+        GfaGraph::link_segments(&first, &second);
+        first.lock().expect("GFA segment mutex poisoned").forks[0] = GFA_LEFT_FORK;
 
         graph.reverse_complement();
 
-        assert_eq!(graph.segments[0].sequence_string(), "CGT");
-        assert_eq!(graph.segments[1].sequence_string(), "TAA");
-        assert_eq!(graph.segments[0].left_connections, vec![1]);
-        assert_eq!(graph.segments[1].right_connections, vec![0]);
-        assert_eq!(graph.segments[0].forks[2], GFA_LEFT_FORK);
+        assert_eq!(
+            first
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CGT"
+        );
+        assert_eq!(
+            second
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "TAA"
+        );
+        assert!(first
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &second)));
+        assert!(second
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &first)));
+        assert_eq!(
+            first.lock().expect("GFA segment mutex poisoned").forks[2],
+            GFA_LEFT_FORK
+        );
     }
 
     #[test]
     fn test_gfa_recalculate_copy_info_drops_erased_copies_and_empty_entries() {
         let mut graph = GfaGraph::new();
-        for base in ["A", "C", "G", "T"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+        let original = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let copy1 = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        let copy2 = graph.push_segment_back(GfaSegment::new("G".chars().collect()));
+        let copy3 = graph.push_segment_back(GfaSegment::new("T".chars().collect()));
+        for copy in [&copy1, &copy2, &copy3] {
+            copy.lock().expect("GFA segment mutex poisoned").copy_of =
+                Some(Arc::downgrade(&original));
         }
-        graph.segments[1].copy_of = Some(0);
-        graph.segments[2].copy_of = Some(0);
-        graph.segments[3].copy_of = Some(0);
 
-        let mut copies = GfaCopyInfo::from([(0, (vec![1, 2], vec![3]))]);
-        graph.recalculate_copy_info(&mut copies, &BTreeSet::from([2, 3]));
+        let original_key = Arc::as_ptr(&original) as usize;
+        let mut copies = GfaCopyInfo::from([(
+            original_key,
+            (
+                vec![Arc::clone(&copy1), Arc::clone(&copy2)],
+                vec![Arc::clone(&copy3)],
+            ),
+        )]);
+        graph.recalculate_copy_info(
+            &mut copies,
+            &BTreeSet::from([Arc::as_ptr(&copy2) as usize, Arc::as_ptr(&copy3) as usize]),
+        );
 
-        assert_eq!(copies, GfaCopyInfo::from([(0, (vec![1], vec![]))]));
-        assert_eq!(graph.segments[1].copy_of, Some(0));
+        let (not_checked, checked) = copies.get(&original_key).expect("copy group remains");
+        assert_eq!(not_checked.len(), 1);
+        assert!(Arc::ptr_eq(&not_checked[0], &copy1));
+        assert!(checked.is_empty());
+        assert!(copy1
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &original)));
 
-        graph.recalculate_copy_info(&mut copies, &BTreeSet::from([1]));
+        graph.recalculate_copy_info(&mut copies, &BTreeSet::from([Arc::as_ptr(&copy1) as usize]));
 
         assert!(copies.is_empty());
     }
@@ -9056,151 +10470,366 @@ mod tests {
     #[test]
     fn test_gfa_recalculate_copy_info_promotes_surviving_copy_when_original_erased() {
         let mut graph = GfaGraph::new();
-        for base in ["A", "C", "G", "T"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+        let original = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let copy1 = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        let copy2 = graph.push_segment_back(GfaSegment::new("G".chars().collect()));
+        let copy3 = graph.push_segment_back(GfaSegment::new("T".chars().collect()));
+        for copy in [&copy1, &copy2, &copy3] {
+            copy.lock().expect("GFA segment mutex poisoned").copy_of =
+                Some(Arc::downgrade(&original));
         }
-        graph.segments[1].copy_of = Some(0);
-        graph.segments[2].copy_of = Some(0);
-        graph.segments[3].copy_of = Some(0);
 
-        let mut copies = GfaCopyInfo::from([(0, (vec![1], vec![2, 3]))]);
-        graph.recalculate_copy_info(&mut copies, &BTreeSet::from([0]));
+        let original_key = Arc::as_ptr(&original) as usize;
+        let mut copies = GfaCopyInfo::from([(
+            original_key,
+            (
+                vec![Arc::clone(&copy1)],
+                vec![Arc::clone(&copy2), Arc::clone(&copy3)],
+            ),
+        )]);
+        graph.recalculate_copy_info(&mut copies, &BTreeSet::from([original_key]));
 
-        assert_eq!(copies, GfaCopyInfo::from([(1, (vec![], vec![2, 3]))]));
-        assert_eq!(graph.segments[1].copy_of, None);
-        assert_eq!(graph.segments[2].copy_of, Some(1));
-        assert_eq!(graph.segments[3].copy_of, Some(1));
+        let promoted_key = Arc::as_ptr(&copy1) as usize;
+        let (not_checked, checked) = copies.get(&promoted_key).expect("promoted copy group");
+        assert!(not_checked.is_empty());
+        assert_eq!(checked.len(), 2);
+        assert!(checked.iter().any(|segment| Arc::ptr_eq(segment, &copy2)));
+        assert!(checked.iter().any(|segment| Arc::ptr_eq(segment, &copy3)));
+        assert!(copy1
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .is_none());
+        for copy in [&copy2, &copy3] {
+            assert!(copy
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .copy_of
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &copy1)));
+        }
     }
 
     #[test]
     fn test_gfa_reduce_graph_removes_marked_segments_and_remaps_copies_and_cursor() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "C", "G", "T"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(2, 3);
-        graph.segments[2].copy_of = Some(1);
-        graph.segments[3].copy_of = Some(1);
-        graph.segments[0].marked_for_erase = true;
-        let mut copies = GfaCopyInfo::from([(1, (vec![2], vec![3]))]);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
+        segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
+        segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .marked_for_erase = true;
+        let copy_key = Arc::as_ptr(&segments[1]) as usize;
+        let mut copies = GfaCopyInfo::from([(
+            copy_key,
+            (
+                vec![Arc::clone(&segments[2])],
+                vec![Arc::clone(&segments[3])],
+            ),
+        )]);
 
-        let next = graph.reduce_graph(0, &mut copies, 2);
+        graph.reduce_graph(0, &mut copies);
 
-        assert_eq!(next, 1);
         assert_eq!(
             graph
                 .segments
                 .iter()
-                .map(GfaSegment::sequence_string)
+                .map(|segment| {
+                    segment
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .sequence_string()
+                })
                 .collect::<Vec<_>>(),
             vec!["C", "G", "T"]
         );
-        assert_eq!(graph.segments[1].copy_of, Some(0));
-        assert_eq!(graph.segments[2].copy_of, Some(0));
-        assert_eq!(copies, GfaCopyInfo::from([(0, (vec![1], vec![2]))]));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
+        assert!(segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
+        let (not_checked, checked) = copies.get(&copy_key).expect("copy group remains");
+        assert_eq!(not_checked.len(), 1);
+        assert_eq!(checked.len(), 1);
+        assert!(Arc::ptr_eq(&not_checked[0], &segments[2]));
+        assert!(Arc::ptr_eq(&checked[0], &segments[3]));
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_split_inlets_before_clip_to_right_copies_left_inlet_subpath() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "B", "C", "D", "X"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(2, 3);
-        graph.link_segments(4, 1);
-        let path = GfaPath::new(vec![0, 1, 2, 3], 0, 0, 4);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        GfaGraph::link_segments(&segments[4], &segments[1]);
+        let path = GfaPath::new(
+            VecDeque::from([
+                Arc::clone(&segments[0]),
+                Arc::clone(&segments[1]),
+                Arc::clone(&segments[2]),
+                Arc::clone(&segments[3]),
+            ]),
+            0,
+            0,
+            4,
+        );
         let mut copies = GfaCopyInfo::new();
 
         graph.split_inlets_before_clip(&path, true, &mut copies);
 
+        let all_segments = graph.segments.iter().cloned().collect::<Vec<_>>();
+        let b_copy = Arc::clone(&all_segments[5]);
+        let c_copy = Arc::clone(&all_segments[6]);
         assert_eq!(graph.segments.len(), 7);
-        assert_eq!(graph.segments[5].sequence_string(), "B");
-        assert_eq!(graph.segments[6].sequence_string(), "C");
-        assert_eq!(graph.segments[5].copy_of, Some(1));
-        assert_eq!(graph.segments[6].copy_of, Some(2));
         assert_eq!(
-            copies,
-            GfaCopyInfo::from([(1, (vec![5], vec![])), (2, (vec![6], vec![]))])
+            b_copy
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "B"
         );
+        assert_eq!(
+            c_copy
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "C"
+        );
+        assert!(b_copy
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
+        assert!(c_copy
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[2])));
+        assert!(copies
+            .get(&(Arc::as_ptr(&segments[1]) as usize))
+            .is_some_and(|(not_checked, checked)| not_checked.len() == 1
+                && Arc::ptr_eq(&not_checked[0], &b_copy)
+                && checked.is_empty()));
+        assert!(copies
+            .get(&(Arc::as_ptr(&segments[2]) as usize))
+            .is_some_and(|(not_checked, checked)| not_checked.len() == 1
+                && Arc::ptr_eq(&not_checked[0], &c_copy)
+                && checked.is_empty()));
 
-        assert_eq!(graph.segments[0].right_connections, vec![1]);
-        assert_eq!(graph.segments[1].left_connections, vec![0]);
-        assert_eq!(graph.segments[4].right_connections, vec![5]);
-        assert_eq!(graph.segments[5].left_connections, vec![4]);
-        assert_eq!(graph.segments[5].right_connections, vec![6]);
-        assert_eq!(graph.segments[6].left_connections, vec![5]);
-        assert_eq!(graph.segments[6].right_connections, vec![3]);
-        assert!(graph.segments[3].left_connections.contains(&2));
-        assert!(graph.segments[3].left_connections.contains(&6));
+        let has_right = |left: &GfaSegmentRef, right: &GfaSegmentRef| {
+            left.lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|segment| Arc::ptr_eq(&segment, right))
+        };
+        let has_left = |right: &GfaSegmentRef, left: &GfaSegmentRef| {
+            right
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|segment| Arc::ptr_eq(&segment, left))
+        };
+        assert!(has_right(&segments[0], &segments[1]));
+        assert!(has_left(&segments[1], &segments[0]));
+        assert!(has_right(&segments[4], &b_copy));
+        assert!(has_left(&b_copy, &segments[4]));
+        assert!(has_right(&b_copy, &c_copy));
+        assert!(has_left(&c_copy, &b_copy));
+        assert!(has_right(&c_copy, &segments[3]));
+        assert!(has_left(&segments[3], &segments[2]));
+        assert!(has_left(&segments[3], &c_copy));
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_split_inlets_before_clip_to_left_copies_right_inlet_subpath() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "B", "C", "D", "X"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(2, 3);
-        graph.link_segments(2, 4);
-        let path = GfaPath::new(vec![0, 1, 2, 3], 0, 0, 4);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[4]);
+        let path = GfaPath::new(
+            VecDeque::from([
+                Arc::clone(&segments[0]),
+                Arc::clone(&segments[1]),
+                Arc::clone(&segments[2]),
+                Arc::clone(&segments[3]),
+            ]),
+            0,
+            0,
+            4,
+        );
         let mut copies = GfaCopyInfo::new();
 
         graph.split_inlets_before_clip(&path, false, &mut copies);
 
+        let all_segments = graph.segments.iter().cloned().collect::<Vec<_>>();
+        let b_copy = Arc::clone(&all_segments[5]);
+        let c_copy = Arc::clone(&all_segments[6]);
         assert_eq!(graph.segments.len(), 7);
-        assert_eq!(graph.segments[5].sequence_string(), "B");
-        assert_eq!(graph.segments[6].sequence_string(), "C");
-        assert_eq!(graph.segments[5].copy_of, Some(1));
-        assert_eq!(graph.segments[6].copy_of, Some(2));
         assert_eq!(
-            copies,
-            GfaCopyInfo::from([(1, (vec![5], vec![])), (2, (vec![6], vec![]))])
+            b_copy
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "B"
         );
+        assert_eq!(
+            c_copy
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "C"
+        );
+        assert!(b_copy
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
+        assert!(c_copy
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[2])));
+        assert!(copies
+            .get(&(Arc::as_ptr(&segments[1]) as usize))
+            .is_some_and(|(not_checked, checked)| not_checked.len() == 1
+                && Arc::ptr_eq(&not_checked[0], &b_copy)
+                && checked.is_empty()));
+        assert!(copies
+            .get(&(Arc::as_ptr(&segments[2]) as usize))
+            .is_some_and(|(not_checked, checked)| not_checked.len() == 1
+                && Arc::ptr_eq(&not_checked[0], &c_copy)
+                && checked.is_empty()));
 
-        assert!(graph.segments[0].right_connections.contains(&1));
-        assert!(graph.segments[0].right_connections.contains(&5));
-        assert_eq!(graph.segments[5].left_connections, vec![0]);
-        assert_eq!(graph.segments[5].right_connections, vec![6]);
-        assert_eq!(graph.segments[6].left_connections, vec![5]);
-        assert_eq!(graph.segments[6].right_connections, vec![4]);
-        assert_eq!(graph.segments[4].left_connections, vec![6]);
-        assert_eq!(graph.segments[2].right_connections, vec![3]);
+        let has_right = |left: &GfaSegmentRef, right: &GfaSegmentRef| {
+            left.lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|segment| Arc::ptr_eq(&segment, right))
+        };
+        let has_left = |right: &GfaSegmentRef, left: &GfaSegmentRef| {
+            right
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|segment| Arc::ptr_eq(&segment, left))
+        };
+        assert!(has_right(&segments[0], &segments[1]));
+        assert!(has_right(&segments[0], &b_copy));
+        assert!(has_left(&b_copy, &segments[0]));
+        assert!(has_right(&b_copy, &c_copy));
+        assert!(has_left(&c_copy, &b_copy));
+        assert!(has_right(&c_copy, &segments[4]));
+        assert!(has_left(&segments[4], &c_copy));
+        assert!(has_right(&segments[2], &segments[3]));
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_remove_path_to_right_marks_simple_internal_tail() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "B", "C", "D"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(2, 3);
-        let mut path = GfaPath::new(vec![0, 1, 2, 3], 0, 0, 4);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        let mut path = GfaPath::new(
+            VecDeque::from([
+                Arc::clone(&segments[0]),
+                Arc::clone(&segments[1]),
+                Arc::clone(&segments[2]),
+                Arc::clone(&segments[3]),
+            ]),
+            0,
+            0,
+            4,
+        );
         let mut copies = GfaCopyInfo::new();
 
         graph.remove_path(&mut path, true, &mut copies);
 
-        assert_eq!(path.segments, vec![0]);
+        assert_eq!(path.segments.len(), 1);
+        assert!(Arc::ptr_eq(&path.segments[0], &segments[0]));
         assert_eq!(path.right, 0);
         assert_eq!(path.length(), 1);
-        assert!(graph.segments[1].marked_for_erase);
-        assert!(graph.segments[2].marked_for_erase);
-        assert!(graph.segments[1].left_connections.is_empty());
-        assert!(graph.segments[1].right_connections.is_empty());
-        assert!(graph.segments[2].left_connections.is_empty());
-        assert!(graph.segments[2].right_connections.is_empty());
-        assert!(graph.segments[0].right_connections.is_empty());
-        assert!(graph.segments[3].left_connections.is_empty());
+        assert!(
+            segments[1]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        assert!(
+            segments[2]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        for segment in [&segments[1], &segments[2]] {
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
+            assert!(segment.left_connections.is_empty());
+            assert!(segment.right_connections.is_empty());
+        }
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .is_empty());
+        assert!(segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
         assert!(copies.is_empty());
         assert!(graph.check_connections());
     }
@@ -9208,25 +10837,55 @@ mod tests {
     #[test]
     fn test_gfa_remove_path_to_left_marks_simple_internal_head() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "B", "C", "D"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(2, 3);
-        let mut path = GfaPath::new(vec![0, 1, 2, 3], 0, 0, 4);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        let mut path = GfaPath::new(
+            VecDeque::from([
+                Arc::clone(&segments[0]),
+                Arc::clone(&segments[1]),
+                Arc::clone(&segments[2]),
+                Arc::clone(&segments[3]),
+            ]),
+            0,
+            0,
+            4,
+        );
         path.jump_to_right_end();
         let mut copies = GfaCopyInfo::new();
 
         graph.remove_path(&mut path, false, &mut copies);
 
-        assert_eq!(path.segments, vec![3]);
+        assert_eq!(path.segments.len(), 1);
+        assert!(Arc::ptr_eq(&path.segments[0], &segments[3]));
         assert_eq!(path.left, 0);
         assert_eq!(path.length(), 1);
-        assert!(graph.segments[1].marked_for_erase);
-        assert!(graph.segments[2].marked_for_erase);
-        assert!(graph.segments[0].right_connections.is_empty());
-        assert!(graph.segments[3].left_connections.is_empty());
+        assert!(
+            segments[1]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        assert!(
+            segments[2]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .is_empty());
+        assert!(segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
         assert!(copies.is_empty());
         assert!(graph.check_connections());
     }
@@ -9234,75 +10893,110 @@ mod tests {
     #[test]
     fn test_gfa_expand_to_max_uses_cpp_right_and_left_tie_breaks() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["S", "B", "A", "L", "AA", "T"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 5);
-        graph.link_segments(2, 5);
-        graph.link_segments(3, 0);
-        graph.link_segments(4, 0);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[5]);
+        GfaGraph::link_segments(&segments[2], &segments[5]);
+        GfaGraph::link_segments(&segments[3], &segments[0]);
+        GfaGraph::link_segments(&segments[4], &segments[0]);
 
-        graph.segments[1].kmer_count = 4;
-        graph.segments[1].right_kmer_count = 1;
-        graph.segments[1].right_len = 10;
-        graph.segments[2].kmer_count = 5;
-        graph.segments[2].right_kmer_count = 1;
-        graph.segments[2].right_len = 1;
+        {
+            let mut segment = segments[1].lock().expect("GFA segment mutex poisoned");
+            segment.kmer_count = 4;
+            segment.right_kmer_count = 1;
+            segment.right_len = 10;
+        }
+        {
+            let mut segment = segments[2].lock().expect("GFA segment mutex poisoned");
+            segment.kmer_count = 5;
+            segment.right_kmer_count = 1;
+            segment.right_len = 1;
+        }
+        {
+            let mut segment = segments[3].lock().expect("GFA segment mutex poisoned");
+            segment.kmer_count = 3;
+            segment.left_kmer_count = 2;
+            segment.left_len = 1;
+        }
+        {
+            let mut segment = segments[4].lock().expect("GFA segment mutex poisoned");
+            segment.kmer_count = 3;
+            segment.left_kmer_count = 2;
+            segment.left_len = 4;
+        }
 
-        graph.segments[3].kmer_count = 3;
-        graph.segments[3].left_kmer_count = 2;
-        graph.segments[3].left_len = 1;
-        graph.segments[4].kmer_count = 3;
-        graph.segments[4].left_kmer_count = 2;
-        graph.segments[4].left_len = 4;
+        let path = graph.expand_to_max(&segments[0]).unwrap();
 
-        let path = graph.expand_to_max(0).unwrap();
-
-        assert_eq!(path.segments, vec![4, 0, 2, 5]);
+        assert_eq!(path.segments.len(), 4);
+        assert!(Arc::ptr_eq(&path.segments[0], &segments[4]));
+        assert!(Arc::ptr_eq(&path.segments[1], &segments[0]));
+        assert!(Arc::ptr_eq(&path.segments[2], &segments[2]));
+        assert!(Arc::ptr_eq(&path.segments[3], &segments[5]));
         assert_eq!(path.sequence(&graph), "AASAT");
         assert_eq!(path.left, 0);
         assert_eq!(path.right, 0);
         assert_eq!(path.length(), 5);
-        assert_eq!(path.current_position(), Some(GfaPosition::new(4, 0)));
+        assert_eq!(
+            path.current_position(),
+            Some(GfaPosition::new(Arc::clone(&segments[4]), 0))
+        );
     }
 
     #[test]
     fn test_gfa_expand_edge_to_max_starts_with_edge_and_prefers_lexical_tie() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["L", "R", "C", "A"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(1, 3);
-        graph.segments[2].kmer_count = 7;
-        graph.segments[3].kmer_count = 7;
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 7;
+        segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 7;
 
-        let path = graph.expand_edge_to_max(0, 1).unwrap();
+        let path = graph
+            .expand_edge_to_max(&segments[0], &segments[1])
+            .unwrap();
 
-        assert_eq!(path.segments, vec![0, 1, 3]);
+        assert_eq!(path.segments.len(), 3);
+        assert!(Arc::ptr_eq(&path.segments[0], &segments[0]));
+        assert!(Arc::ptr_eq(&path.segments[1], &segments[1]));
+        assert!(Arc::ptr_eq(&path.segments[2], &segments[3]));
         assert_eq!(path.sequence(&graph), "LRA");
         assert_eq!(path.length(), 3);
-        assert_eq!(path.current_position(), Some(GfaPosition::new(0, 0)));
+        assert_eq!(
+            path.current_position(),
+            Some(GfaPosition::new(Arc::clone(&segments[0]), 0))
+        );
     }
 
     #[test]
     fn test_gfa_expand_to_fork_right_keeps_paths_ending_at_left_forks() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["S", "A", "B", "F", "D"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 4);
-        graph.link_segments(4, 3);
-        graph.link_segments(2, 3);
-        graph.link_segments(1, 4);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[4]);
+        GfaGraph::link_segments(&segments[4], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        GfaGraph::link_segments(&segments[1], &segments[4]);
 
-        let mut paths = graph.expand_to_fork(0, true, 20);
+        let mut paths = graph.expand_to_fork(&segments[0], true, 20);
         paths.sort_by_key(|path| path.sequence(&graph));
 
         assert_eq!(paths.len(), 4);
@@ -9314,29 +11008,39 @@ mod tests {
             vec!["SAD", "SAF", "SBD", "SBF"]
         );
         for path in paths {
-            assert_eq!(path.current_position(), Some(GfaPosition::new(0, 0)));
+            assert_eq!(
+                path.current_position(),
+                Some(GfaPosition::new(Arc::clone(&segments[0]), 0))
+            );
             assert_eq!(path.left, 0);
             assert_eq!(path.right, 0);
             assert_eq!(path.length() as usize, path.sequence(&graph).len());
-            assert!(graph.segments[*path.segments.last().unwrap()].left_fork());
+            assert!(path
+                .segments
+                .back()
+                .expect("path end")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_fork());
         }
     }
 
     #[test]
     fn test_gfa_expand_to_fork_left_keeps_paths_starting_at_right_forks() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["F", "A", "B", "S", "D"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
-        graph.link_segments(0, 4);
-        graph.link_segments(4, 2);
-        graph.link_segments(4, 3);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        GfaGraph::link_segments(&segments[0], &segments[4]);
+        GfaGraph::link_segments(&segments[4], &segments[2]);
+        GfaGraph::link_segments(&segments[4], &segments[3]);
 
-        let mut paths = graph.expand_to_fork(3, false, 20);
+        let mut paths = graph.expand_to_fork(&segments[3], false, 20);
         paths.sort_by_key(|path| path.sequence(&graph));
 
         assert_eq!(paths.len(), 4);
@@ -9348,26 +11052,33 @@ mod tests {
             vec!["DBS", "DS", "FAS", "FBS"]
         );
         for path in paths {
-            assert_eq!(path.current_position(), Some(GfaPosition::new(3, 0)));
+            assert_eq!(
+                path.current_position(),
+                Some(GfaPosition::new(Arc::clone(&segments[3]), 0))
+            );
             assert_eq!(path.left, 0);
             assert_eq!(path.right, 0);
             assert_eq!(path.length() as usize, path.sequence(&graph).len());
-            assert!(graph.segments[path.segments[0]].right_fork());
+            assert!(path.segments[0]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_fork());
         }
     }
 
     #[test]
     fn test_gfa_expand_bounds_left_and_right_over_branching_paths() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["ABCDE", "FGH", "IJKL", "XY", "ZQ"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(3, 0);
-        graph.link_segments(4, 0);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[3], &segments[0]);
+        GfaGraph::link_segments(&segments[4], &segments[0]);
 
-        let mut paths = graph.expand(0, 2, 4, 5, usize::MAX, false);
+        let mut paths = graph.expand(&segments[0], 2, 4, 5, usize::MAX, false);
         paths.sort_by_key(|path| path.sequence(&graph));
 
         assert_eq!(
@@ -9379,180 +11090,346 @@ mod tests {
         );
         let first_path = paths
             .iter()
-            .find(|path| path.segments == vec![3, 0, 1])
+            .find(|path| {
+                path.segments.len() == 3
+                    && Arc::ptr_eq(&path.segments[0], &segments[3])
+                    && Arc::ptr_eq(&path.segments[1], &segments[0])
+                    && Arc::ptr_eq(&path.segments[2], &segments[1])
+            })
             .expect("left and right expanded path");
         assert_eq!(first_path.left, 0);
         assert_eq!(first_path.right, 2);
-        assert_eq!(first_path.current_position(), Some(GfaPosition::new(0, 2)));
+        assert_eq!(
+            first_path.current_position(),
+            Some(GfaPosition::new(Arc::clone(&segments[0]), 2))
+        );
     }
 
     #[test]
     fn test_gfa_expand_repeat_check_skips_full_cyclical_cycle() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "B", "C"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(1, 2);
-        graph.link_segments(2, 1);
-        for segment in &mut graph.segments {
-            segment.cyclical = true;
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        GfaGraph::link_segments(&segments[2], &segments[1]);
+        for segment in &segments {
+            segment.lock().expect("GFA segment mutex poisoned").cyclical = true;
         }
 
-        let without_check = graph.expand(0, 0, 0, 5, usize::MAX, false);
-        let with_check = graph.expand(0, 0, 0, 5, usize::MAX, true);
+        let without_check = graph.expand(&segments[0], 0, 0, 5, usize::MAX, false);
+        let with_check = graph.expand(&segments[0], 0, 0, 5, usize::MAX, true);
 
-        assert!(without_check
-            .iter()
-            .any(|path| path.segments == vec![0, 1, 2, 1, 2, 1]));
+        assert!(without_check.iter().any(|path| {
+            path.segments.len() == 6
+                && Arc::ptr_eq(&path.segments[0], &segments[0])
+                && Arc::ptr_eq(&path.segments[1], &segments[1])
+                && Arc::ptr_eq(&path.segments[2], &segments[2])
+                && Arc::ptr_eq(&path.segments[3], &segments[1])
+                && Arc::ptr_eq(&path.segments[4], &segments[2])
+                && Arc::ptr_eq(&path.segments[5], &segments[1])
+        }));
         assert_eq!(with_check.len(), 1);
-        assert_eq!(with_check[0].segments, vec![0, 1, 2]);
+        assert_eq!(with_check[0].segments.len(), 3);
+        assert!(Arc::ptr_eq(&with_check[0].segments[0], &segments[0]));
+        assert!(Arc::ptr_eq(&with_check[0].segments[1], &segments[1]));
+        assert!(Arc::ptr_eq(&with_check[0].segments[2], &segments[2]));
         assert_eq!(with_check[0].sequence(&graph), "ABC");
     }
 
     #[test]
     fn test_gfa_remove_redundant_paths_from_left_end_unlinks_duplicate_route() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["S", "A", "A", "T"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
 
         graph.remove_redundant_paths(20);
 
-        assert_eq!(graph.segments[3].left_connections.len(), 1);
-        assert_eq!(graph.segments[0].right_connections.len(), 1);
-        let survivor = graph.segments[3].left_connections[0];
-        assert!(survivor == 1 || survivor == 2);
-        let removed = if survivor == 1 { 2 } else { 1 };
-        assert_eq!(graph.segments[0].right_connections[0], survivor);
-        assert!(!graph.segments[0].right_connections.contains(&removed));
-        assert!(!graph.segments[removed].right_connections.contains(&3));
+        let start = segments[0].lock().expect("GFA segment mutex poisoned");
+        let end = segments[3].lock().expect("GFA segment mutex poisoned");
+        assert_eq!(end.left_connections.len(), 1);
+        assert_eq!(start.right_connections.len(), 1);
+        let survivor = end
+            .left_connections
+            .front()
+            .and_then(Weak::upgrade)
+            .expect("surviving redundant path branch");
+        assert!(Arc::ptr_eq(&survivor, &segments[1]) || Arc::ptr_eq(&survivor, &segments[2]));
+        assert!(start
+            .right_connections
+            .front()
+            .and_then(Weak::upgrade)
+            .is_some_and(|right| Arc::ptr_eq(&right, &survivor)));
+        drop(start);
+        drop(end);
+        let removed = if Arc::ptr_eq(&survivor, &segments[1]) {
+            &segments[2]
+        } else {
+            &segments[1]
+        };
+        assert!(!removed
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|right| Arc::ptr_eq(&right, &segments[3])));
     }
 
     #[test]
     fn test_gfa_remove_redundant_paths_from_right_end_unlinks_duplicate_route() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["F", "A", "A", "E"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
 
         graph.remove_redundant_paths(20);
 
-        assert_eq!(graph.segments[0].right_connections.len(), 1);
-        assert_eq!(graph.segments[3].left_connections.len(), 1);
-        let survivor = graph.segments[0].right_connections[0];
-        assert!(survivor == 1 || survivor == 2);
-        let removed = if survivor == 1 { 2 } else { 1 };
-        assert_eq!(graph.segments[3].left_connections[0], survivor);
-        assert!(!graph.segments[3].left_connections.contains(&removed));
-        assert!(!graph.segments[removed].left_connections.contains(&0));
+        let start = segments[0].lock().expect("GFA segment mutex poisoned");
+        let end = segments[3].lock().expect("GFA segment mutex poisoned");
+        assert_eq!(start.right_connections.len(), 1);
+        assert_eq!(end.left_connections.len(), 1);
+        let survivor = start
+            .right_connections
+            .front()
+            .and_then(Weak::upgrade)
+            .expect("surviving redundant path branch");
+        assert!(Arc::ptr_eq(&survivor, &segments[1]) || Arc::ptr_eq(&survivor, &segments[2]));
+        assert!(end
+            .left_connections
+            .front()
+            .and_then(Weak::upgrade)
+            .is_some_and(|left| Arc::ptr_eq(&left, &survivor)));
+        drop(start);
+        drop(end);
+        let removed = if Arc::ptr_eq(&survivor, &segments[1]) {
+            &segments[2]
+        } else {
+            &segments[1]
+        };
+        assert!(!removed
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|left| Arc::ptr_eq(&left, &segments[0])));
     }
 
     #[test]
     fn test_gfa_cut_to_chunks_splits_internal_right_fork() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("L".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("ABCD".chars().collect()));
-        graph.segments.push(GfaSegment::new("R".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
-        graph.segments[1].forks[1] = GFA_RIGHT_FORK;
+        let left = graph.push_segment_back(GfaSegment::new("L".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("ABCD".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("R".chars().collect()));
+        GfaGraph::link_segments(&left, &middle);
+        GfaGraph::link_segments(&middle, &right);
+        middle.lock().expect("GFA segment mutex poisoned").forks[1] = GFA_RIGHT_FORK;
 
         graph.cut_to_chunks();
 
-        assert_eq!(graph.segments[0].sequence_string(), "AB");
-        assert_eq!(graph.segments[2].sequence_string(), "CD");
-        assert_eq!(graph.segments[1].right_connections, vec![0]);
-        assert_eq!(graph.segments[0].left_connections, vec![1]);
-        assert_eq!(graph.segments[0].right_connections, vec![2]);
-        assert_eq!(graph.segments[2].left_connections, vec![0]);
-        assert_eq!(graph.segments[2].right_connections, vec![3]);
-        assert_eq!(graph.segments[3].left_connections, vec![2]);
-        assert_ne!(graph.segments[2].forks[0] & GFA_RIGHT_BRANCH, 0);
+        let prefix = graph
+            .segments
+            .iter()
+            .find(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+                    == "AB"
+            })
+            .cloned()
+            .expect("split prefix");
+        assert_eq!(
+            middle
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CD"
+        );
+        assert!(left
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &prefix)));
+        assert!(prefix
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &middle)));
+        assert!(middle
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &right)));
+        assert_ne!(
+            middle.lock().expect("GFA segment mutex poisoned").forks[0] & GFA_RIGHT_BRANCH,
+            0
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_cut_to_chunks_normalizes_missing_kmer_evidence_before_split() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("L".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("ABCD".chars().collect()));
-        graph.segments.push(GfaSegment::new("R".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
-        graph.segments[1].forks[1] = GFA_RIGHT_FORK;
-        graph.segments[1].left_kmers.clear();
-        graph.segments[1].right_kmers.clear();
+        let left = graph.push_segment_back(GfaSegment::new("L".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("ABCD".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("R".chars().collect()));
+        GfaGraph::link_segments(&left, &middle);
+        GfaGraph::link_segments(&middle, &right);
+        {
+            let mut middle = middle.lock().expect("GFA segment mutex poisoned");
+            middle.forks[1] = GFA_RIGHT_FORK;
+            middle.left_kmers.clear();
+            middle.right_kmers.clear();
+        }
 
         graph.cut_to_chunks();
 
-        assert_eq!(graph.segments[0].sequence_string(), "AB");
-        assert_eq!(graph.segments[2].sequence_string(), "CD");
-        assert_eq!(graph.segments[0].left_kmers.len(), 2);
-        assert_eq!(graph.segments[2].right_kmers.len(), 2);
+        let prefix = graph
+            .segments
+            .iter()
+            .find(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+                    == "AB"
+            })
+            .cloned()
+            .expect("split prefix");
+        assert_eq!(
+            middle
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CD"
+        );
+        assert_eq!(
+            prefix
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_kmers
+                .len(),
+            2
+        );
+        assert_eq!(
+            middle
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_kmers
+                .len(),
+            2
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_cut_to_chunks_splits_internal_left_fork() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("L".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("ABCD".chars().collect()));
-        graph.segments.push(GfaSegment::new("R".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
-        graph.segments[1].forks[2] = GFA_LEFT_FORK;
+        let left = graph.push_segment_back(GfaSegment::new("L".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("ABCD".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("R".chars().collect()));
+        GfaGraph::link_segments(&left, &middle);
+        GfaGraph::link_segments(&middle, &right);
+        middle.lock().expect("GFA segment mutex poisoned").forks[2] = GFA_LEFT_FORK;
 
         graph.cut_to_chunks();
 
-        assert_eq!(graph.segments[0].sequence_string(), "AB");
-        assert_eq!(graph.segments[2].sequence_string(), "CD");
-        assert_eq!(graph.segments[1].right_connections, vec![0]);
-        assert_eq!(graph.segments[0].left_connections, vec![1]);
-        assert_eq!(graph.segments[0].right_connections, vec![2]);
-        assert_eq!(graph.segments[2].left_connections, vec![0]);
-        assert_ne!(graph.segments[0].forks[1] & GFA_LEFT_BRANCH, 0);
-        assert_ne!(graph.segments[2].forks[0] & GFA_LEFT_FORK, 0);
+        let prefix = graph
+            .segments
+            .iter()
+            .find(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+                    == "AB"
+            })
+            .cloned()
+            .expect("split prefix");
+        assert_eq!(
+            middle
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CD"
+        );
+        assert!(left
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &prefix)));
+        assert!(prefix
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &middle)));
+        assert!(middle
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &right)));
+        assert_ne!(
+            prefix.lock().expect("GFA segment mutex poisoned").forks[1] & GFA_LEFT_BRANCH,
+            0
+        );
+        assert_ne!(
+            middle.lock().expect("GFA segment mutex poisoned").forks[0] & GFA_LEFT_FORK,
+            0
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_cut_to_chunks_propagates_terminal_branch_flags() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("AA".chars().collect()));
-        graph.segments.push(GfaSegment::new("CC".chars().collect()));
-        graph.segments.push(GfaSegment::new("GG".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
-        graph.segments[1].forks[0] = GFA_LEFT_FORK;
-        graph.segments[1].forks[1] = GFA_RIGHT_FORK;
+        let left = graph.push_segment_back(GfaSegment::new("AA".chars().collect()));
+        let middle = graph.push_segment_back(GfaSegment::new("CC".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("GG".chars().collect()));
+        GfaGraph::link_segments(&left, &middle);
+        GfaGraph::link_segments(&middle, &right);
+        {
+            let mut middle = middle.lock().expect("GFA segment mutex poisoned");
+            middle.forks[0] = GFA_LEFT_FORK;
+            middle.forks[1] = GFA_RIGHT_FORK;
+        }
 
         graph.cut_to_chunks();
 
-        assert_ne!(graph.segments[0].forks[1] & GFA_LEFT_BRANCH, 0);
-        assert_ne!(graph.segments[2].forks[0] & GFA_RIGHT_BRANCH, 0);
+        assert_ne!(
+            left.lock().expect("GFA segment mutex poisoned").forks[1] & GFA_LEFT_BRANCH,
+            0
+        );
+        assert_ne!(
+            right.lock().expect("GFA segment mutex poisoned").forks[0] & GFA_RIGHT_BRANCH,
+            0
+        );
         assert_eq!(graph.segments.len(), 3);
     }
 
@@ -9563,23 +11440,55 @@ mod tests {
             kmer_len: 3,
             ..GfaGraph::new()
         };
-        graph.segments.push(GfaSegment::new(vec!['A', 'C', 'G']));
-        graph.segments.push(GfaSegment::new(vec!['G', 'T']));
-        graph
-            .segments
-            .push(GfaSegment::new(vec!['T', 'T', 'T', 'T']));
-        graph.segments[0].right_connections = vec![1, 1];
-        graph.segments[1].left_connections = vec![0, 0];
+        let first = graph.push_segment_back(GfaSegment::new(vec!['A', 'C', 'G']));
+        let second = graph.push_segment_back(GfaSegment::new(vec!['G', 'T']));
+        let third = graph.push_segment_back(GfaSegment::new(vec!['T', 'T', 'T', 'T']));
+        first
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .extend([Arc::downgrade(&second), Arc::downgrade(&second)]);
+        second
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .extend([Arc::downgrade(&first), Arc::downgrade(&first)]);
 
         graph.merge_redundant_links();
-        assert_eq!(graph.segments[0].right_connections, vec![1]);
-        assert_eq!(graph.segments[1].left_connections, vec![0]);
-        assert_eq!(graph.segments[1].left_len, 3);
-        assert_eq!(graph.segments[0].right_len, 2);
+        assert_eq!(
+            first
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .len(),
+            2
+        );
+        assert_eq!(
+            second
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_connections
+                .len(),
+            2
+        );
+        assert_eq!(
+            second.lock().expect("GFA segment mutex poisoned").left_len,
+            3
+        );
+        assert_eq!(
+            first.lock().expect("GFA segment mutex poisoned").right_len,
+            2
+        );
 
         assert_eq!(graph.assign_group_number(), 2);
-        assert_eq!(graph.segments[0].group, graph.segments[1].group);
-        assert_ne!(graph.segments[0].group, graph.segments[2].group);
+        assert_eq!(
+            first.lock().expect("GFA segment mutex poisoned").group,
+            second.lock().expect("GFA segment mutex poisoned").group
+        );
+        assert_ne!(
+            first.lock().expect("GFA segment mutex poisoned").group,
+            third.lock().expect("GFA segment mutex poisoned").group
+        );
 
         let groups = graph.split_groups();
         assert_eq!(groups.len(), 2);
@@ -9595,20 +11504,14 @@ mod tests {
             k_signature: vec![11, 22],
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("AAA".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("CCC".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("AAT".chars().collect()));
-        graph.segments[0].group = 1;
-        graph.segments[1].group = 2;
-        graph.segments[2].group = 1;
-        graph.segments[0].right_connections = vec![2, 1];
-        graph.segments[2].left_connections = vec![0];
+        let first = graph.push_segment_back(GfaSegment::new("AAA".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("CCC".chars().collect()));
+        let third = graph.push_segment_back(GfaSegment::new("AAT".chars().collect()));
+        first.lock().expect("GFA segment mutex poisoned").group = 1;
+        second.lock().expect("GFA segment mutex poisoned").group = 2;
+        third.lock().expect("GFA segment mutex poisoned").group = 1;
+        GfaGraph::link_segments(&first, &third);
+        GfaGraph::link_segments(&first, &second);
         graph.size = graph.segments.len();
 
         let groups = graph.split_groups_into();
@@ -9617,16 +11520,91 @@ mod tests {
         assert_eq!(
             groups
                 .iter()
-                .map(|group| group.segments[0].sequence_string())
+                .map(|group| {
+                    group
+                        .segments
+                        .front()
+                        .expect("group segment")
+                        .lock()
+                        .expect("GFA segment mutex poisoned")
+                        .sequence_string()
+                })
                 .collect::<Vec<_>>(),
             vec!["CCC", "AAA"],
             "C++ SplitGroups emplace_fronts newly discovered groups"
         );
         assert_eq!(groups[1].segments.len(), 2);
-        assert_eq!(groups[1].segments[0].right_connections, vec![1]);
-        assert_eq!(groups[1].segments[1].left_connections, vec![0]);
-        assert_eq!(groups[1].target, "target1");
-        assert_eq!(groups[1].k_signature, vec![11, 22]);
+        let group_segments = groups[1].segments.iter().cloned().collect::<Vec<_>>();
+        assert!(group_segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &group_segments[1])));
+        assert!(group_segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &group_segments[0])));
+        assert!(groups.iter().all(|group| group.target == "target1"));
+        assert!(groups.iter().all(|group| group.kmer_len == 3));
+        assert!(groups.iter().all(|group| group.k_signature.is_empty()));
+        assert!(groups.iter().all(|group| group.score == 0));
+        assert!(groups.iter().all(|group| group.max_num == 0));
+    }
+
+    #[test]
+    fn test_gfa_graph_clone_recreates_segments_links_and_copy_refs() {
+        let mut graph = GfaGraph::new_with_target("target1".to_string(), 3);
+        let first = graph.push_segment_back(GfaSegment::new("AAA".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("CCC".chars().collect()));
+        let copy = graph.push_segment_back(GfaSegment::new("CCC".chars().collect()));
+        GfaGraph::link_segments(&first, &second);
+        copy.lock().expect("GFA segment mutex poisoned").copy_of = Some(Arc::downgrade(&second));
+
+        let cloned = graph.clone();
+        let cloned_segments = cloned.segments.iter().cloned().collect::<Vec<_>>();
+
+        assert_eq!(cloned_segments.len(), 3);
+        assert_eq!(cloned.size, graph.size);
+        assert_eq!(cloned.max_num, graph.max_num + graph.segments.len() as i32);
+        for (original, cloned) in graph.segments.iter().zip(cloned_segments.iter()) {
+            assert!(!Arc::ptr_eq(original, cloned));
+        }
+
+        let cloned_first_right = cloned_segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        assert_eq!(cloned_first_right.len(), 1);
+        assert!(Arc::ptr_eq(&cloned_first_right[0], &cloned_segments[1]));
+
+        let cloned_copy_of = cloned_segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("copy_of should be remapped");
+        assert!(Arc::ptr_eq(&cloned_copy_of, &cloned_segments[1]));
+
+        graph.remove_segment(&second);
+        assert_eq!(graph.segments.len(), 2);
+        assert_eq!(cloned.segments.len(), 3);
+        assert_eq!(
+            cloned_segments[0]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -9635,10 +11613,8 @@ mod tests {
             kmer_len: 3,
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("ACGT".chars().collect()));
-        graph.segments.push(GfaSegment::new("AA".chars().collect()));
+        graph.push_segment_back(GfaSegment::new("ACGT".chars().collect()));
+        graph.push_segment_back(GfaSegment::new("AA".chars().collect()));
         graph.assign_group_number();
         graph.calculate_chain_length();
 
@@ -9653,113 +11629,203 @@ mod tests {
     #[test]
     fn test_gfa_remove_short_chains_marks_and_detaches() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("AA".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("CCCC".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
+        let left = graph.push_segment_back(GfaSegment::new("AA".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("CCCC".chars().collect()));
+        GfaGraph::link_segments(&left, &right);
 
         assert_eq!(graph.remove_short_chains(3, true), 4);
 
-        assert!(graph.segments[0].marked_for_erase);
-        assert!(graph.segments[0].right_connections.is_empty());
-        assert!(graph.segments[1].left_connections.is_empty());
-        assert!(!graph.segments[1].marked_for_erase);
+        assert!(
+            left.lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        assert!(left
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .is_empty());
+        assert!(right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
+        assert!(
+            !right
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
     }
 
     #[test]
     fn test_gfa_remove_short_chains_removes_and_remaps() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("AA".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("CCCC".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
+        let left = graph.push_segment_back(GfaSegment::new("AA".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("CCCC".chars().collect()));
+        GfaGraph::link_segments(&left, &right);
 
         assert_eq!(graph.remove_short_chains(3, false), 4);
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "CCCC");
-        assert!(graph.segments[0].left_connections.is_empty());
+        assert!(Arc::ptr_eq(
+            graph.segments.front().expect("remaining segment"),
+            &right
+        ));
+        assert_eq!(
+            right
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CCCC"
+        );
+        assert!(right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
     }
 
     #[test]
     fn test_gfa_check_connections_requires_single_reciprocal_links() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("A".chars().collect()));
-        graph.segments.push(GfaSegment::new("C".chars().collect()));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
+        let left = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        GfaGraph::link_segments(&left, &right);
         assert!(graph.check_connections());
 
-        graph.segments[1].left_connections.push(0);
+        right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .push_back(Arc::downgrade(&left));
         assert!(!graph.check_connections());
 
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[0].right_connections = vec![2];
+        right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .pop_back();
+        left.lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .push_back(Weak::new());
         assert!(!graph.check_connections());
     }
 
     #[test]
-    fn test_gfa_remove_segment_detaches_and_remaps_links_and_copy() {
+    fn test_gfa_remove_segment_detaches_links_and_preserves_copy_refs() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "C", "G"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
-        graph.segments[2].copy_of = Some(1);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
 
-        let removed = graph.remove_segment(0).unwrap();
+        graph.remove_segment(&segments[0]);
 
-        assert_eq!(removed.sequence_string(), "A");
         assert_eq!(graph.segments.len(), 2);
-        assert!(graph.segments[0].left_connections.is_empty());
-        assert_eq!(graph.segments[0].right_connections, vec![1]);
-        assert_eq!(graph.segments[1].left_connections, vec![0]);
-        assert_eq!(graph.segments[1].copy_of, Some(0));
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[1])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
     }
 
     #[test]
     fn test_gfa_push_segment_back_assigns_increasing_numbers() {
         let mut graph = GfaGraph::new();
-        let first_idx = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
-        let second_idx = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        let first = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
 
-        assert_eq!(first_idx, 0);
-        assert_eq!(second_idx, 1);
+        assert!(Arc::ptr_eq(
+            graph.segments.front().expect("first segment"),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            graph.segments.back().expect("second segment"),
+            &second
+        ));
         assert_eq!(graph.max_num, 2);
-        assert_eq!(graph.segments[0].num, 1);
-        assert_eq!(graph.segments[1].num, 2);
+        assert_eq!(graph.size, 2);
+        assert_eq!(first.lock().expect("GFA segment mutex poisoned").num, 1);
+        assert_eq!(second.lock().expect("GFA segment mutex poisoned").num, 2);
     }
 
     #[test]
-    fn test_gfa_push_segment_front_remaps_existing_indices() {
+    fn test_gfa_push_segment_front_preserves_existing_ref_links() {
         let mut graph = GfaGraph::new();
-        for base in ["A", "C"] {
-            graph.push_segment_back(GfaSegment::new(base.chars().collect()));
-        }
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].copy_of = Some(0);
+        let first = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        GfaGraph::link_segments(&first, &second);
+        second.lock().expect("GFA segment mutex poisoned").copy_of = Some(Arc::downgrade(&first));
 
         let mut inserted = GfaSegment::new("T".chars().collect());
-        inserted.right_connections = vec![0];
-        inserted.copy_of = Some(1);
-        let inserted_idx = graph.push_segment_front(inserted);
+        inserted.right_connections.push_back(Arc::downgrade(&first));
+        inserted.copy_of = Some(Arc::downgrade(&second));
+        let inserted = graph.push_segment_front(inserted);
 
-        assert_eq!(inserted_idx, 0);
+        assert!(Arc::ptr_eq(
+            graph.segments.front().expect("inserted segment"),
+            &inserted
+        ));
         assert_eq!(graph.max_num, 3);
-        assert_eq!(graph.segments[0].num, 3);
-        assert_eq!(graph.segments[0].right_connections, vec![1]);
-        assert_eq!(graph.segments[0].copy_of, Some(2));
-        assert_eq!(graph.segments[1].right_connections, vec![2]);
-        assert_eq!(graph.segments[2].left_connections, vec![1]);
-        assert_eq!(graph.segments[2].copy_of, Some(1));
+        assert_eq!(graph.size, 3);
+        assert_eq!(inserted.lock().expect("GFA segment mutex poisoned").num, 3);
+        assert!(inserted
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &first)));
+        assert!(inserted
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &second)));
+        assert!(first
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &second)));
+        assert!(second
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &first)));
     }
 
     #[test]
@@ -9768,14 +11834,15 @@ mod tests {
         let mut graph = GfaGraph::new_with_target("target1".to_string(), 3);
         let mut segment = GfaSegment::new("AAA".chars().collect());
         segment.right_kmers[2].push(GfaKmerEvidence::from("AAA"));
-        graph.push_segment_back(segment);
+        let segment = graph.push_segment_back(segment);
 
         graph.extend_to_first_fork(&kmers, 0.05, 1, false);
 
-        assert_eq!(graph.segments[0].sequence_string(), "AAATC");
-        assert_eq!(graph.segments[0].right_kmers[3], vec!["AAT"]);
-        assert_eq!(graph.segments[0].right_kmers[4], vec!["ATC"]);
-        assert!(graph.segments[0].right_connections.is_empty());
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "AAATC");
+        assert_eq!(segment.right_kmers[3], vec!["AAT"]);
+        assert_eq!(segment.right_kmers[4], vec!["ATC"]);
+        assert!(segment.right_connections.is_empty());
     }
 
     #[test]
@@ -9788,17 +11855,18 @@ mod tests {
         let mut graph = GfaGraph::new_with_target("target1".to_string(), kmer_len);
         let mut segment = GfaSegment::new(start.chars().collect());
         segment.right_kmers[kmer_len - 1].push(GfaKmerEvidence::from(start.clone()));
-        graph.push_segment_back(segment);
+        let segment = graph.push_segment_back(segment);
 
         graph.extend_to_first_fork(&kmers, 0.05, 1, false);
 
-        assert_eq!(graph.segments[0].sequence_string(), format!("{}CG", start));
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), format!("{}CG", start));
         assert_eq!(
-            graph.segments[0].right_kmers[kmer_len],
+            segment.right_kmers[kmer_len],
             vec![GfaKmerEvidence::from(next)]
         );
         assert_eq!(
-            graph.segments[0].right_kmers[kmer_len + 1],
+            segment.right_kmers[kmer_len + 1],
             vec![GfaKmerEvidence::from(final_kmer)]
         );
     }
@@ -9811,17 +11879,25 @@ mod tests {
         left.right_kmers[1].push(GfaKmerEvidence::from("AAA"));
         let mut terminal = GfaSegment::new("A".chars().collect());
         terminal.right_kmers[0].push(GfaKmerEvidence::from("AAA"));
-        graph.push_segment_back(left);
-        graph.push_segment_back(terminal);
-        graph.link_segments(0, 1);
+        let left = graph.push_segment_back(left);
+        let terminal = graph.push_segment_back(terminal);
+        GfaGraph::link_segments(&left, &terminal);
 
         graph.extend_to_first_fork(&kmers, 0.05, 1, false);
 
-        assert_eq!(graph.segments[0].sequence_string(), "AA");
-        assert_eq!(graph.segments[1].sequence_string(), "ATC");
-        assert_eq!(graph.segments[1].right_kmers[1], vec!["AAT"]);
-        assert_eq!(graph.segments[1].right_kmers[2], vec!["ATC"]);
-        assert!(graph.segments[1].right_connections.is_empty());
+        assert_eq!(
+            left.lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "AA"
+        );
+        {
+            let terminal = terminal.lock().expect("GFA segment mutex poisoned");
+            assert_eq!(terminal.sequence_string(), "ATC");
+            assert_eq!(terminal.right_kmers[1], vec!["AAT"]);
+            assert_eq!(terminal.right_kmers[2], vec!["ATC"]);
+            assert!(terminal.right_connections.is_empty());
+        }
         assert!(graph.check_connections());
     }
 
@@ -9833,300 +11909,589 @@ mod tests {
         first.right_kmers[2].push(GfaKmerEvidence::from("AAA"));
         let mut second = GfaSegment::new("AAA".chars().collect());
         second.right_kmers[2].push(GfaKmerEvidence::from("AAA"));
-        graph.push_segment_back(first);
-        graph.push_segment_back(second);
+        let first = graph.push_segment_back(first);
+        let second = graph.push_segment_back(second);
 
         graph.extend_to_first_fork(&kmers, 0.05, 1, false);
 
-        assert_eq!(graph.segments[0].sequence_string(), "AAAT");
-        assert_eq!(graph.segments[1].sequence_string(), "AAAT");
-        assert_eq!(graph.segments[2].sequence_string(), "C");
-        assert!(graph.segments[0].right_connections.contains(&2));
-        assert!(graph.segments[1].right_connections.contains(&2));
-        assert!(graph.segments[2].left_connections.contains(&0));
-        assert!(graph.segments[2].left_connections.contains(&1));
+        let suffix = graph
+            .segments
+            .iter()
+            .find(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+                    == "C"
+            })
+            .cloned()
+            .expect("shared extension suffix");
+        assert_eq!(
+            first
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "AAAT"
+        );
+        assert_eq!(
+            second
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "AAAT"
+        );
+        for segment in [&first, &second] {
+            assert!(segment
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|right| Arc::ptr_eq(&right, &suffix)));
+        }
+        {
+            let suffix = suffix.lock().expect("GFA segment mutex poisoned");
+            assert!(suffix
+                .left_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|left| Arc::ptr_eq(&left, &first)));
+            assert!(suffix
+                .left_connections
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|left| Arc::ptr_eq(&left, &second)));
+        }
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_merge_redundant_duplicates_right_fork() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "C", "G", "T"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.segments[0].right_connections = vec![1, 2];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[2].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![3];
-        graph.segments[2].right_connections = vec![3];
-        graph.segments[3].left_connections = vec![1, 2];
-        graph.segments[2].copy_of = Some(1);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
 
         graph.merge_redundant_duplicates();
 
-        assert!(graph.segments[2].marked_for_erase);
-        assert_eq!(graph.segments[0].right_connections, vec![1]);
-        assert_eq!(graph.segments[1].right_connections, vec![3]);
-        assert!(graph.segments[2].left_connections.is_empty());
-        assert!(graph.segments[2].right_connections.is_empty());
-        assert_eq!(graph.segments[3].left_connections, vec![1]);
+        assert!(
+            segments[1]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .all(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .all(|segment| Arc::ptr_eq(&segment, &segments[3])));
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .is_empty());
+        assert!(segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .all(|segment| Arc::ptr_eq(&segment, &segments[2])));
     }
 
     #[test]
     fn test_gfa_merge_redundant_duplicates_left_fork() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "C", "G", "T", "A"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[4].right_connections = vec![2];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[2].left_connections = vec![4];
-        graph.segments[1].right_connections = vec![3];
-        graph.segments[2].right_connections = vec![3];
-        graph.segments[3].left_connections = vec![1, 2];
-        graph.segments[2].copy_of = Some(1);
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[4], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
 
         graph.merge_redundant_duplicates();
 
-        assert!(graph.segments[2].marked_for_erase);
-        assert_eq!(graph.segments[0].right_connections, vec![1]);
-        assert_eq!(graph.segments[1].left_connections, vec![4, 0]);
-        assert!(graph.segments[2].left_connections.is_empty());
-        assert!(graph.segments[2].right_connections.is_empty());
-        assert_eq!(graph.segments[3].left_connections, vec![1]);
-        assert_eq!(graph.segments[4].right_connections, vec![1]);
+        assert!(
+            segments[1]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[4])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .is_empty());
+        assert!(segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .all(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[4]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .all(|segment| Arc::ptr_eq(&segment, &segments[2])));
     }
 
     #[test]
     fn test_gfa_merge_redundant_duplicates_keeps_mixed_check_status() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "C", "G"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.segments[0].right_connections = vec![1, 2];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[2].left_connections = vec![0];
-        graph.segments[2].copy_of = Some(1);
-        graph.segments[2].right_check = true;
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_check = true;
 
         graph.merge_redundant_duplicates();
 
-        assert!(!graph.segments[2].marked_for_erase);
-        assert_eq!(graph.segments[0].right_connections, vec![1, 2]);
+        assert!(
+            !segments[2]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .marked_for_erase
+        );
+        let rights = segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect::<Vec<_>>();
+        assert_eq!(rights.len(), 2);
+        assert!(rights
+            .iter()
+            .any(|segment| Arc::ptr_eq(segment, &segments[1])));
+        assert!(rights
+            .iter()
+            .any(|segment| Arc::ptr_eq(segment, &segments[2])));
     }
 
     #[test]
-    fn test_gfa_remove_segments_remaps_copy_of() {
+    fn test_gfa_remove_segments_by_key_preserves_copy_refs() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for base in ["A", "C", "G"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(base.chars().collect())));
         }
-        graph.segments[2].copy_of = Some(1);
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of = Some(Arc::downgrade(&segments[1]));
 
-        graph.remove_segments(&BTreeSet::from([0]));
-        assert_eq!(graph.segments[1].copy_of, Some(0));
+        graph.remove_segments_by_key(&BTreeSet::from([Arc::as_ptr(&segments[0]) as usize]));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
 
-        graph.remove_segments(&BTreeSet::from([0]));
-        assert_eq!(graph.segments[0].copy_of, None);
+        graph.remove_segments_by_key(&BTreeSet::from([Arc::as_ptr(&segments[1]) as usize]));
+        assert!(!graph
+            .segments
+            .iter()
+            .any(|segment| Arc::ptr_eq(segment, &segments[1])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .copy_of
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|copy_of| Arc::ptr_eq(&copy_of, &segments[1])));
     }
 
     #[test]
     fn test_gfa_remove_segments_moves_survivor_evidence_rows() {
         let mut graph = GfaGraph::new();
+        let mut segments = Vec::new();
         for seq in ["AA", "CC", "GG"] {
-            graph.segments.push(GfaSegment::new(seq.chars().collect()));
+            segments.push(graph.push_segment_back(GfaSegment::new(seq.chars().collect())));
         }
-        graph.segments[0].left_kmers[0].push(GfaKmerEvidence::from("AAA"));
-        graph.segments[2].right_kmers[1].push(GfaKmerEvidence::from("GGG"));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[1].right_connections = vec![2];
-        graph.segments[2].left_connections = vec![1];
+        segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_kmers[0]
+            .push(GfaKmerEvidence::from("AAA"));
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[1]
+            .push(GfaKmerEvidence::from("GGG"));
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
 
-        graph.remove_segments(&BTreeSet::from([1]));
+        graph.remove_segments_by_key(&BTreeSet::from([Arc::as_ptr(&segments[1]) as usize]));
 
         assert_eq!(graph.segments.len(), 2);
-        assert_eq!(graph.segments[0].left_kmers[0], vec!["AAA"]);
-        assert_eq!(graph.segments[1].right_kmers[1], vec!["GGG"]);
-        assert!(graph.segments[0].right_connections.is_empty());
-        assert!(graph.segments[1].left_connections.is_empty());
+        assert_eq!(
+            segments[0]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .left_kmers[0],
+            vec!["AAA"]
+        );
+        assert_eq!(
+            segments[2]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_kmers[1],
+            vec!["GGG"]
+        );
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .is_empty());
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .is_empty());
     }
 
     #[test]
     fn test_gfa_merge_simple_links() {
         let mut graph = GfaGraph::new();
-        graph
-            .segments
-            .push(GfaSegment::new("ATG".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("GCT".chars().collect()));
-        graph.segments[0].left_kmers[0].push(GfaKmerEvidence::from("ATG"));
-        graph.segments[1].right_kmers[2].push(GfaKmerEvidence::from("GCT"));
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
+        let left = graph.push_segment_back(GfaSegment::new("ATG".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("GCT".chars().collect()));
+        left.lock().expect("GFA segment mutex poisoned").left_kmers[0]
+            .push(GfaKmerEvidence::from("ATG"));
+        right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[2]
+            .push(GfaKmerEvidence::from("GCT"));
+        GfaGraph::link_segments(&left, &right);
 
         graph.merge_simple_links();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "ATGGCT");
-        assert_eq!(graph.segments[0].left_kmers[0], vec!["ATG"]);
-        assert_eq!(graph.segments[0].right_kmers[5], vec!["GCT"]);
+        let segment = graph.segments.front().expect("merged segment");
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "ATGGCT");
+        assert_eq!(segment.left_kmers[0], vec!["ATG"]);
+        assert_eq!(segment.right_kmers[5], vec!["GCT"]);
     }
 
     #[test]
     fn test_gfa_merge_simple_links_left_branch_moves_evidence_rows() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("TT".chars().collect()));
-        graph.segments.push(GfaSegment::new("GG".chars().collect()));
-        graph.segments[0].left_connections = vec![1];
-        graph.segments[1].right_connections = vec![0];
-        graph.segments[1].left_kmers[0].push(GfaKmerEvidence::from("GGG"));
-        graph.segments[0].right_kmers[1].push(GfaKmerEvidence::from("TTT"));
+        let right = graph.push_segment_back(GfaSegment::new("TT".chars().collect()));
+        let left = graph.push_segment_back(GfaSegment::new("GG".chars().collect()));
+        GfaGraph::link_segments(&left, &right);
+        left.lock().expect("GFA segment mutex poisoned").left_kmers[0]
+            .push(GfaKmerEvidence::from("GGG"));
+        right
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[1]
+            .push(GfaKmerEvidence::from("TTT"));
 
         graph.merge_simple_links();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "GGTT");
-        assert_eq!(graph.segments[0].left_kmers[0], vec!["GGG"]);
-        assert_eq!(graph.segments[0].right_kmers[3], vec!["TTT"]);
+        let segment = graph.segments.front().expect("merged segment");
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "GGTT");
+        assert_eq!(segment.left_kmers[0], vec!["GGG"]);
+        assert_eq!(segment.right_kmers[3], vec!["TTT"]);
     }
 
     #[test]
     fn test_gfa_merge_forks_removes_redundant_left_suffix_and_collapses() {
         let mut graph = GfaGraph::new();
-        for seq in ["TA", "A", "S"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 2);
+        let segments: Vec<_> = ["TA", "A", "S"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
 
         graph.merge_forks();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "TAS");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("merged segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "TAS"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_merge_forks_removes_redundant_right_prefix_and_collapses() {
         let mut graph = GfaGraph::new();
-        for seq in ["S", "A", "AT"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
+        let segments: Vec<_> = ["S", "A", "AT"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
 
         graph.merge_forks();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "SAT");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("merged segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "SAT"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_merge_forks_splits_shared_right_prefix() {
         let mut graph = GfaGraph::new();
-        for seq in ["S", "ABC", "ABD", "X"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        let segments: Vec<_> = ["S", "ABC", "ABD", "X"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
 
         graph.merge_forks();
         let mut seqs: Vec<String> = graph
             .segments
             .iter()
-            .map(|segment| segment.sequence_string())
+            .map(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+            })
             .collect();
         seqs.sort();
 
         assert_eq!(seqs, vec!["C", "D", "SAB", "X"]);
         assert!(graph.check_connections());
-        let shared_idx = graph
+        let shared = graph
             .segments
             .iter()
-            .position(|segment| segment.sequence_string() == "SAB")
+            .find(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+                    == "SAB"
+            })
             .unwrap();
-        assert_eq!(graph.segments[shared_idx].right_connections.len(), 2);
+        assert_eq!(
+            shared
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .len(),
+            2
+        );
     }
 
     #[test]
     fn test_gfa_snps_to_ambig_merges_right_branch_snp() {
         let mut graph = GfaGraph::new();
-        for seq in ["S", "AC", "TC"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.segments[1].kmer_count = 3;
-        graph.segments[2].kmer_count = 7;
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
+        let segments: Vec<_> = ["S", "AC", "TC"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 3;
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 7;
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
 
         graph.snps_to_ambig();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "SWC");
-        assert_eq!(graph.segments[0].kmer_count, 7);
+        {
+            let segment = graph.segments.front().expect("merged segment");
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
+            assert_eq!(segment.sequence_string(), "SWC");
+            assert_eq!(segment.kmer_count, 7);
+        }
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_snps_to_ambig_merges_left_branch_snp() {
         let mut graph = GfaGraph::new();
-        for seq in ["CA", "CG", "S"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 2);
+        let segments: Vec<_> = ["CA", "CG", "S"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
 
         graph.snps_to_ambig();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "CRS");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("merged segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CRS"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_snps_to_ambig_collapses_single_base_snp_bubble() {
         let mut graph = GfaGraph::new();
-        for seq in ["S", "A", "C", "E"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.segments[1].kmer_count = 2;
-        graph.segments[2].kmer_count = 5;
-        graph.segments[3].kmer_count = 11;
-        graph.segments[1].left_kmers[0].push(GfaKmerEvidence::from("AAA"));
-        graph.segments[2].left_kmers[0].push(GfaKmerEvidence::from("CCC"));
-        graph.segments[1].right_kmers[0].push(GfaKmerEvidence::from("AAG"));
-        graph.segments[2].right_kmers[0].push(GfaKmerEvidence::from("CCG"));
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        let segments: Vec<_> = ["S", "A", "C", "E"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 2;
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 5;
+        segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .kmer_count = 11;
+        segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_kmers[0]
+            .push(GfaKmerEvidence::from("AAA"));
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_kmers[0]
+            .push(GfaKmerEvidence::from("CCC"));
+        segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[0]
+            .push(GfaKmerEvidence::from("AAG"));
+        segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmers[0]
+            .push(GfaKmerEvidence::from("CCG"));
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
 
         graph.snps_to_ambig();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "SME");
-        assert_eq!(graph.segments[0].kmer_count, 16);
-        assert_eq!(graph.segments[0].left_kmers[1], vec!["AAA", "CCC"]);
-        assert_eq!(graph.segments[0].right_kmers[1], vec!["AAG", "CCG"]);
+        {
+            let segment = graph.segments.front().expect("merged segment");
+            let segment = segment.lock().expect("GFA segment mutex poisoned");
+            assert_eq!(segment.sequence_string(), "SME");
+            assert_eq!(segment.kmer_count, 16);
+            assert_eq!(segment.left_kmers[1], vec!["AAA", "CCC"]);
+            assert_eq!(segment.right_kmers[1], vec!["AAG", "CCG"]);
+        }
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_remove_singl_read_snps_removes_low_coverage_local_blob() {
         let mut graph = GfaGraph::new();
-        for seq in ["AT", "C", "G", "TA"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        let segments: Vec<_> = ["AT", "C", "G", "TA"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
         let dbg = FakeDbGraph::new(
             3,
             [
@@ -10143,21 +12508,31 @@ mod tests {
 
         assert_eq!(removed, 1);
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "ATGTA");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("merged segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "ATGTA"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_remove_singl_read_snps_keeps_blob_with_outside_inlet() {
         let mut graph = GfaGraph::new();
-        for seq in ["AT", "C", "G", "TA", "X"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
-        graph.link_segments(4, 1);
+        let segments: Vec<_> = ["AT", "C", "G", "TA", "X"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        GfaGraph::link_segments(&segments[4], &segments[1]);
         let dbg = FakeDbGraph::new(
             3,
             [
@@ -10180,11 +12555,12 @@ mod tests {
     #[test]
     fn test_gfa_remove_hair_removes_low_count_right_branch() {
         let mut graph = GfaGraph::new_with_target("target".to_string(), 5);
-        for seq in ["AAA", "C", "TTT"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
+        let segments: Vec<_> = ["AAA", "C", "TTT"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
         let dbg = FakeDbGraph::new(
             3,
             [
@@ -10202,7 +12578,12 @@ mod tests {
         let seqs: Vec<String> = graph
             .segments
             .iter()
-            .map(|segment| segment.sequence_string())
+            .map(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+            })
             .collect();
         assert_eq!(seqs, vec!["AAA", "TTT"]);
         assert!(graph.check_connections());
@@ -10211,27 +12592,38 @@ mod tests {
     #[test]
     fn test_gfa_remove_hair_removes_short_right_branch_without_secondary_support() {
         let mut graph = GfaGraph::new_with_target("target".to_string(), 5);
-        for seq in ["GGG", "CAAA"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
+        let segments: Vec<_> = ["GGG", "CAAA"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
         let dbg = FakeDbGraph::new(3, [("GGC", 5), ("GCA", 5), ("CAA", 5), ("AAA", 5)]);
 
         let removed = graph.remove_hair_with_successors(&dbg, 0.01, |_kmer, _left| Vec::new());
 
         assert!(removed);
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "GGG");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("remaining segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "GGG"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_remove_hair_keeps_short_right_branch_with_secondary_support() {
         let mut graph = GfaGraph::new_with_target("target".to_string(), 5);
-        for seq in ["GGG", "CAAA"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
+        let segments: Vec<_> = ["GGG", "CAAA"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
         let dbg = FakeDbGraph::new(3, [("GGC", 5), ("GCA", 5), ("CAA", 5), ("AAA", 5)]);
 
         let removed = graph.remove_hair_with_successors(&dbg, 0.01, |kmer, left_side| {
@@ -10250,22 +12642,25 @@ mod tests {
     #[test]
     fn test_gfa_generate_kmers_records_internal_and_boundary_evidence() {
         let mut graph = GfaGraph::new_with_target("target".to_string(), 3);
-        for seq in ["AA", "CGT"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
+        let segments: Vec<_> = ["AA", "CGT"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
         let dbg = FakeDbGraph::new(3, [("AAC", 2), ("ACG", 3), ("CGT", 5)]);
 
         graph.generate_kmers(&dbg);
 
-        assert_eq!(graph.segments[0].left_kmers[0], vec!["AAC"]);
-        assert_eq!(graph.segments[0].left_kmers[1], vec!["ACG"]);
-        assert_eq!(graph.segments[1].right_kmers[0], vec!["AAC"]);
-        assert_eq!(graph.segments[1].right_kmers[1], vec!["ACG"]);
-        assert_eq!(graph.segments[1].left_kmers[0], vec!["CGT"]);
-        assert_eq!(graph.segments[1].right_kmers[2], vec!["CGT"]);
-        assert_eq!(graph.segments[0].kmer_count, 5);
-        assert_eq!(graph.segments[1].kmer_count, 13);
+        let left = segments[0].lock().expect("GFA segment mutex poisoned");
+        let right = segments[1].lock().expect("GFA segment mutex poisoned");
+        assert_eq!(left.left_kmers[0], vec!["AAC"]);
+        assert_eq!(left.left_kmers[1], vec!["ACG"]);
+        assert_eq!(right.right_kmers[0], vec!["AAC"]);
+        assert_eq!(right.right_kmers[1], vec!["ACG"]);
+        assert_eq!(right.left_kmers[0], vec!["CGT"]);
+        assert_eq!(right.right_kmers[2], vec!["CGT"]);
+        assert_eq!(left.kmer_count, 5);
+        assert_eq!(right.kmer_count, 13);
         assert_eq!(graph.k_signature.len(), 3);
         assert_eq!(graph.size, 2);
         assert_eq!(graph.max_num, 2);
@@ -10274,99 +12669,118 @@ mod tests {
     #[test]
     fn test_gfa_generate_kmers_and_scores_propagates_side_coverage() {
         let mut graph = GfaGraph::new_with_target("target".to_string(), 3);
-        for seq in ["AA", "CGT"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
+        let segments: Vec<_> = ["AA", "CGT"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
         let dbg = FakeDbGraph::new(3, [("AAC", 2), ("ACG", 3), ("CGT", 5)]);
 
         graph.generate_kmers_and_scores(&dbg);
 
-        assert_eq!(graph.segments[0].left_kmer_count, 0);
-        assert_eq!(graph.segments[0].right_kmer_count, 13);
-        assert_eq!(graph.segments[1].left_kmer_count, 5);
-        assert_eq!(graph.segments[1].right_kmer_count, 0);
-        assert_eq!(graph.segments[0].right_len, 3);
-        assert_eq!(graph.segments[1].left_len, 2);
+        let left = segments[0].lock().expect("GFA segment mutex poisoned");
+        let right = segments[1].lock().expect("GFA segment mutex poisoned");
+        assert_eq!(left.left_kmer_count, 0);
+        assert_eq!(left.right_kmer_count, 13);
+        assert_eq!(right.left_kmer_count, 5);
+        assert_eq!(right.right_kmer_count, 0);
+        assert_eq!(left.right_len, 3);
+        assert_eq!(right.left_len, 2);
     }
 
     #[test]
     fn test_gfa_remove_homopolymer_indels_removes_low_right_insertion() {
         let mut graph = GfaGraph::new();
-        for seq in ["T", "A", "AAAC"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 2);
+        let segments: Vec<_> = ["T", "A", "AAAC"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
         let dbg = FakeDbGraph::new(5, [("TAAAC", 10), ("TAAAA", 1)]);
 
         let removed = graph.remove_homopolymer_indels(&dbg, 0.5, 2);
 
         assert_eq!(removed, 1);
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "TAAAC");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("merged segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "TAAAC"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_remove_homopolymer_indels_removes_low_left_insertion() {
         let mut graph = GfaGraph::new();
-        for seq in ["CAAA", "A", "T"] {
-            graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
-        }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 2);
+        let segments: Vec<_> = ["CAAA", "A", "T"]
+            .into_iter()
+            .map(|seq| graph.push_segment_back(GfaSegment::new(seq.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
         let dbg = FakeDbGraph::new(5, [("CAAAT", 10), ("AAAAT", 1)]);
 
         let removed = graph.remove_homopolymer_indels(&dbg, 0.5, 2);
 
         assert_eq!(removed, 1);
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "CAAAT");
+        assert_eq!(
+            graph
+                .segments
+                .front()
+                .expect("merged segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CAAAT"
+        );
         assert!(graph.check_connections());
     }
 
     #[test]
     fn test_gfa_clip_to_codons_clips_terminal_segments() {
         let mut graph = GfaGraph::new();
-        graph
-            .segments
-            .push(GfaSegment::new("AATGGCTT".chars().collect()));
-        graph.segments[0].frame = 2;
+        let segment = graph.push_segment_back(GfaSegment::new("AATGGCTT".chars().collect()));
+        segment.lock().expect("GFA segment mutex poisoned").frame = 2;
 
         graph.clip_to_codons().unwrap();
 
-        assert_eq!(graph.segments[0].sequence_string(), "ATGGCT");
-        assert_eq!(graph.segments[0].frame, 0);
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "ATGGCT");
+        assert_eq!(segment.frame, 0);
     }
 
     #[test]
     fn test_gfa_clip_to_codons_removes_short_terminal_segments() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("AA".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("ATG".chars().collect()));
-        graph.segments[0].frame = 1;
-        graph.segments[1].frame = 0;
-        graph.segments[0].right_connections = vec![1];
-        graph.segments[1].left_connections = vec![0];
+        let left = graph.push_segment_back(GfaSegment::new("AA".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("ATG".chars().collect()));
+        left.lock().expect("GFA segment mutex poisoned").frame = 1;
+        right.lock().expect("GFA segment mutex poisoned").frame = 0;
+        GfaGraph::link_segments(&left, &right);
 
         graph.clip_to_codons().unwrap();
 
         assert_eq!(graph.segments.len(), 1);
-        assert_eq!(graph.segments[0].sequence_string(), "ATG");
-        assert!(graph.segments[0].left_connections.is_empty());
+        let segment = graph.segments.front().expect("remaining segment");
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "ATG");
+        assert!(segment.left_connections.is_empty());
     }
 
     #[test]
     fn test_gfa_clip_to_codons_rejects_unknown_frame() {
         let mut graph = GfaGraph::new();
-        graph
-            .segments
-            .push(GfaSegment::new("ATG".chars().collect()));
+        graph.push_segment_back(GfaSegment::new("ATG".chars().collect()));
 
         assert_eq!(graph.clip_to_codons(), Err("Unknown frame".to_string()));
     }
@@ -10374,12 +12788,11 @@ mod tests {
     #[test]
     fn test_gfa_number_of_variants_counts_terminal_paths() {
         let mut graph = GfaGraph::new();
-        graph.segments.push(GfaSegment::new("A".chars().collect()));
-        graph.segments.push(GfaSegment::new("C".chars().collect()));
-        graph.segments.push(GfaSegment::new("G".chars().collect()));
-        graph.segments[0].right_connections = vec![1, 2];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[2].left_connections = vec![0];
+        let left = graph.push_segment_back(GfaSegment::new("A".chars().collect()));
+        let mid = graph.push_segment_back(GfaSegment::new("C".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("G".chars().collect()));
+        GfaGraph::link_segments(&left, &mid);
+        GfaGraph::link_segments(&left, &right);
 
         assert_eq!(graph.number_of_variants(), VarNum::new(2));
     }
@@ -10387,39 +12800,47 @@ mod tests {
     #[test]
     fn test_gfa_left_branch_segments_requires_closed_inlets() {
         let mut graph = GfaGraph::new();
-        for base in ["A", "C", "G", "T"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
-        }
-        graph.segments[2].left_connections = vec![0, 1];
-        graph.segments[0].right_connections = vec![2];
-        graph.segments[1].right_connections = vec![2];
+        let segments: Vec<_> = ["A", "C", "G", "T"]
+            .into_iter()
+            .map(|base| graph.push_segment_back(GfaSegment::new(base.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
 
         assert_eq!(
-            graph.left_branch_segments(2),
-            BTreeSet::from([0_usize, 1, 2])
+            graph.left_branch_segments(&segments[2]),
+            BTreeSet::from([
+                Arc::as_ptr(&segments[0]) as usize,
+                Arc::as_ptr(&segments[1]) as usize,
+                Arc::as_ptr(&segments[2]) as usize
+            ])
         );
 
-        graph.segments[1].right_connections.push(3);
-        assert!(graph.left_branch_segments(2).is_empty());
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        assert!(graph.left_branch_segments(&segments[2]).is_empty());
     }
 
     #[test]
     fn test_gfa_right_branch_segments_requires_closed_inlets() {
         let mut graph = GfaGraph::new();
-        for base in ["A", "C", "G", "T"] {
-            graph.segments.push(GfaSegment::new(base.chars().collect()));
-        }
-        graph.segments[0].right_connections = vec![1, 2];
-        graph.segments[1].left_connections = vec![0];
-        graph.segments[2].left_connections = vec![0];
+        let segments: Vec<_> = ["A", "C", "G", "T"]
+            .into_iter()
+            .map(|base| graph.push_segment_back(GfaSegment::new(base.chars().collect())))
+            .collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
 
         assert_eq!(
-            graph.right_branch_segments(0),
-            BTreeSet::from([0_usize, 1, 2])
+            graph.right_branch_segments(&segments[0]),
+            BTreeSet::from([
+                Arc::as_ptr(&segments[0]) as usize,
+                Arc::as_ptr(&segments[1]) as usize,
+                Arc::as_ptr(&segments[2]) as usize
+            ])
         );
 
-        graph.segments[2].left_connections.push(3);
-        assert!(graph.right_branch_segments(0).is_empty());
+        GfaGraph::link_segments(&segments[3], &segments[2]);
+        assert!(graph.right_branch_segments(&segments[0]).is_empty());
     }
 
     #[test]
@@ -10428,24 +12849,56 @@ mod tests {
             kmer_len: 2,
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("AAC".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("AAG".chars().collect()));
-        graph.segments[0].group = 7;
-        graph.segments[1].group = 7;
+        let first = graph.push_segment_back(GfaSegment::new("AAC".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("AAG".chars().collect()));
+        first.lock().expect("GFA segment mutex poisoned").group = 7;
+        second.lock().expect("GFA segment mutex poisoned").group = 7;
 
         assert_eq!(graph.collaps_free_ends(), 1);
 
-        assert_eq!(graph.segments[0].sequence_string(), "AC");
-        assert_eq!(graph.segments[1].sequence_string(), "AG");
-        assert_eq!(graph.segments[2].sequence_string(), "A");
-        assert_eq!(graph.segments[2].group, 7);
-        assert_eq!(graph.segments[2].right_connections, vec![0, 1]);
-        assert_eq!(graph.segments[0].left_connections, vec![2]);
-        assert_eq!(graph.segments[1].left_connections, vec![2]);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        assert_eq!(
+            segments[0]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "AC"
+        );
+        assert_eq!(
+            segments[1]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "AG"
+        );
+        let prefix = segments[2].lock().expect("GFA segment mutex poisoned");
+        assert_eq!(prefix.sequence_string(), "A");
+        assert_eq!(prefix.group, 7);
+        assert!(prefix
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
+        assert!(prefix
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[1])));
+        drop(prefix);
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
     }
 
     #[test]
@@ -10454,24 +12907,56 @@ mod tests {
             kmer_len: 2,
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("CAA".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("GAA".chars().collect()));
-        graph.segments[0].group = 5;
-        graph.segments[1].group = 5;
+        let first = graph.push_segment_back(GfaSegment::new("CAA".chars().collect()));
+        let second = graph.push_segment_back(GfaSegment::new("GAA".chars().collect()));
+        first.lock().expect("GFA segment mutex poisoned").group = 5;
+        second.lock().expect("GFA segment mutex poisoned").group = 5;
 
         assert_eq!(graph.collaps_free_ends(), 1);
 
-        assert_eq!(graph.segments[0].sequence_string(), "CA");
-        assert_eq!(graph.segments[1].sequence_string(), "GA");
-        assert_eq!(graph.segments[2].sequence_string(), "A");
-        assert_eq!(graph.segments[2].group, 5);
-        assert_eq!(graph.segments[0].right_connections, vec![2]);
-        assert_eq!(graph.segments[1].right_connections, vec![2]);
-        assert_eq!(graph.segments[2].left_connections, vec![0, 1]);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        assert_eq!(
+            segments[0]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "CA"
+        );
+        assert_eq!(
+            segments[1]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .sequence_string(),
+            "GA"
+        );
+        let suffix = segments[2].lock().expect("GFA segment mutex poisoned");
+        assert_eq!(suffix.sequence_string(), "A");
+        assert_eq!(suffix.group, 5);
+        assert!(suffix
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
+        assert!(suffix
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[1])));
+        drop(suffix);
+        assert!(segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[2])));
     }
 
     #[test]
@@ -10482,11 +12967,13 @@ mod tests {
             kmer_len: 9,
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("AATGGCTT".chars().collect()));
-        graph.segments[0].frame = 2;
-        graph.segments[0].left_connections = vec![1, 2];
+        let segment = graph.push_segment_back(GfaSegment::new("AATGGCTT".chars().collect()));
+        {
+            let mut segment_guard = segment.lock().expect("GFA segment mutex poisoned");
+            segment_guard.frame = 2;
+            segment_guard.left_connections.push_front(Weak::new());
+            segment_guard.left_connections.push_front(Weak::new());
+        }
 
         graph.translate_to_aa(&code, &dbg);
 
@@ -10494,8 +12981,9 @@ mod tests {
         assert_eq!(graph.kmer_len, 3);
         // C++ resets m_frame before testing the left-fork frame condition, so
         // this path is translated without first clipping the left overhang.
-        assert_eq!(graph.segments[0].sequence_string(), "NG");
-        assert_eq!(graph.segments[0].frame, -1);
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "NG");
+        assert_eq!(segment.frame, -1);
     }
 
     #[test]
@@ -10509,21 +12997,50 @@ mod tests {
         for seq in ["AAAT", "CCC", "GGG"] {
             graph.push_segment_back(GfaSegment::new(seq.chars().collect()));
         }
-        graph.segments[0].frame = 0;
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .frame = 0;
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
 
         graph.translate_to_aa(&code, &dbg);
 
         let sequences: Vec<String> = graph
             .segments
             .iter()
-            .map(GfaSegment::sequence_string)
+            .map(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+            })
             .collect();
         assert_eq!(sequences, vec!["K", "S", "W"]);
-        assert_eq!(graph.segments[0].right_connections, vec![1, 2]);
-        assert_eq!(graph.segments[1].left_connections, vec![0]);
-        assert_eq!(graph.segments[2].left_connections, vec![0]);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        assert_eq!(
+            segments[0]
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .right_connections
+                .len(),
+            2
+        );
+        assert!(segments[1]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
+        assert!(segments[2]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_connections
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|segment| Arc::ptr_eq(&segment, &segments[0])));
     }
 
     #[test]
@@ -10534,22 +13051,21 @@ mod tests {
             kmer_len: 3,
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("ATGGCT".chars().collect()));
+        let segment = graph.push_segment_back(GfaSegment::new("ATGGCT".chars().collect()));
 
         graph.translate_to_aa(&code, &dbg);
 
         assert!(graph.is_aa);
         assert_eq!(graph.kmer_len, 1);
-        assert_eq!(graph.segments[0].sequence_string(), "MA");
-        assert_eq!(graph.segments[0].left_kmers[0], vec!["GGC", "TGG", "ATG"]);
-        assert_eq!(graph.segments[0].right_kmers[0], vec!["ATG"]);
-        assert_eq!(graph.segments[0].left_kmers[1], vec!["GCT"]);
-        assert_eq!(graph.segments[0].right_kmers[1], vec!["GCT", "GGC", "TGG"]);
-        assert_eq!(graph.segments[0].kmer_count, 25);
-        assert_eq!(graph.segments[0].left_kmer_count, 0);
-        assert_eq!(graph.segments[0].right_kmer_count, 0);
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "MA");
+        assert_eq!(segment.left_kmers[0], vec!["GGC", "TGG", "ATG"]);
+        assert_eq!(segment.right_kmers[0], vec!["ATG"]);
+        assert_eq!(segment.left_kmers[1], vec!["GCT"]);
+        assert_eq!(segment.right_kmers[1], vec!["GCT", "GGC", "TGG"]);
+        assert_eq!(segment.kmer_count, 25);
+        assert_eq!(segment.left_kmer_count, 0);
+        assert_eq!(segment.right_kmer_count, 0);
     }
 
     #[test]
@@ -10560,33 +13076,58 @@ mod tests {
             kmer_len: 3,
             ..GfaGraph::new()
         };
-        graph
-            .segments
-            .push(GfaSegment::new("AAAAAA".chars().collect()));
+        let segment = graph.push_segment_back(GfaSegment::new("AAAAAA".chars().collect()));
 
         graph.translate_to_aa(&code, &dbg);
 
-        assert_eq!(graph.segments[0].sequence_string(), "KK");
-        assert_eq!(graph.segments[0].left_kmers[0], vec!["AAA", "AAA", "AAA"]);
-        assert_eq!(graph.segments[0].right_kmers[1], vec!["AAA", "AAA", "AAA"]);
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "KK");
+        assert_eq!(segment.left_kmers[0], vec!["AAA", "AAA", "AAA"]);
+        assert_eq!(segment.right_kmers[1], vec!["AAA", "AAA", "AAA"]);
+    }
+
+    #[test]
+    fn test_gfa_translate_to_aa_coverage_uses_graph_kmer_precision() {
+        let code = GeneticCode::new(1).unwrap();
+        let nucleotide_kmer = "A".repeat(33);
+        let dbg = FakeDbGraph::new(33, [(nucleotide_kmer.as_str(), 13)]);
+        let mut graph = GfaGraph {
+            kmer_len: 33,
+            ..GfaGraph::new()
+        };
+        let segment = graph.push_segment_back(GfaSegment::new(nucleotide_kmer.chars().collect()));
+
+        graph.translate_to_aa(&code, &dbg);
+
+        assert!(graph.is_aa);
+        assert_eq!(graph.kmer_len, 11);
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
+        assert_eq!(segment.sequence_string(), "K".repeat(11));
+        assert_eq!(segment.left_kmers[0].len(), 1);
+        assert_eq!(segment.right_kmers[10].len(), 1);
+        assert!(segment.left_kmers[0][0].to_kmer_n::<2>().is_some());
+        assert_eq!(segment.left_kmers[0][0].to_kmer_n::<1>(), None);
+        assert_eq!(segment.kmer_count, 26);
     }
 
     #[test]
     fn test_gfa_print_gfa_uses_saute_segment_ids_and_links() {
         let mut graph = GfaGraph::new_with_target("target1".to_string(), 3);
-        graph
-            .segments
-            .push(GfaSegment::new("AAA".chars().collect()));
-        graph
-            .segments
-            .push(GfaSegment::new("CCC".chars().collect()));
-        graph.segments[0].group = 7;
-        graph.segments[0].num = 11;
-        graph.segments[0].kmer_count = 12;
-        graph.segments[1].group = 7;
-        graph.segments[1].num = 12;
-        graph.segments[1].kmer_count = 9;
-        graph.link_segments(0, 1);
+        let left = graph.push_segment_back(GfaSegment::new("AAA".chars().collect()));
+        let right = graph.push_segment_back(GfaSegment::new("CCC".chars().collect()));
+        {
+            let mut left = left.lock().expect("GFA segment mutex poisoned");
+            left.group = 7;
+            left.num = 11;
+            left.kmer_count = 12;
+        }
+        {
+            let mut right = right.lock().expect("GFA segment mutex poisoned");
+            right.group = 7;
+            right.num = 12;
+            right.kmer_count = 9;
+        }
+        GfaGraph::link_segments(&left, &right);
 
         let mut out = Vec::new();
         graph.print_gfa(&mut out).unwrap();
@@ -10664,12 +13205,13 @@ mod tests {
             segment.group = 3;
             segment.num = num;
             segment.kmer_count = count;
-            graph.segments.push(segment);
+            graph.push_segment_back(segment);
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
         let mut out = Vec::new();
 
         graph
@@ -10718,14 +13260,21 @@ mod tests {
             segment.group = 3;
             segment.num = num;
             segment.kmer_count = count;
-            graph.segments.push(segment);
+            graph.push_segment_back(segment);
         }
-        graph.segments[0].left_kmer_count = 7;
-        graph.segments[3].right_kmer_count = 7;
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        segments[0]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .left_kmer_count = 7;
+        segments[3]
+            .lock()
+            .expect("GFA segment mutex poisoned")
+            .right_kmer_count = 7;
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
         graph
     }
 
@@ -10742,13 +13291,14 @@ mod tests {
             segment.group = 3;
             segment.num = num;
             segment.kmer_count = count;
-            graph.segments.push(segment);
+            graph.push_segment_back(segment);
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(1, 3);
-        graph.link_segments(2, 3);
-        graph.link_segments(4, 2);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[1], &segments[3]);
+        GfaGraph::link_segments(&segments[2], &segments[3]);
+        GfaGraph::link_segments(&segments[4], &segments[2]);
         graph
     }
 
@@ -10765,14 +13315,15 @@ mod tests {
             segment.group = 3;
             segment.num = num;
             segment.kmer_count = count;
-            graph.segments.push(segment);
+            graph.push_segment_back(segment);
         }
-        graph.link_segments(0, 1);
-        graph.link_segments(0, 2);
-        graph.link_segments(0, 3);
-        graph.link_segments(1, 4);
-        graph.link_segments(2, 4);
-        graph.link_segments(3, 4);
+        let segments: Vec<_> = graph.segments.iter().cloned().collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[0], &segments[2]);
+        GfaGraph::link_segments(&segments[0], &segments[3]);
+        GfaGraph::link_segments(&segments[1], &segments[4]);
+        GfaGraph::link_segments(&segments[2], &segments[4]);
+        GfaGraph::link_segments(&segments[3], &segments[4]);
         graph
     }
 

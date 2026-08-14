@@ -262,7 +262,7 @@ fn generate_new_seeds_n<const N: usize>(
     min_len_for_new_seeds: usize,
 ) -> Vec<ContigSequence> {
     // Max kmer mask for shifting
-    let max_kmer = Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
 
     // Mirror C++ `GenerateNewSeeds` (graphdigger.hpp:3163-3170): each thread
     // iterates over the kmer table and atomically claims unvisited seeds via
@@ -301,16 +301,13 @@ fn generate_new_seeds_n<const N: usize>(
                 return local_contigs;
             }
 
-            let seed_kmer = seed_kmer_n.into_runtime(kmer_len);
-
             // Extend right with endpoint tracking
-            let right_ext = extend_right_with_endpoint(
-                kmers, &seed_kmer, kmer_len, &max_kmer, visited, params,
-            );
+            let right_ext =
+                extend_right_with_endpoint_n::<N>(kmers, &seed_kmer_n, kmer_len, &max_kmer, visited, params);
             // Extend left (extend revcomp to the right)
-            let rc_seed = seed_kmer.revcomp(kmer_len);
+            let rc_seed = seed_kmer_n.revcomp(kmer_len);
             let left_ext =
-                extend_right_with_endpoint(kmers, &rc_seed, kmer_len, &max_kmer, visited, params);
+                extend_right_with_endpoint_n::<N>(kmers, &rc_seed, kmer_len, &max_kmer, visited, params);
 
             // Combine: reverse(left) + seed_kmer + right
             let left_seq: Vec<char> = left_ext
@@ -319,7 +316,7 @@ fn generate_new_seeds_n<const N: usize>(
                 .rev()
                 .map(|&c| crate::model::complement(c))
                 .collect();
-            let seed_str = seed_kmer.to_kmer_string(kmer_len);
+            let seed_str = seed_kmer_n.to_kmer_string(kmer_len);
             let mut full_seq: Vec<char> = left_seq;
             full_seq.extend(seed_str.chars());
             full_seq.extend(&right_ext.sequence);
@@ -1381,9 +1378,18 @@ fn has_backward_reachability_n<const N: usize>(
     pred_rc == *expected_predecessor
 }
 
+#[cfg(test)]
 fn validate_reverse_snp(
     forward: &crate::snp_discovery::SnpResult,
     backward: &crate::snp_discovery::SnpResult,
+    kmer_len: usize,
+) -> bool {
+    validate_reverse_snp_variants(&forward.variants, &backward.variants, kmer_len)
+}
+
+fn validate_reverse_snp_variants(
+    forward: &[crate::contig::Variation],
+    backward: &[crate::contig::Variation],
     kmer_len: usize,
 ) -> bool {
     // Mirrors C++ ExtendToRight (graphdigger.hpp:2592-2610). Backward variants
@@ -1393,25 +1399,24 @@ fn validate_reverse_snp(
     // convergence kmer), and (c) re-append the last kmer_len chars of
     // forward[0] (the convergence kmer in forward orientation). After the
     // transform both lists must hold the same bubble paths.
-    let forward_max = forward.variants.iter().map(|v| v.len()).max().unwrap_or(0);
-    let backward_max = backward.variants.iter().map(|v| v.len()).max().unwrap_or(0);
+    let forward_max = forward.iter().map(|v| v.len()).max().unwrap_or(0);
+    let backward_max = backward.iter().map(|v| v.len()).max().unwrap_or(0);
     if forward_max != backward_max {
         return false;
     }
-    if forward.variants.is_empty() || backward.variants.is_empty() {
+    if forward.is_empty() || backward.is_empty() {
         return false;
     }
-    let forward_first = &forward.variants[0];
+    let forward_first = &forward[0];
     if forward_first.len() < kmer_len {
         return false;
     }
     let conv_tail: Vec<char> = forward_first[forward_first.len() - kmer_len..].to_vec();
 
-    let mut forward_variants = forward.variants.clone();
+    let mut forward_variants = forward.to_vec();
     forward_variants.sort();
 
     let mut backward_variants: Vec<Vec<char>> = backward
-        .variants
         .iter()
         .filter_map(|variant| {
             // RC the backward variant.
@@ -1430,7 +1435,7 @@ fn validate_reverse_snp(
             Some(transformed)
         })
         .collect();
-    if backward_variants.len() != backward.variants.len() {
+    if backward_variants.len() != backward.len() {
         return false;
     }
     backward_variants.sort();
@@ -1554,10 +1559,10 @@ pub struct ConnectExtensionResult {
     pub intrusion: usize,
 }
 
-struct ConnectExtensionResultN<const N: usize> {
-    sequence: crate::contig::ContigSequence,
-    last_kmer: Option<KmerN<N>>,
-    intrusion: usize,
+pub(crate) struct ConnectExtensionResultN<const N: usize> {
+    pub(crate) sequence: crate::contig::ContigSequence,
+    pub(crate) last_kmer: Option<KmerN<N>>,
+    pub(crate) intrusion: usize,
 }
 
 /// Extend right and return both the sequence and endpoint k-mer
@@ -1721,24 +1726,20 @@ fn extend_right_with_endpoint_n<const N: usize>(
             };
         } else {
             // Try SNP discovery: check if all branches converge
-            let snp_succs: Vec<(Kmer, u64, char)> = successors
+            let snp_succs: Vec<(KmerN<N>, u64, char)> = successors
                 .iter()
-                .map(|s| {
-                    (
-                        s.kmer.into_runtime(kmer_len),
-                        s.abundance as u64,
-                        bin2nt[s.nt as usize],
-                    )
-                })
+                .map(|s| (s.kmer, s.abundance as u64, bin2nt[s.nt as usize]))
                 .collect();
 
-            if let Some(snp) =
-                crate::snp_discovery::discover_snp_cluster(kmers, &snp_succs, kmer_len, params.jump)
-            {
+            if let Some(snp) = crate::snp_discovery::discover_snp_cluster_n(
+                kmers,
+                &snp_succs,
+                kmer_len,
+                params.jump,
+            ) {
                 if let Some(conv) = snp.convergence_kmer {
-                    let conv_n = KmerN::<N>::from_runtime(&conv);
                     // Backward validation: check SNP from reverse complement of convergence
-                    let rc_conv = conv_n.revcomp(kmer_len);
+                    let rc_conv = conv.revcomp(kmer_len);
                     let mut back_succs_raw = find_all_successors_n(
                         kmers,
                         &rc_conv,
@@ -1748,25 +1749,25 @@ fn extend_right_with_endpoint_n<const N: usize>(
                     );
                     filter_by_abundance_n(&mut back_succs_raw, params.fraction, params.low_count);
 
-                    let back_snp_succs: Vec<(Kmer, u64, char)> = back_succs_raw
+                    let back_snp_succs: Vec<(KmerN<N>, u64, char)> = back_succs_raw
                         .iter()
-                        .map(|s| {
-                            (
-                                s.kmer.into_runtime(kmer_len),
-                                s.abundance as u64,
-                                bin2nt[s.nt as usize],
-                            )
-                        })
+                        .map(|s| (s.kmer, s.abundance as u64, bin2nt[s.nt as usize]))
                         .collect();
 
                     let backward_ok = if back_snp_succs.len() >= 2 {
-                        crate::snp_discovery::discover_snp_cluster(
+                        crate::snp_discovery::discover_snp_cluster_n(
                             kmers,
                             &back_snp_succs,
                             kmer_len,
                             params.jump,
                         )
-                        .is_some_and(|back_snp| validate_reverse_snp(&snp, &back_snp, kmer_len))
+                        .is_some_and(|back_snp| {
+                            validate_reverse_snp_variants(
+                                &snp.variants,
+                                &back_snp.variants,
+                                kmer_len,
+                            )
+                        })
                     } else {
                         false
                     };
@@ -1800,19 +1801,19 @@ fn extend_right_with_endpoint_n<const N: usize>(
                         {
                             return ExtensionResultN {
                                 sequence: extension,
-                                last_kmer: Some(conv_n),
+                                last_kmer: Some(conv),
                                 forks,
                             };
                         }
-                        let rconv = conv_n.revcomp(kmer_len);
-                        let canonical = if conv_n < rconv { conv_n } else { rconv };
+                        let rconv = conv.revcomp(kmer_len);
+                        let canonical = if conv < rconv { conv } else { rconv };
                         let idx = kmers.find_n(&canonical);
                         if idx < kmers.size()
                             && visited[idx].load(Ordering::Relaxed) != NODE_STATE_UNSET
                         {
                             return ExtensionResultN {
                                 sequence: extension,
-                                last_kmer: Some(conv_n),
+                                last_kmer: Some(conv),
                                 forks,
                             };
                         }
@@ -1832,7 +1833,7 @@ fn extend_right_with_endpoint_n<const N: usize>(
                         for snp_idx in snp_nodes {
                             mark_node_visited(&visited[snp_idx]);
                         }
-                        current = conv_n;
+                        current = conv;
                         continue;
                     }
                 }
@@ -1958,7 +1959,7 @@ pub fn extend_right_for_connect(
     })
 }
 
-fn extend_right_for_connect_n<const N: usize>(
+pub(crate) fn extend_right_for_connect_n<const N: usize>(
     kmers: &KmerCount,
     start_kmer: &KmerN<N>,
     kmer_len: usize,
@@ -2151,18 +2152,12 @@ fn extend_right_for_connect_n<const N: usize>(
                 last_chunk.extend_from_slice(&extension.chunk(extension.len() - 1)[0]);
             }
 
-            let snp_succs: Vec<(Kmer, u64, char)> = successors
+            let snp_succs: Vec<(KmerN<N>, u64, char)> = successors
                 .iter()
-                .map(|s| {
-                    (
-                        s.kmer.into_runtime(kmer_len),
-                        s.abundance as u64,
-                        bin2nt[s.nt as usize],
-                    )
-                })
+                .map(|s| (s.kmer, s.abundance as u64, bin2nt[s.nt as usize]))
                 .collect();
 
-            let Some(snp) = crate::snp_discovery::discover_snp_cluster(
+            let Some(snp) = crate::snp_discovery::discover_snp_cluster_n(
                 kmers,
                 &snp_succs,
                 kmer_len,
@@ -2184,9 +2179,8 @@ fn extend_right_for_connect_n<const N: usize>(
             let Some(conv) = snp.convergence_kmer else {
                 break;
             };
-            let conv_n = KmerN::<N>::from_runtime(&conv);
 
-            let rc_conv = conv_n.revcomp(kmer_len);
+            let rc_conv = conv.revcomp(kmer_len);
             let back_succs_raw = find_and_filter_successors_n(
                 kmers,
                 &rc_conv,
@@ -2198,25 +2192,21 @@ fn extend_right_for_connect_n<const N: usize>(
                 params.is_stranded,
             );
 
-            let back_snp_succs: Vec<(Kmer, u64, char)> = back_succs_raw
+            let back_snp_succs: Vec<(KmerN<N>, u64, char)> = back_succs_raw
                 .iter()
-                .map(|s| {
-                    (
-                        s.kmer.into_runtime(kmer_len),
-                        s.abundance as u64,
-                        bin2nt[s.nt as usize],
-                    )
-                })
+                .map(|s| (s.kmer, s.abundance as u64, bin2nt[s.nt as usize]))
                 .collect();
 
             let backward_ok = if back_snp_succs.len() >= 2 {
-                crate::snp_discovery::discover_snp_cluster(
+                crate::snp_discovery::discover_snp_cluster_n(
                     kmers,
                     &back_snp_succs,
                     kmer_len,
                     params.jump,
                 )
-                .is_some_and(|back_snp| validate_reverse_snp(&snp, &back_snp, kmer_len))
+                .is_some_and(|back_snp| {
+                    validate_reverse_snp_variants(&snp.variants, &back_snp.variants, kmer_len)
+                })
             } else {
                 false
             };
@@ -2224,7 +2214,7 @@ fn extend_right_for_connect_n<const N: usize>(
                 break;
             }
 
-            current = conv_n;
+            current = conv;
             let snp_nodes = collect_accepted_snp_nodes_n::<N>(
                 &last_chunk,
                 &snp.variants,
@@ -2250,8 +2240,8 @@ fn extend_right_for_connect_n<const N: usize>(
                     intrusion: initial_node_intrusion,
                 };
             }
-            let rconv = conv_n.revcomp(kmer_len);
-            let canonical = if conv_n < rconv { conv_n } else { rconv };
+            let rconv = conv.revcomp(kmer_len);
+            let canonical = if conv < rconv { conv } else { rconv };
             let idx = kmers.find_n(&canonical);
             if idx < kmers.size() && visited[idx].load(Ordering::Relaxed) != NODE_STATE_UNSET {
                 if trace_enabled {
@@ -2328,6 +2318,34 @@ fn extend_right_for_connect_n<const N: usize>(
         sequence: extension,
         last_kmer: None,
         intrusion: initial_node_intrusion,
+    }
+}
+
+pub(crate) fn extend_left_for_connect_n<const N: usize>(
+    kmers: &KmerCount,
+    start_kmer: &KmerN<N>,
+    kmer_len: usize,
+    max_kmer: &KmerN<N>,
+    visited: &[AtomicU8],
+    params: &DiggerParams,
+    allowed_intrusion: usize,
+) -> ConnectExtensionResultN<N> {
+    let rc = start_kmer.revcomp(kmer_len);
+    let right_ext = extend_right_for_connect_n(
+        kmers,
+        &rc,
+        kmer_len,
+        max_kmer,
+        visited,
+        params,
+        allowed_intrusion,
+    );
+    let mut sequence = right_ext.sequence;
+    sequence.reverse_complement();
+    ConnectExtensionResultN {
+        sequence,
+        last_kmer: right_ext.last_kmer.map(|k| k.revcomp(kmer_len)),
+        intrusion: right_ext.intrusion,
     }
 }
 

@@ -13,11 +13,14 @@ use std::io::{self, BufRead, BufReader, Read};
 
 use flate2::read::GzDecoder;
 
+use crate::kmer::{KmerN, KmerNHashMap};
 use crate::output::{RunOutput, StdioOutput};
 use crate::read_holder::ReadHolder;
 
 /// A set of reads from one input source: [paired, unpaired]
 pub type ReadPair = [ReadHolder; 2];
+
+type AdapterKmerMap = KmerNHashMap<1, u32>;
 
 /// Check if a file is gzip compressed by looking at magic bytes
 fn is_gzipped(path: &str) -> bool {
@@ -469,20 +472,15 @@ fn format_elapsed(start: std::time::Instant) -> String {
     format!("{wall:.6}s wall, 0.000000s user + 0.000000s system = {wall:.6}s CPU")
 }
 
-fn find_adapter_pos(
-    read: &str,
-    adapter_kmer_len: usize,
-    adapter_counts: &std::collections::HashMap<u64, u32>,
-) -> i32 {
+fn find_adapter_pos(read: &str, adapter_kmer_len: usize, adapter_counts: &AdapterKmerMap) -> i32 {
     let read_len = read.len();
     if read_len < adapter_kmer_len {
         return -1;
     }
 
-    for pos in 0..=(read_len - adapter_kmer_len) {
-        let kmer_str = &read[pos..pos + adapter_kmer_len];
-        let kmer = crate::kmer::Kmer::from_kmer_str(kmer_str);
-        if adapter_counts.contains_key(&kmer.get_val()) {
+    for (pos, kmer_bytes) in read.as_bytes().windows(adapter_kmer_len).enumerate() {
+        let kmer = KmerN::<1>::from_ascii_bytes(kmer_bytes);
+        if adapter_counts.contains_key(&kmer) {
             return pos as i32;
         }
     }
@@ -571,14 +569,12 @@ pub fn clip_adapters_with_output(
     flat.sort_and_uniq(min_count_for_adapters);
 
     // Find adapter k-mers (those exceeding max_count)
-    let mut adapter_counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut adapter_counts: AdapterKmerMap = AdapterKmerMap::default();
     for (val, count) in flat.iter() {
         if (count as u32) > max_count {
-            adapter_counts.insert(val, count as u32);
-            // Also insert revcomp
-            let rc = crate::large_int::LargeInt::<1>::new(val)
-                .revcomp(adapter_kmer_len)
-                .get_val();
+            let kmer = KmerN::<1>::from_words(&[val]);
+            adapter_counts.insert(kmer, count as u32);
+            let rc = kmer.revcomp(adapter_kmer_len);
             adapter_counts.insert(rc, count as u32);
         }
     }
@@ -630,15 +626,13 @@ pub fn clip_adapters_hash_counter_with_output(
         ncores,
     );
 
-    let mut adapter_counts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
+    let mut adapter_counts: AdapterKmerMap = AdapterKmerMap::default();
     counted.for_each_raw(|words, raw_count| {
         let count = raw_count as u32;
         if count > max_count {
-            let val = words[0];
-            adapter_counts.insert(val, count);
-            let rc = crate::large_int::LargeInt::<1>::new(val)
-                .revcomp(adapter_kmer_len)
-                .get_val();
+            let kmer = KmerN::<1>::from_words(words);
+            adapter_counts.insert(kmer, count);
+            let rc = kmer.revcomp(adapter_kmer_len);
             adapter_counts.insert(rc, count);
         }
     });
@@ -655,7 +649,7 @@ pub fn clip_adapters_hash_counter_with_output(
 
 fn apply_adapter_counts(
     reads: &mut [ReadPair],
-    adapter_counts: std::collections::HashMap<u64, u32>,
+    adapter_counts: AdapterKmerMap,
     adapter_kmer_len: usize,
     total_reads: usize,
     adapter_start: std::time::Instant,
@@ -804,8 +798,7 @@ fn apply_adapter_counts(
 
     let mut printable_adapters: std::collections::BTreeSet<(u32, String)> =
         std::collections::BTreeSet::new();
-    for (&val, &count) in &adapter_counts {
-        let kmer = crate::large_int::LargeInt::<1>::new(val);
+    for (&kmer, &count) in &adapter_counts {
         let rc = kmer.revcomp(adapter_kmer_len);
         let canonical = if kmer < rc { kmer } else { rc };
         printable_adapters.insert((count, canonical.to_kmer_string(adapter_kmer_len)));

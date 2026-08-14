@@ -338,7 +338,9 @@ fn spawn_kmers(holder: &ReadHolder, kmer_len: usize, output: &mut KmerCount) {
     if kmer_len <= 32 {
         spawn_kmers_fast_p1(holder, kmer_len, output);
     } else {
-        spawn_kmers_generic(holder, kmer_len, output);
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            spawn_kmers_generic_n::<N>(holder, kmer_len, output)
+        });
     }
 }
 
@@ -376,53 +378,10 @@ fn spawn_kmers_into_buckets(
             ki.advance();
         }
     } else {
-        while !ki.at_end() {
-            let kmer = ki.get();
-            let rkmer = kmer.revcomp(kmer_len);
-
-            let (canonical, count) = if kmer < rkmer {
-                (kmer, 1u64 + (1u64 << 32))
-            } else {
-                (rkmer, 1u64)
-            };
-
-            let bucket = (canonical.oahash() as usize) % total_buckets;
-            if bucket >= bucket_start && bucket < bucket_start + active {
-                buckets[bucket - bucket_start].push_back(&canonical, count);
-            }
-            ki.advance();
-        }
+        crate::dispatch_kmer_precision!(kmer_len, |N| {
+            spawn_kmers_into_buckets_n::<N>(holder, kmer_len, total_buckets, bucket_start, buckets)
+        });
     }
-}
-
-/// Fast k-mer extraction into FlatKmerCount (zero-alloc inner loop for precision=1).
-// Retained for the planned flat-counter optimization path once downstream graph
-// construction can consume FlatKmerCount directly.
-#[allow(dead_code)]
-fn spawn_kmers_flat(holder: &ReadHolder, kmer_len: usize, output: &mut FlatKmerCount) {
-    let mut ki = holder.kmer_iter(kmer_len);
-    while !ki.at_end() {
-        let kmer = ki.get();
-        let val = kmer.get_val();
-        let rc_val = LargeInt::<1>::new(val).revcomp(kmer_len).get_val();
-
-        let (canonical_val, count) = if val < rc_val {
-            (val, 1u64 + (1u64 << 32))
-        } else {
-            (rc_val, 1u64)
-        };
-
-        output.push(canonical_val, count);
-        ki.advance();
-    }
-}
-
-/// Convert FlatKmerCount to KmerCount for downstream compatibility.
-// Retained with spawn_kmers_flat for the flat-counter optimization path.
-#[allow(dead_code)]
-fn flat_to_kmer_count(flat: FlatKmerCount, kmer_len: usize) -> KmerCount {
-    let size = flat.size();
-    KmerCount::from_flat_iter(kmer_len, flat.iter(), size)
 }
 
 /// Fast k-mer extraction into KmerCount for precision=1.
@@ -468,11 +427,15 @@ fn shifted_successor_revcomp_p1(node_rc: u64, nt: u64, kmer_len: usize) -> u64 {
     (node_rc >> 2) | ((nt ^ 2) << (2 * (kmer_len - 1)))
 }
 
-/// Generic k-mer extraction for any precision.
-fn spawn_kmers_generic(holder: &ReadHolder, kmer_len: usize, output: &mut KmerCount) {
+/// Precision-selected multiword k-mer extraction.
+fn spawn_kmers_generic_n<const N: usize>(
+    holder: &ReadHolder,
+    kmer_len: usize,
+    output: &mut KmerCount,
+) {
     let mut ki = holder.kmer_iter(kmer_len);
     while !ki.at_end() {
-        let kmer = ki.get();
+        let kmer = ki.get_n::<N>();
         let rkmer = kmer.revcomp(kmer_len);
 
         let (canonical, count) = if kmer < rkmer {
@@ -481,7 +444,34 @@ fn spawn_kmers_generic(holder: &ReadHolder, kmer_len: usize, output: &mut KmerCo
             (rkmer, 1u64)
         };
 
-        output.push_back(&canonical, count);
+        output.push_back_n(&canonical, count);
+        ki.advance();
+    }
+}
+
+fn spawn_kmers_into_buckets_n<const N: usize>(
+    holder: &ReadHolder,
+    kmer_len: usize,
+    total_buckets: usize,
+    bucket_start: usize,
+    buckets: &mut [KmerCount],
+) {
+    let active = buckets.len();
+    let mut ki = holder.kmer_iter(kmer_len);
+    while !ki.at_end() {
+        let kmer = ki.get_n::<N>();
+        let rkmer = kmer.revcomp(kmer_len);
+
+        let (canonical, count) = if kmer < rkmer {
+            (kmer, 1u64 + (1u64 << 32))
+        } else {
+            (rkmer, 1u64)
+        };
+
+        let bucket = (canonical.oahash() as usize) % total_buckets;
+        if bucket >= bucket_start && bucket < bucket_start + active {
+            buckets[bucket - bucket_start].push_back_n(&canonical, count);
+        }
         ki.advance();
     }
 }
@@ -770,6 +760,44 @@ mod tests {
             let (b_kmer, b_count) = chunked.get_kmer_count(i);
             assert_eq!(a_kmer, b_kmer, "kmer at index {i} differs");
             assert_eq!(a_count, b_count, "count at index {i} differs");
+        }
+    }
+
+    #[test]
+    fn test_sorted_counter_precision_two_spawning_matches_hash_counter() {
+        let reads = make_test_reads();
+        let kmer_len = 35;
+        let single = count_kmers_sorted(&reads, kmer_len, 1, 32);
+
+        let mut raw_kmer_num: usize = 0;
+        for read_pair in &reads {
+            raw_kmer_num += read_pair[0].kmer_num(kmer_len) + read_pair[1].kmer_num(kmer_len);
+        }
+        let plan = SortedCounterPlan {
+            raw_kmer_num,
+            element_size: KmerCount::new(kmer_len).element_size(),
+            memory_needed_bytes: 0,
+            memory_available_after_buffer_bytes: 0,
+            cycles: 3,
+            jobs: 4,
+            kmer_buckets: 12,
+        };
+        let output = StdioOutput;
+        let chunked = count_chunked(&reads, kmer_len, 1, &plan, &output);
+
+        assert_eq!(single.size(), chunked.size());
+        for i in 0..single.size() {
+            let (a_kmer, a_count) = single.get_kmer_count(i);
+            let (b_kmer, b_count) = chunked.get_kmer_count(i);
+            assert_eq!(a_kmer, b_kmer, "kmer at index {i} differs");
+            assert_eq!(a_count, b_count, "count at index {i} differs");
+        }
+
+        let hash = crate::kmer_counter::count_kmers(&reads, kmer_len, 1, 100_000_000, true, false);
+        assert_eq!(single.size(), hash.size());
+        for i in 0..single.size() {
+            let (kmer, count) = single.get_kmer_count(i);
+            assert_eq!(hash.find_count(&kmer), Some((count & 0xFFFFFFFF) as u32));
         }
     }
 

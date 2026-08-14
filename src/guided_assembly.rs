@@ -22,7 +22,6 @@ use crate::guided_path::{
 };
 use crate::kmer::{kmer_n_hash_map_with_capacity, Kmer, KmerN, KmerNHashMap};
 use crate::kmer_counter;
-use crate::large_int::LargeInt;
 use crate::model::{reverse_complement, BIN2NT};
 use crate::reads_getter::ReadPair;
 use crate::sorted_counter;
@@ -32,7 +31,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 
 /// A target/reference sequence for guided assembly
 #[derive(Clone, Debug)]
@@ -114,14 +113,14 @@ impl Default for GuidedAssemblerConfig {
 }
 
 /// First-pass shared base for upstream `CGuidedAssembler`.
-pub struct GuidedAssembler {
+pub struct GuidedAssembler<'a> {
     pub config: GuidedAssemblerConfig,
     pub graph_uniformity: f64,
     pub min_bases_per_fork: f64,
     pub graph: KmerCount,
     pub secondary_graph: Option<KmerCount>,
     pub secondary_graph_shares_primary: bool,
-    pub raw_reads: Vec<ReadPair>,
+    pub raw_reads: Option<&'a mut [ReadPair]>,
     pub kmer_hash: Vec<Vec<GraphHashEntry>>,
     pub gfa_collection: Vec<GfaGraph>,
 }
@@ -266,7 +265,7 @@ pub struct GuidedSeedExtensionStats {
     pub aligned_length: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct GuidedAssemblyResult {
     pub accession: String,
     pub graph: GfaGraph,
@@ -322,8 +321,8 @@ impl GuidedTarget {
 }
 
 /// First-pass nucleotide guided assembler wrapper for `CGuidedAssemblerNA`.
-pub struct GuidedAssemblerNa {
-    pub base: GuidedAssembler,
+pub struct GuidedAssemblerNa<'a> {
+    pub base: GuidedAssembler<'a>,
     pub seed_prec: i32,
     pub match_score: i32,
     pub mismatch: i32,
@@ -331,8 +330,8 @@ pub struct GuidedAssemblerNa {
 }
 
 /// First-pass protein guided assembler wrapper for `CGuidedAssemblerAA`.
-pub struct GuidedAssemblerAa {
-    pub base: GuidedAssembler,
+pub struct GuidedAssemblerAa<'a> {
+    pub base: GuidedAssembler<'a>,
     pub genetic_code: GeneticCode,
     pub translate_na: bool,
     pub fs_open: i32,
@@ -340,10 +339,10 @@ pub struct GuidedAssemblerAa {
     pub targets: BTreeMap<String, GuidedTarget>,
 }
 
-impl GuidedAssemblerNa {
+impl<'a> GuidedAssemblerNa<'a> {
     /// Constructor-state portion of `CGuidedAssemblerNA`.
     pub fn new(
-        base: GuidedAssembler,
+        base: GuidedAssembler<'a>,
         targets_fasta: &str,
         seed_prec: i32,
         match_score: i32,
@@ -622,10 +621,10 @@ impl GuidedAssemblerNa {
     }
 }
 
-impl GuidedAssemblerAa {
+impl<'a> GuidedAssemblerAa<'a> {
     /// Constructor-state portion of `CGuidedAssemblerAA`.
     pub fn new(
-        base: GuidedAssembler,
+        base: GuidedAssembler<'a>,
         targets_fasta: &str,
         genetic_code: GeneticCode,
         translate_na: bool,
@@ -966,7 +965,7 @@ fn split_fasta_records_preserving_embedded_gt(body: &str) -> Vec<String> {
 
 #[allow(dead_code)]
 fn assemble_seed_na_with_base(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph,
     target_kmers: &mut BTreeMap<Kmer, usize>,
     initial_node: Kmer,
@@ -1003,7 +1002,7 @@ fn assemble_seed_na_with_base(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_na_with_base_compat_n<const N: usize>(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph,
     target_kmers: &mut BTreeMap<Kmer, usize>,
     initial_node: Kmer,
@@ -1052,7 +1051,7 @@ fn replace_target_kmers_from_n<const N: usize>(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_na_with_base_runtime(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph,
     target_kmers: &mut BTreeMap<Kmer, usize>,
     initial_node: Kmer,
@@ -1151,7 +1150,7 @@ fn assemble_seed_na_with_base_runtime(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_na_with_base_n<const N: usize>(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph<KmerN<N>>,
     target_kmers: &mut KmerNHashMap<N, usize>,
     initial_node: KmerN<N>,
@@ -1165,9 +1164,8 @@ fn assemble_seed_na_with_base_n<const N: usize>(
     {
         return None;
     }
-    let initial_node_runtime = initial_node.into_runtime(base.config.kmer_len);
-    if !base.check_seed(
-        initial_node_runtime,
+    if !base.check_seed_n(
+        initial_node,
         first_matching_kmer,
         target.len() - first_matching_kmer - base.config.kmer_len,
     ) {
@@ -1279,7 +1277,7 @@ fn store_target_words(
 }
 
 fn assemble_targets_na_job_shared(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     targets: &Mutex<BTreeMap<String, GuidedTarget>>,
     thr: usize,
     seed_prec: i32,
@@ -1292,7 +1290,7 @@ fn assemble_targets_na_job_shared(
 }
 
 fn assemble_targets_na_job_shared_n<const N: usize>(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     targets: &Mutex<BTreeMap<String, GuidedTarget>>,
     _thr: usize,
     seed_prec: i32,
@@ -1369,7 +1367,7 @@ fn assemble_targets_na_job_shared_n<const N: usize>(
 #[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_aa_with_base(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph,
     target_kmers: &mut BTreeMap<Kmer, usize>,
     initial_node: Kmer,
@@ -1409,7 +1407,7 @@ fn assemble_seed_aa_with_base(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_aa_with_base_compat_n<const N: usize>(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph,
     target_kmers: &mut BTreeMap<Kmer, usize>,
     initial_node: Kmer,
@@ -1439,7 +1437,7 @@ fn assemble_seed_aa_with_base_compat_n<const N: usize>(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_aa_with_base_runtime(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph,
     target_kmers: &mut BTreeMap<Kmer, usize>,
     initial_node: Kmer,
@@ -1607,7 +1605,7 @@ fn assemble_seed_aa_with_base_runtime(
 
 #[allow(clippy::too_many_arguments)]
 fn assemble_seed_aa_with_base_n<const N: usize>(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     guided_graph: &mut GuidedGraph<KmerN<N>>,
     target_kmers: &mut KmerNHashMap<N, usize>,
     initial_node: KmerN<N>,
@@ -1624,9 +1622,8 @@ fn assemble_seed_aa_with_base_n<const N: usize>(
     if target.len() < kmer_aa_len || first_matching_kmer + kmer_aa_len > target.len() {
         return None;
     }
-    let initial_node_runtime = initial_node.into_runtime(base.config.kmer_len);
-    if !base.check_seed(
-        initial_node_runtime,
+    if !base.check_seed_n(
+        initial_node,
         3 * first_matching_kmer,
         3 * target.len() - 3 * first_matching_kmer - base.config.kmer_len,
     ) {
@@ -1635,7 +1632,7 @@ fn assemble_seed_aa_with_base_n<const N: usize>(
 
     let alts = first_matching_kmer == 0 && target.starts_with('M');
     let kmer_seq = initial_node.to_kmer_string(base.config.kmer_len);
-    let kmer_prot = genetic_code.translate_kmer(&initial_node_runtime, base.config.kmer_len, alts);
+    let kmer_prot = genetic_code.translate_kmer_n(&initial_node, base.config.kmer_len, alts);
     let blosum = SMatrix::new_blosum62();
     let plan = prepare_seed_extension_aa(
         &kmer_prot,
@@ -1775,7 +1772,7 @@ fn assemble_seed_aa_with_base_n<const N: usize>(
 }
 
 fn assemble_targets_aa_job_shared(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     targets: &Mutex<BTreeMap<String, GuidedTarget>>,
     _thr: usize,
     genetic_code: &GeneticCode,
@@ -1794,7 +1791,7 @@ fn assemble_targets_aa_job_shared(
 }
 
 fn assemble_targets_aa_job_shared_n<const N: usize>(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     targets: &Mutex<BTreeMap<String, GuidedTarget>>,
     genetic_code: &GeneticCode,
     allow_frameshifts: bool,
@@ -1877,7 +1874,7 @@ fn assemble_targets_aa_job_shared_n<const N: usize>(
 }
 
 fn translate_results_to_aa_with_base(
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     genetic_code: &GeneticCode,
     allow_frameshifts: bool,
     results: &mut [GuidedAssemblyResult],
@@ -1895,7 +1892,8 @@ fn set_aa_result_frames(allow_frameshifts: bool, results: &mut [GuidedAssemblyRe
         return;
     }
     for result in results {
-        for segment in &mut result.graph.segments {
+        for segment in &result.graph.segments {
+            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
             segment.frame = segment.left_len.rem_euclid(3);
         }
     }
@@ -1903,7 +1901,7 @@ fn set_aa_result_frames(allow_frameshifts: bool, results: &mut [GuidedAssemblyRe
 
 fn postprocess_guided_gfa(
     mut graph: GfaGraph,
-    base: &GuidedAssembler,
+    base: &GuidedAssembler<'_>,
     min_len: usize,
     target_words: &HashSet<u32>,
 ) -> Vec<GfaGraph> {
@@ -2701,10 +2699,7 @@ where
     let margin = 100.max(config.kmer_len) as isize;
     let check_forward = !core.protect_ends || margin < remaining_len;
     let check_backward = !core.protect_ends || margin < back_step_len;
-    let max_kmer = KmerN::<N>::from_runtime(&Kmer::from_chars(
-        config.kmer_len,
-        std::iter::repeat_n('G', config.kmer_len),
-    ));
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(config.kmer_len));
 
     let primary_candidates = get_reversible_node_successors_f_n(
         graph,
@@ -2800,14 +2795,11 @@ fn guided_secondary_successors_n<const P: usize, const S: usize>(
     protect_ends: bool,
 ) -> Option<(Vec<Successor<KmerN<P>>>, i32)> {
     let secondary_kmer_len = secondary_graph.kmer_len();
-    let secondary_max = KmerN::<S>::from_runtime(&Kmer::from_chars(
-        secondary_kmer_len,
-        std::iter::repeat_n('G', secondary_kmer_len),
-    ));
+    let secondary_max = KmerN::<S>::from_kmer_str(&"G".repeat(secondary_kmer_len));
     let secondary_nodes: Vec<KmerN<S>> = long_kmer
         .as_bytes()
         .windows(secondary_kmer_len)
-        .map(|window| KmerN::<S>::from_runtime(&Kmer::from_ascii_bytes(window)))
+        .map(KmerN::<S>::from_ascii_bytes)
         .collect();
     let mut good_extension = !secondary_nodes.is_empty()
         && secondary_nodes
@@ -2841,9 +2833,9 @@ fn guided_secondary_successors_n<const P: usize, const S: usize>(
     }
 
     let long_kmer_bytes = long_kmer.as_bytes();
-    let secondary_kmer = KmerN::<S>::from_runtime(&Kmer::from_ascii_bytes(
+    let secondary_kmer = KmerN::<S>::from_ascii_bytes(
         &long_kmer_bytes[long_kmer_bytes.len() - secondary_kmer_len..],
-    ));
+    );
     let rl = remaining_len;
     let bcl = target_len - (rl + secondary_kmer_len as isize - 1);
     let check_frwd = !protect_ends || margin < rl;
@@ -2873,7 +2865,7 @@ fn guided_secondary_successors_n<const P: usize, const S: usize>(
         .map(|neighbor| {
             let mut kmer_seq = prefix.to_string();
             kmer_seq.push(BIN2NT[neighbor.nt as usize]);
-            let primary = KmerN::<P>::from_runtime(&Kmer::from_kmer_str(&kmer_seq));
+            let primary = KmerN::<P>::from_kmer_str(&kmer_seq);
             Successor {
                 node: primary,
                 nt: BIN2NT[neighbor.nt as usize],
@@ -4452,9 +4444,8 @@ fn find_target_kmers_aa_n<const N: usize>(
                                 if let Some((left_pos, target_prot, selfscore)) = &target_protl {
                                     let alts =
                                         left_offset >= 0 && p == left_offset as usize && tstart;
-                                    let runtime_node = bucket_node.into_runtime(kmer_len);
                                     let kmer_prot =
-                                        genetic_code.translate_kmer(&runtime_node, kmer_len, alts);
+                                        genetic_code.translate_kmer_n(&bucket_node, kmer_len, alts);
                                     if !kmer_prot.contains('*')
                                         && score_protein_pair(&kmer_prot, target_prot, delta) as f64
                                             > 0.75 * *selfscore as f64
@@ -4469,9 +4460,8 @@ fn find_target_kmers_aa_n<const N: usize>(
                             {
                                 let node = bucket_node.revcomp(kmer_len);
                                 let alts = p == 0 && tstart;
-                                let runtime_node = node.into_runtime(kmer_len);
                                 let kmer_prot =
-                                    genetic_code.translate_kmer(&runtime_node, kmer_len, alts);
+                                    genetic_code.translate_kmer_n(&node, kmer_len, alts);
                                 if !kmer_prot.contains('*')
                                     && score_protein_pair(&kmer_prot, target_prot, delta) as f64
                                         > 0.75 * *selfscore as f64
@@ -4493,8 +4483,7 @@ fn find_target_kmers_aa_n<const N: usize>(
             for (node, count) in &graph_kmers {
                 if let Some((left_pos, target_prot, selfscore)) = &target_protl {
                     let alts = left_offset >= 0 && p == left_offset as usize && tstart;
-                    let runtime_node = node.into_runtime(kmer_len);
-                    let kmer_prot = genetic_code.translate_kmer(&runtime_node, kmer_len, alts);
+                    let kmer_prot = genetic_code.translate_kmer_n(node, kmer_len, alts);
                     if !kmer_prot.contains('*')
                         && score_protein_pair(&kmer_prot, target_prot, delta) as f64
                             > 0.75 * *selfscore as f64
@@ -4507,8 +4496,7 @@ fn find_target_kmers_aa_n<const N: usize>(
 
                 if let Some((right_pos, target_prot, selfscore)) = &target_protr {
                     let alts = p == 0 && tstart;
-                    let runtime_node = node.into_runtime(kmer_len);
-                    let kmer_prot = genetic_code.translate_kmer(&runtime_node, kmer_len, alts);
+                    let kmer_prot = genetic_code.translate_kmer_n(node, kmer_len, alts);
                     if !kmer_prot.contains('*')
                         && score_protein_pair(&kmer_prot, target_prot, delta) as f64
                             > 0.75 * *selfscore as f64
@@ -4642,7 +4630,7 @@ fn select_next_seed_aa_n<const N: usize>(
         .map(|(node, pos)| (*node, *pos))
 }
 
-impl GuidedAssembler {
+impl<'a> GuidedAssembler<'a> {
     /// Port of `CGuidedAssembler` constructor state setup.
     pub fn new(config: GuidedAssemblerConfig, graph: KmerCount) -> Result<Self, String> {
         let mut config = config;
@@ -4670,7 +4658,7 @@ impl GuidedAssembler {
             graph,
             secondary_graph,
             secondary_graph_shares_primary,
-            raw_reads: Vec::new(),
+            raw_reads: None,
             kmer_hash: Vec::new(),
             gfa_collection: Vec::new(),
         })
@@ -4680,23 +4668,22 @@ impl GuidedAssembler {
     /// construction for both primary and secondary k-mer lengths.
     pub fn from_reads(
         config: GuidedAssemblerConfig,
-        reads: &[ReadPair],
+        reads: &'a mut [ReadPair],
         mem_available_gb: usize,
     ) -> Result<Self, String> {
         let kmer_len = config.kmer_len;
         let secondary_kmer_len = config.secondary_kmer_len;
         let min_count = config.min_count;
         let primary = sorted_counter::count_kmers_sorted(
-            reads,
+            &*reads,
             kmer_len,
             min_count as usize,
             mem_available_gb,
         );
         let mut assembler = Self::new(config, primary)?;
-        assembler.raw_reads = reads.to_vec();
         if !assembler.secondary_graph_shares_primary {
             let secondary = sorted_counter::count_kmers_sorted(
-                reads,
+                &*reads,
                 secondary_kmer_len,
                 min_count as usize,
                 mem_available_gb,
@@ -4707,6 +4694,7 @@ impl GuidedAssembler {
                 min_count,
             )?);
         }
+        assembler.raw_reads = Some(reads);
         Ok(assembler)
     }
 
@@ -4714,7 +4702,7 @@ impl GuidedAssembler {
     /// hash-counter path and `estimated_kmers` sizing.
     pub fn from_reads_with_estimated_kmers(
         config: GuidedAssemblerConfig,
-        reads: &[ReadPair],
+        reads: &'a mut [ReadPair],
         estimated_kmers: usize,
         skip_bloom_filter: bool,
     ) -> Result<Self, String> {
@@ -4723,7 +4711,7 @@ impl GuidedAssembler {
         let min_count = config.min_count;
         let ncores = config.ncores;
         let primary = Self::count_kmers_from_reads_hash(
-            reads,
+            &*reads,
             kmer_len,
             min_count,
             estimated_kmers,
@@ -4731,10 +4719,9 @@ impl GuidedAssembler {
             ncores,
         )?;
         let mut assembler = Self::new(config, primary)?;
-        assembler.raw_reads = reads.to_vec();
         if !assembler.secondary_graph_shares_primary {
             let secondary = Self::count_kmers_from_reads_hash(
-                reads,
+                &*reads,
                 secondary_kmer_len,
                 min_count,
                 estimated_kmers,
@@ -4747,6 +4734,7 @@ impl GuidedAssembler {
                 min_count,
             )?);
         }
+        assembler.raw_reads = Some(reads);
         Ok(assembler)
     }
 
@@ -4883,7 +4871,7 @@ impl GuidedAssembler {
         assembler_job: F,
     ) -> Result<GuidedAssembleSummary, String>
     where
-        F: Fn(&GuidedAssembler, usize, &mut Vec<GfaGraph>) + Sync,
+        F: Fn(&GuidedAssembler<'_>, usize, &mut Vec<GfaGraph>) + Sync,
         T: FnMut(&str) -> Option<(usize, HashSet<u32>)>,
     {
         self.create_graph_hash();
@@ -4917,7 +4905,7 @@ impl GuidedAssembler {
         }
 
         let mut collection = std::mem::take(&mut self.gfa_collection);
-        if !self.raw_reads.is_empty() {
+        if let Some(raw_reads) = self.raw_reads.as_deref_mut() {
             let mut target_min_lens = BTreeMap::new();
             for graph in &collection {
                 if !target_min_lens.contains_key(&graph.target) {
@@ -4926,10 +4914,9 @@ impl GuidedAssembler {
                     }
                 }
             }
-            let mut raw_reads = std::mem::take(&mut self.raw_reads);
             let mut cleaner = GraphCleaner::new(
                 &mut collection,
-                &mut raw_reads,
+                raw_reads,
                 self.config.kmer_len,
                 0.51,
                 self.config.no_reads,
@@ -4938,7 +4925,7 @@ impl GuidedAssembler {
             );
             collection = cleaner.align_colored_graphs(
                 collection,
-                &raw_reads,
+                raw_reads,
                 &target_min_lens,
                 self.config.maxp.max(0) as usize,
                 self.config.not_aligned_len.max(0) as usize,
@@ -5196,8 +5183,8 @@ impl GuidedAssembler {
             graph.enumerate_segments();
             let group = target_groups.entry(graph.target.clone()).or_default();
             *group += 1;
-            for segment in &mut graph.segments {
-                segment.group = *group;
+            for segment in &graph.segments {
+                segment.lock().expect("GFA segment mutex poisoned").group = *group;
             }
         }
     }
@@ -5207,7 +5194,7 @@ impl GuidedAssembler {
             left.target
                 .cmp(&right.target)
                 .then_with(|| right.score.cmp(&left.score))
-                .then_with(|| left.segments.cmp(&right.segments))
+                .then_with(|| Self::sequence_signature(left).cmp(&Self::sequence_signature(right)))
                 .then_with(|| {
                     Self::connection_signature(left).cmp(&Self::connection_signature(right))
                 })
@@ -5253,6 +5240,20 @@ impl GuidedAssembler {
         total
     }
 
+    fn sequence_signature(graph: &GfaGraph) -> Vec<Vec<char>> {
+        graph
+            .segments
+            .iter()
+            .map(|segment| {
+                segment
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .seq
+                    .clone()
+            })
+            .collect()
+    }
+
     fn connection_signature(
         graph: &GfaGraph,
     ) -> Vec<(usize, Vec<Vec<char>>, usize, Vec<Vec<char>>)> {
@@ -5260,15 +5261,18 @@ impl GuidedAssembler {
             .segments
             .iter()
             .map(|segment| {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
                 let right = segment
                     .right_connections
                     .iter()
-                    .filter_map(|&idx| graph.segments.get(idx).map(|seg| seg.seq.clone()))
+                    .filter_map(Weak::upgrade)
+                    .map(|seg| seg.lock().expect("GFA segment mutex poisoned").seq.clone())
                     .collect();
                 let left = segment
                     .left_connections
                     .iter()
-                    .filter_map(|&idx| graph.segments.get(idx).map(|seg| seg.seq.clone()))
+                    .filter_map(Weak::upgrade)
+                    .map(|seg| seg.lock().expect("GFA segment mutex poisoned").seq.clone())
                     .collect();
                 (
                     segment.right_connections.len(),
@@ -5302,10 +5306,7 @@ impl GuidedAssembler {
         } else {
             isize::MIN
         };
-        let max_kmer = KmerN::<N>::from_runtime(&Kmer::from_chars(
-            self.config.kmer_len,
-            std::iter::repeat_n('G', self.config.kmer_len),
-        ));
+        let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(self.config.kmer_len));
 
         for _ in 0..2 {
             let mut kmers = BTreeSet::new();
@@ -5377,74 +5378,6 @@ pub fn load_targets(path: &str) -> Result<Vec<Target>, String> {
     Ok(targets)
 }
 
-/// Index of k-mers from target sequences for fast read mapping
-pub struct TargetKmerIndex {
-    /// Maps k-mer value -> (target_index, position_in_target)
-    index: HashMap<u64, Vec<(usize, usize)>>,
-    kmer_len: usize,
-}
-
-impl TargetKmerIndex {
-    /// Build a k-mer index from target sequences
-    pub fn new(targets: &[Target], kmer_len: usize) -> Self {
-        let mut index: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
-
-        for (ti, target) in targets.iter().enumerate() {
-            if target.sequence.len() < kmer_len {
-                continue;
-            }
-            let seq = target.sequence.to_uppercase();
-            for pos in 0..=seq.len() - kmer_len {
-                let kmer_str = &seq[pos..pos + kmer_len];
-                if kmer_str.chars().all(|c| "ACGT".contains(c)) {
-                    let kmer = Kmer::from_kmer_str(kmer_str);
-                    let val = kmer.get_val();
-                    let rc_val = LargeInt::<1>::new(val).revcomp(kmer_len).get_val();
-                    let canonical = val.min(rc_val);
-                    index.entry(canonical).or_default().push((ti, pos));
-                }
-            }
-        }
-
-        TargetKmerIndex { index, kmer_len }
-    }
-
-    /// Find which targets a read maps to (by shared k-mers)
-    pub fn map_read(&self, read: &str) -> Vec<(usize, usize)> {
-        // Returns: Vec<(target_index, num_shared_kmers)>
-        let mut hits: HashMap<usize, usize> = HashMap::new();
-
-        if read.len() < self.kmer_len {
-            return Vec::new();
-        }
-
-        let read_upper = read.to_uppercase();
-        for pos in 0..=read_upper.len() - self.kmer_len {
-            let kmer_str = &read_upper[pos..pos + self.kmer_len];
-            if kmer_str.chars().all(|c| "ACGT".contains(c)) {
-                let kmer = Kmer::from_kmer_str(kmer_str);
-                let val = kmer.get_val();
-                let rc_val = LargeInt::<1>::new(val).revcomp(self.kmer_len).get_val();
-                let canonical = val.min(rc_val);
-                if let Some(positions) = self.index.get(&canonical) {
-                    for &(ti, _) in positions {
-                        *hits.entry(ti).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-
-        let mut result: Vec<(usize, usize)> = hits.into_iter().collect();
-        result.sort_by(|a, b| b.1.cmp(&a.1));
-        result
-    }
-
-    /// Number of indexed k-mers
-    pub fn size(&self) -> usize {
-        self.index.len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5460,33 +5393,6 @@ mod tests {
         let targets = load_targets(fasta.to_str().unwrap()).unwrap();
         assert_eq!(targets.len(), 200);
         assert_eq!(targets[0].sequence.len(), 100);
-    }
-
-    #[test]
-    fn test_target_kmer_index() {
-        let targets = vec![Target {
-            name: "ref1".to_string(),
-            sequence: "ACGTACGTACGTACGTACGTACGT".to_string(),
-        }];
-        let index = TargetKmerIndex::new(&targets, 21);
-        assert!(index.size() > 0);
-
-        // A read that matches should map to target 0
-        let hits = index.map_read("ACGTACGTACGTACGTACGTACGT");
-        assert!(!hits.is_empty());
-        assert_eq!(hits[0].0, 0);
-    }
-
-    #[test]
-    fn test_no_match() {
-        let targets = vec![Target {
-            name: "ref1".to_string(),
-            sequence: "AAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
-        }];
-        let index = TargetKmerIndex::new(&targets, 21);
-        let hits = index.map_read("TTTTTTTTTTTTTTTTTTTTTTTTT");
-        // Revcomp of T...T is A...A, so it SHOULD match
-        assert!(!hits.is_empty());
     }
 
     fn kmer_count_from_entries(kmer_len: usize, entries: &[(&str, u64)]) -> KmerCount {
@@ -5527,20 +5433,21 @@ mod tests {
         .unwrap();
 
         let mut gfa = GfaGraph::new_with_target("target1".to_string(), 3);
-        gfa.segments
-            .push(GfaSegment::new("AAACC".chars().collect()));
+        gfa.push_segment_back(GfaSegment::new("AAACC".chars().collect()));
         let target_words = HashSet::from([encode_skesa_nt_word("AAA")]);
 
         let graphs = postprocess_guided_gfa(gfa, &assembler, 1, &target_words);
 
         assert_eq!(graphs.len(), 1);
+        let segment = graphs[0].segments.front().expect("GFA segment");
+        let segment = segment.lock().expect("GFA segment mutex poisoned");
         assert!(
-            graphs[0].segments[0].kmer_count > 0,
+            segment.kmer_count > 0,
             "AssemblerJob must populate coverage before GraphCleaner"
         );
         assert!(
-            !graphs[0].segments[0].left_kmers.iter().all(Vec::is_empty)
-                || !graphs[0].segments[0].right_kmers.iter().all(Vec::is_empty),
+            !segment.left_kmers.iter().all(Vec::is_empty)
+                || !segment.right_kmers.iter().all(Vec::is_empty),
             "AssemblerJob must populate per-base k-mer evidence"
         );
     }
@@ -5580,10 +5487,11 @@ mod tests {
             segment.group = 2;
             segment.num = num;
             segment.kmer_count = count;
-            gfa.segments.push(segment);
+            gfa.push_segment_back(segment);
         }
-        gfa.link_segments(0, 1);
-        gfa.link_segments(1, 2);
+        let segments: Vec<_> = gfa.segments.iter().cloned().collect();
+        GfaGraph::link_segments(&segments[0], &segments[1]);
+        GfaGraph::link_segments(&segments[1], &segments[2]);
         assembler.gfa_collection.push(gfa);
 
         let mut gfa_out = Vec::new();
@@ -5639,7 +5547,7 @@ mod tests {
                     segment.group = 1;
                     segment.num = thr as i32 + 1;
                     segment.kmer_count = 3;
-                    graph.segments.push(segment);
+                    graph.push_segment_back(segment);
                     graph.k_signature.push(thr + 1);
                     rslts.push(graph);
                 },
@@ -5650,8 +5558,26 @@ mod tests {
         assert_eq!(summary.graph_count_before_cleanup, 2);
         assert_eq!(summary.graph_count_after_cleanup, 2);
         assert_eq!(assembler.gfa_collection.len(), 2);
-        assert_eq!(assembler.gfa_collection[0].segments[0].group, 1);
-        assert_eq!(assembler.gfa_collection[1].segments[0].group, 2);
+        assert_eq!(
+            assembler.gfa_collection[0]
+                .segments
+                .front()
+                .expect("GFA segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .group,
+            1
+        );
+        assert_eq!(
+            assembler.gfa_collection[1]
+                .segments
+                .front()
+                .expect("GFA segment")
+                .lock()
+                .expect("GFA segment mutex poisoned")
+                .group,
+            2
+        );
     }
 
     #[test]
@@ -5692,9 +5618,9 @@ mod tests {
                     right.group = 1;
                     right.num = 2;
                     right.kmer_count = 6;
-                    graph.segments.push(left);
-                    graph.segments.push(right);
-                    graph.link_segments(0, 1);
+                    let left = graph.push_segment_back(left);
+                    let right = graph.push_segment_back(right);
+                    GfaGraph::link_segments(&left, &right);
                     graph.k_signature = vec![1, 2, 3];
                     rslts.push(graph);
                 },
@@ -5751,9 +5677,9 @@ mod tests {
             min_count: 1,
             ..GuidedAssemblerConfig::default()
         };
-        let reads = read_pairs_from_unpaired(&["AAACCC"]);
+        let mut reads = read_pairs_from_unpaired(&["AAACCC"]);
 
-        let assembler = GuidedAssembler::from_reads(config, &reads, 32).unwrap();
+        let assembler = GuidedAssembler::from_reads(config, &mut reads, 32).unwrap();
 
         assert_eq!(assembler.graph.kmer_len(), 3);
         assert!(assembler.graph.size() > 0);
@@ -5770,10 +5696,11 @@ mod tests {
             graph_is_stranded: true,
             ..GuidedAssemblerConfig::default()
         };
-        let reads = read_pairs_from_unpaired(&["AAACCC", "AAACCC", "GGGTTT"]);
+        let mut reads = read_pairs_from_unpaired(&["AAACCC", "AAACCC", "GGGTTT"]);
 
         let assembler =
-            GuidedAssembler::from_reads_with_estimated_kmers(config, &reads, 1_000, false).unwrap();
+            GuidedAssembler::from_reads_with_estimated_kmers(config, &mut reads, 1_000, false)
+                .unwrap();
         let bins = sorted_counter::get_bins(&assembler.graph);
         let graph = SortedDbGraph::new(&assembler.graph, &bins, true, 0.0);
         let node = graph.get_node(&Kmer::from_kmer_str("AAA"));
@@ -5790,9 +5717,9 @@ mod tests {
             min_count: 1,
             ..GuidedAssemblerConfig::default()
         };
-        let reads = read_pairs_from_unpaired(&["AAACCC"]);
+        let mut reads = read_pairs_from_unpaired(&["AAACCC"]);
 
-        let assembler = GuidedAssembler::from_reads(config, &reads, 32).unwrap();
+        let assembler = GuidedAssembler::from_reads(config, &mut reads, 32).unwrap();
 
         let secondary = assembler.secondary_graph.as_ref().unwrap();
         assert!(!assembler.secondary_graph_shares_primary);
@@ -6014,18 +5941,24 @@ mod tests {
 
         assembler.assemble_graphs_with(|thr, rslts| {
             let mut graph = GfaGraph::new();
-            graph
-                .segments
-                .push(crate::gfa::GfaSegment::new(vec![char::from(
-                    b'A' + thr as u8,
-                )]));
+            graph.push_segment_back(crate::gfa::GfaSegment::new(vec![char::from(
+                b'A' + thr as u8,
+            )]));
             rslts.push(graph);
         });
 
         let seqs: Vec<String> = assembler
             .gfa_collection
             .iter()
-            .map(|graph| graph.segments[0].sequence_string())
+            .map(|graph| {
+                graph
+                    .segments
+                    .front()
+                    .expect("GFA segment")
+                    .lock()
+                    .expect("GFA segment mutex poisoned")
+                    .sequence_string()
+            })
             .collect();
         assert_eq!(seqs, vec!["A", "B", "C"]);
     }
@@ -6113,8 +6046,8 @@ mod tests {
             graph_is_stranded: true,
             ..GuidedAssemblerConfig::default()
         };
-        let read_pairs = read_pairs_from_unpaired(&reads);
-        let mut assembler = GuidedAssembler::from_reads(config, &read_pairs, 32).unwrap();
+        let mut read_pairs = read_pairs_from_unpaired(&reads);
+        let mut assembler = GuidedAssembler::from_reads(config, &mut read_pairs, 32).unwrap();
         assembler.create_graph_hash();
         let first_target_kmer = &target[..assembler.config.kmer_len];
         let first_seed_word = encode_skesa_nt_word(
@@ -6880,8 +6813,8 @@ mod tests {
             drop_off: 300,
             ..GuidedAssemblerConfig::default()
         };
-        let read_pairs = read_pairs_from_unpaired(&reads);
-        let mut assembler = GuidedAssembler::from_reads(config, &read_pairs, 32).unwrap();
+        let mut read_pairs = read_pairs_from_unpaired(&reads);
+        let mut assembler = GuidedAssembler::from_reads(config, &mut read_pairs, 32).unwrap();
         assembler.create_graph_hash();
         let mut hash_target = GuidedTarget::new(target.to_string(), target.len() * 3 / 2);
         let discovery = find_target_kmers_aa(
@@ -6940,6 +6873,7 @@ mod tests {
             .segments
             .iter()
             .map(|segment| {
+                let segment = segment.lock().expect("GFA segment mutex poisoned");
                 (
                     segment.len(),
                     segment.left_len,

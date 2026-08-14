@@ -92,6 +92,29 @@ pub struct SnpResult {
     pub diff_len: usize,
 }
 
+/// Precision-selected SNP discovery result for compact internal callers.
+pub(crate) struct SnpResultN<const N: usize> {
+    pub(crate) variants: Vec<Variation>,
+    pub(crate) convergence_kmer: Option<KmerN<N>>,
+    pub(crate) shift: usize,
+    pub(crate) intrusion_node: Option<KmerN<N>>,
+    pub(crate) diff_len: usize,
+}
+
+impl<const N: usize> SnpResultN<N> {
+    fn into_runtime(self, kmer_len: usize) -> SnpResult {
+        SnpResult {
+            variants: self.variants,
+            convergence_kmer: self
+                .convergence_kmer
+                .map(|kmer| kmer.into_runtime(kmer_len)),
+            shift: self.shift,
+            intrusion_node: self.intrusion_node.map(|kmer| kmer.into_runtime(kmer_len)),
+            diff_len: self.diff_len,
+        }
+    }
+}
+
 fn raw_successors_n<const N: usize>(
     kmers: &KmerCount,
     current: &KmerN<N>,
@@ -473,6 +496,7 @@ pub fn discover_snp_full(
             low_count,
             is_stranded,
         )
+        .map(|result| result.into_runtime(kmer_len))
     })
 }
 
@@ -484,7 +508,7 @@ fn discover_snp_full_n<const N: usize>(
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
-) -> Option<SnpResult> {
+) -> Option<SnpResultN<N>> {
     let successors: Vec<_> = successors
         .iter()
         .map(|(kmer, abundance, nt)| (KmerN::from_runtime(kmer), *abundance, *nt))
@@ -508,7 +532,7 @@ fn discover_snp_full_from_n<const N: usize>(
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
-) -> Option<SnpResult> {
+) -> Option<SnpResultN<N>> {
     if max_extent == 0 || successors.is_empty() {
         return None;
     }
@@ -614,7 +638,7 @@ fn discover_snp_full_from_n<const N: usize>(
         }
     }
 
-    let convergence_kmer = live[0].last().map(|b| b.kmer.into_runtime(kmer_len));
+    let convergence_kmer = live[0].last().map(|b| b.kmer);
 
     // Empty-variant repeat case (graphdigger.hpp:2329-2376). This only
     // looks at trailing bases within the variants themselves; the full
@@ -657,13 +681,13 @@ fn discover_snp_full_from_n<const N: usize>(
     // first variant (one base earlier than the convergence kmer per shift base).
     let intrusion_node = if shift > 0 && !live.is_empty() && live[0].len() > shift {
         let idx = live[0].len() - 1 - shift;
-        Some(live[0][idx].kmer.into_runtime(kmer_len))
+        Some(live[0][idx].kmer)
     } else {
         None
     };
     let diff_len = max_len.saturating_sub(min_len);
 
-    Some(SnpResult {
+    Some(SnpResultN {
         variants,
         convergence_kmer,
         shift,
@@ -717,7 +741,25 @@ pub fn discover_snp_cluster_full(
             low_count,
             is_stranded,
         )
+        .map(|result| result.into_runtime(kmer_len))
     })
+}
+
+pub(crate) fn discover_snp_cluster_n<const N: usize>(
+    kmers: &KmerCount,
+    initial_successors: &[(KmerN<N>, u64, char)],
+    kmer_len: usize,
+    max_extent: usize,
+) -> Option<SnpResultN<N>> {
+    discover_snp_cluster_full_n::<N>(
+        kmers,
+        initial_successors,
+        kmer_len,
+        max_extent,
+        0.1,
+        2,
+        true,
+    )
 }
 
 fn discover_snp_cluster_full_n<const N: usize>(
@@ -728,10 +770,10 @@ fn discover_snp_cluster_full_n<const N: usize>(
     fraction: f64,
     low_count: usize,
     is_stranded: bool,
-) -> Option<SnpResult> {
+) -> Option<SnpResultN<N>> {
     let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
 
-    let mut rslt: Option<SnpResult> = None;
+    let mut rslt: Option<SnpResultN<N>> = None;
     let mut dist_to_snp = 0usize;
     let mut current_successors: Vec<(KmerN<N>, u64, char)> = initial_successors.to_vec();
 
@@ -822,7 +864,7 @@ fn discover_snp_cluster_full_n<const N: usize>(
         let Some(convergence_kmer) = r.convergence_kmer else {
             break;
         };
-        let mut node = KmerN::<N>::from_runtime(&convergence_kmer);
+        let mut node = convergence_kmer;
         let mut fork = false;
         while dist_to_snp < 2 * kmer_len {
             let mut succs = raw_successors_n(kmers, &node, kmer_len, &max_kmer, low_count);

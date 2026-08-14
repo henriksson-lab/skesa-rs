@@ -116,6 +116,11 @@ pub trait DBGraph {
     /// Find a k-mer in the graph, returning its node
     fn get_node(&self, kmer: &Kmer) -> Self::Node;
 
+    /// Find a precision-selected k-mer in the graph, returning its node.
+    fn get_node_n<const N: usize>(&self, kmer: &KmerN<N>) -> Self::Node {
+        self.get_node(&kmer.into_runtime(self.kmer_len()))
+    }
+
     /// Get the abundance (count) of a k-mer at a node
     fn abundance(&self, node: &Self::Node) -> i32;
 
@@ -303,6 +308,30 @@ impl DBGraph for SortedDbGraph<'_> {
                 }
             } else {
                 let idx = self.kmers.find(&rkmer);
+                if idx == self.kmers.size() {
+                    SortedNode::invalid()
+                } else {
+                    SortedNode(2 * (idx + 1) + 1)
+                }
+            }
+        }
+    }
+
+    fn get_node_n<const N: usize>(&self, kmer: &KmerN<N>) -> Self::Node {
+        let kmer_len = self.kmers.kmer_len();
+        if kmer_len <= 32 {
+            self.get_node_val(kmer.get_val())
+        } else {
+            let rkmer = kmer.revcomp(kmer_len);
+            if *kmer < rkmer {
+                let idx = self.kmers.find_n(kmer);
+                if idx == self.kmers.size() {
+                    SortedNode::invalid()
+                } else {
+                    SortedNode(2 * (idx + 1))
+                }
+            } else {
+                let idx = self.kmers.find_n(&rkmer);
                 if idx == self.kmers.size() {
                     SortedNode::invalid()
                 } else {

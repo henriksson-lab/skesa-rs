@@ -388,6 +388,32 @@ impl KmerCount {
         }
     }
 
+    /// Push a precision-selected kmer-count pair.
+    pub(crate) fn push_back_n<const N: usize>(&mut self, kmer: &KmerN<N>, count: u64) {
+        assert_eq!(self.precision, N);
+        match &mut self.storage {
+            Storage::Flat(v) => v.push((kmer.get_val(), count)),
+            Storage::Words2(v) => v.push((copy_words::<2>(kmer.as_words()), count)),
+            Storage::Words3(v) => v.push((copy_words::<3>(kmer.as_words()), count)),
+            Storage::Words4(v) => v.push((copy_words::<4>(kmer.as_words()), count)),
+            Storage::Words5(v) => v.push((copy_words::<5>(kmer.as_words()), count)),
+            Storage::Words6(v) => v.push((copy_words::<6>(kmer.as_words()), count)),
+            Storage::Words7(v) => v.push((copy_words::<7>(kmer.as_words()), count)),
+            Storage::Words8(v) => v.push((copy_words::<8>(kmer.as_words()), count)),
+            Storage::Words9(v) => v.push((copy_words::<9>(kmer.as_words()), count)),
+            Storage::Words10(v) => v.push((copy_words::<10>(kmer.as_words()), count)),
+            Storage::Words11(v) => v.push((copy_words::<11>(kmer.as_words()), count)),
+            Storage::Words12(v) => v.push((copy_words::<12>(kmer.as_words()), count)),
+            Storage::Words13(v) => v.push((copy_words::<13>(kmer.as_words()), count)),
+            Storage::Words14(v) => v.push((copy_words::<14>(kmer.as_words()), count)),
+            Storage::Words15(v) => v.push((copy_words::<15>(kmer.as_words()), count)),
+            Storage::Words16(v) => v.push((copy_words::<16>(kmer.as_words()), count)),
+            Storage::General(v) => {
+                v.push((kmer.as_words().to_vec().into_boxed_slice(), count));
+            }
+        }
+    }
+
     /// Push a flat (u64_val, count) pair directly. Only valid for precision=1.
     #[inline]
     pub fn push_flat(&mut self, val: u64, count: u64) {

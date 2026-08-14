@@ -1,7 +1,7 @@
 //! NCBI genetic code tables for codon-to-amino-acid translation.
 //! Port of SKESA's genetic_code.hpp.
 
-use crate::kmer::Kmer;
+use crate::kmer::{Kmer, KmerN};
 
 /// A genetic code table entry: (amino_acids, starts_stops, code_number, name)
 pub struct TableInfo {
@@ -112,6 +112,36 @@ impl GeneticCode {
 
     /// Translate a SKESA-encoded k-mer to protein.
     pub fn translate_kmer(&self, kmer: &Kmer, kmer_len: usize, use_alts: bool) -> String {
+        let mut prot = String::new();
+        let Some(mut i) = kmer_len.checked_sub(3) else {
+            return prot;
+        };
+
+        if use_alts && self.is_start_skesa(kmer.codon(i)) {
+            prot.push('M');
+            let Some(next_i) = i.checked_sub(3) else {
+                return prot;
+            };
+            i = next_i;
+        }
+
+        loop {
+            prot.push(self.translate_skesa_codon(kmer.codon(i)));
+            let Some(next_i) = i.checked_sub(3) else {
+                break;
+            };
+            i = next_i;
+        }
+        prot
+    }
+
+    /// Translate a precision-selected SKESA-encoded k-mer to protein.
+    pub fn translate_kmer_n<const N: usize>(
+        &self,
+        kmer: &KmerN<N>,
+        kmer_len: usize,
+        use_alts: bool,
+    ) -> String {
         let mut prot = String::new();
         let Some(mut i) = kmer_len.checked_sub(3) else {
             return prot;

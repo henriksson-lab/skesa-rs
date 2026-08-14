@@ -2004,7 +2004,7 @@ fn connect_and_extend_contigs_n<const N: usize>(
         return;
     }
 
-    let max_kmer = crate::kmer::Kmer::from_chars(kmer_len, std::iter::repeat_n('G', kmer_len));
+    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
 
     let good_node = |kmer: KmerN<N>| -> bool {
         let rc = kmer.revcomp(kmer_len);
@@ -2081,9 +2081,9 @@ fn connect_and_extend_contigs_n<const N: usize>(
                 .expect("connect/extend parent has full right kmer");
             let last_kmer_n = KmerN::<N>::from_runtime(&last_kmer);
             if good_node_fn(last_kmer_n) && !is_mult_contig_fn(last_kmer_n) {
-                let right_ext = graph_digger::extend_right_for_connect(
+                let right_ext = graph_digger::extend_right_for_connect_n(
                     kmers,
-                    &last_kmer,
+                    &last_kmer_n,
                     kmer_len,
                     max_kmer_ref,
                     visited_ref,
@@ -2127,7 +2127,9 @@ fn connect_and_extend_contigs_n<const N: usize>(
                             contig_idx,
                             takeoff,
                             &right_ext.sequence,
-                            right_ext.last_kmer,
+                            right_ext
+                                .last_kmer
+                                .map(|last_kmer| last_kmer.into_runtime(kmer_len)),
                             kmer_len,
                         );
                         if debug_connect_extend_enabled() {
@@ -2158,9 +2160,9 @@ fn connect_and_extend_contigs_n<const N: usize>(
             let allowed_left_intrusion = parent.seq.chunk_len_max(0).saturating_sub(kmer_len);
             let first_kmer_n = KmerN::<N>::from_runtime(&first_kmer);
             if good_node_fn(first_kmer_n) && !is_mult_contig_fn(first_kmer_n) {
-                let left_ext = graph_digger::extend_left_for_connect(
+                let left_ext = graph_digger::extend_left_for_connect_n(
                     kmers,
-                    &first_kmer,
+                    &first_kmer_n,
                     kmer_len,
                     max_kmer_ref,
                     visited_ref,
@@ -2204,7 +2206,9 @@ fn connect_and_extend_contigs_n<const N: usize>(
                             contig_idx,
                             takeoff,
                             &left_ext.sequence,
-                            left_ext.last_kmer,
+                            left_ext
+                                .last_kmer
+                                .map(|last_kmer| last_kmer.into_runtime(kmer_len)),
                             kmer_len,
                         );
                         if debug_connect_extend_enabled() {

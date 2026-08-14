@@ -1,7 +1,7 @@
 use crate::assembler::{build_same_k_node_state, NODE_STATE_MULTI_CONTIG};
 use crate::contig::ContigSequence;
 use crate::counter::KmerCount;
-use crate::kmer::KmerN;
+use crate::kmer::{kmer_n_hash_map_with_capacity, KmerN, KmerNHashMap};
 use crate::read_holder::{ReadHolder, StringIterator};
 use crate::reads_getter::ReadPair;
 /// Read cleaning: remove reads that fully map inside assembled contigs.
@@ -11,9 +11,10 @@ use crate::reads_getter::ReadPair;
 /// After assembly, reads that fully map within assembled contigs are removed
 /// from the read set. This improves subsequent iteration quality by focusing
 /// on reads that extend beyond current contigs.
-use std::collections::HashMap;
-use std::collections::HashSet;
+type CleanupKmerSet<const N: usize> = KmerNHashMap<N, ()>;
+type CleanupKmerToContig<const N: usize> = KmerNHashMap<N, KmerPosition>;
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum CleanupKmerKey {
     Flat(u64),
@@ -60,51 +61,28 @@ fn cleanup_key_from_canonical(canonical: crate::kmer::Kmer, precision: usize) ->
 }
 
 #[cfg(test)]
-fn canonical_kmer_key(kmer: crate::kmer::Kmer, kmer_len: usize) -> CleanupKmerKey {
-    let precision = kmer_len.div_ceil(32);
+fn canonical_kmer_n1(kmer: &str) -> KmerN<1> {
+    let kmer_len = kmer.len();
+    let kmer = KmerN::<1>::from_kmer_str(kmer);
     let rkmer = kmer.revcomp(kmer_len);
-    let canonical = if kmer < rkmer { kmer } else { rkmer };
-    cleanup_key_from_canonical(canonical, precision)
-}
-
-fn cleanup_key_from_canonical_n<const N: usize>(canonical: KmerN<N>) -> CleanupKmerKey {
-    if N == 1 {
-        CleanupKmerKey::Flat(canonical.get_val())
+    if kmer < rkmer {
+        kmer
     } else {
-        debug_assert!(N <= 16);
-        let mut inline_words = [0; 16];
-        inline_words[..N].copy_from_slice(canonical.as_words());
-        CleanupKmerKey::Words {
-            words: inline_words,
-            len: N,
-        }
+        rkmer
     }
 }
 
-fn canonical_kmer_key_n<const N: usize>(
-    kmer: KmerN<N>,
-    kmer_len: usize,
-) -> (CleanupKmerKey, KmerN<N>, bool) {
+fn canonical_kmer_key_n<const N: usize>(kmer: KmerN<N>, kmer_len: usize) -> (KmerN<N>, bool) {
     let rkmer = kmer.revcomp(kmer_len);
     let is_direct = kmer <= rkmer;
     let canonical = if is_direct { kmer } else { rkmer };
-    (
-        cleanup_key_from_canonical_n(canonical),
-        canonical,
-        is_direct,
-    )
-}
-
-fn collect_sequence_kmers(seq: &[char], kmer_len: usize, out: &mut HashSet<CleanupKmerKey>) {
-    crate::dispatch_kmer_precision!(kmer_len, |N| {
-        collect_sequence_kmers_n::<N>(seq, kmer_len, out)
-    })
+    (canonical, is_direct)
 }
 
 fn collect_sequence_kmers_n<const N: usize>(
     seq: &[char],
     kmer_len: usize,
-    out: &mut HashSet<CleanupKmerKey>,
+    out: &mut CleanupKmerSet<N>,
 ) {
     if seq.len() < kmer_len {
         return;
@@ -113,8 +91,8 @@ fn collect_sequence_kmers_n<const N: usize>(
     rh.push_back_chars(seq);
     let mut ki = rh.kmer_iter(kmer_len);
     while !ki.at_end() {
-        let (key, _, _) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
-        out.insert(key);
+        let (canonical, _) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
+        out.insert(canonical, ());
         ki.advance();
     }
 }
@@ -174,26 +152,29 @@ fn remove_short_uniq_intervals_for_seed_cleanup(contig: &mut ContigSequence, min
     }
 }
 
-fn build_seed_kmer_set(contigs: &[ContigSequence], kmer_len: usize) -> HashSet<CleanupKmerKey> {
-    let mut seed_kmers = HashSet::new();
+fn build_seed_kmer_set_n<const N: usize>(
+    contigs: &[ContigSequence],
+    kmer_len: usize,
+) -> CleanupKmerSet<N> {
+    let mut seed_kmers = CleanupKmerSet::default();
     for mut seed in contigs.iter().cloned() {
         if seed.len_min() < kmer_len {
             continue;
         }
         remove_short_uniq_intervals_for_seed_cleanup(&mut seed, kmer_len);
         if seed.len() == 1 {
-            collect_sequence_kmers(&seed.chunk(0)[0], kmer_len, &mut seed_kmers);
+            collect_sequence_kmers_n::<N>(&seed.chunk(0)[0], kmer_len, &mut seed_kmers);
             continue;
         }
 
         for i in (0..seed.len()).rev().step_by(2) {
             if i == seed.len() - 1 {
                 if seed.chunk_len_max(i) >= kmer_len {
-                    collect_sequence_kmers(&seed.chunk(i)[0], kmer_len, &mut seed_kmers);
+                    collect_sequence_kmers_n::<N>(&seed.chunk(i)[0], kmer_len, &mut seed_kmers);
                 }
             } else {
                 if seed.chunk_len_max(i) >= kmer_len {
-                    collect_sequence_kmers(&seed.chunk(i)[0], kmer_len, &mut seed_kmers);
+                    collect_sequence_kmers_n::<N>(&seed.chunk(i)[0], kmer_len, &mut seed_kmers);
                 }
                 for variant in seed.chunk(i + 1) {
                     let left = seed.chunk_len_max(i).min(kmer_len.saturating_sub(1));
@@ -207,34 +188,12 @@ fn build_seed_kmer_set(contigs: &[ContigSequence], kmer_len: usize) -> HashSet<C
                     if right > 0 {
                         seq.extend_from_slice(&seed.chunk(i + 2)[0][..right]);
                     }
-                    collect_sequence_kmers(&seq, kmer_len, &mut seed_kmers);
+                    collect_sequence_kmers_n::<N>(&seq, kmer_len, &mut seed_kmers);
                 }
             }
         }
     }
     seed_kmers
-}
-
-/// Build a k-mer → contig position map from assembled contigs.
-/// Each k-mer maps to its position in the first contig it appears in.
-fn build_kmer_to_contig_map(
-    contigs: &[ContigSequence],
-    seed_contigs: &[ContigSequence],
-    kmer_len: usize,
-    min_contig_len: usize,
-    unique_only: bool,
-    graph: Option<CleanupGraphParams<'_>>,
-) -> HashMap<CleanupKmerKey, KmerPosition> {
-    crate::dispatch_kmer_precision!(kmer_len, |N| {
-        build_kmer_to_contig_map_n::<N>(
-            contigs,
-            seed_contigs,
-            kmer_len,
-            min_contig_len,
-            unique_only,
-            graph,
-        )
-    })
 }
 
 fn build_kmer_to_contig_map_n<const N: usize>(
@@ -244,11 +203,11 @@ fn build_kmer_to_contig_map_n<const N: usize>(
     min_contig_len: usize,
     unique_only: bool,
     graph: Option<CleanupGraphParams<'_>>,
-) -> HashMap<CleanupKmerKey, KmerPosition> {
+) -> CleanupKmerToContig<N> {
     use rayon::prelude::*;
 
     let mut eligible_contigs = Vec::with_capacity(contigs.len());
-    let seed_kmers = build_seed_kmer_set(seed_contigs, kmer_len);
+    let seed_kmers = build_seed_kmer_set_n::<N>(seed_contigs, kmer_len);
 
     for (contig_idx, contig) in contigs.iter().enumerate() {
         if contig.len() != 1 || contig.len_min() < min_contig_len {
@@ -260,7 +219,7 @@ fn build_kmer_to_contig_map_n<const N: usize>(
     let graph_multicontig_state =
         graph.map(|graph_params| build_same_k_node_state(contigs, graph_params.kmers, kmer_len));
 
-    let mut local_results: Vec<(usize, Vec<(CleanupKmerKey, KmerPosition)>)> = eligible_contigs
+    let mut local_results: Vec<(usize, Vec<(KmerN<N>, KmerPosition)>)> = eligible_contigs
         .par_iter()
         .fold(Vec::new, |mut local_results, &contig_idx| {
             let contig = &contigs[contig_idx];
@@ -284,12 +243,12 @@ fn build_kmer_to_contig_map_n<const N: usize>(
             } else {
                 (seq.len() - kmer_len) as i32
             };
-            let mut contig_entries: Vec<(CleanupKmerKey, KmerPosition)> =
+            let mut contig_entries: Vec<(KmerN<N>, KmerPosition)> =
                 Vec::with_capacity(seq.len() - kmer_len + 1);
             let mut found_repeat = false;
 
             while !ki.at_end() {
-                let (key, canonical, is_direct) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
+                let (canonical, is_direct) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
 
                 if let Some(graph_params) = graph {
                     let idx = graph_params.kmers.find_n(&canonical);
@@ -309,9 +268,9 @@ fn build_kmer_to_contig_map_n<const N: usize>(
                     }
                 }
 
-                if !seed_kmers.contains(&key) {
+                if !seed_kmers.contains_key(&canonical) {
                     contig_entries.push((
-                        key,
+                        canonical,
                         KmerPosition {
                             position: pos,
                             is_direct,
@@ -340,7 +299,7 @@ fn build_kmer_to_contig_map_n<const N: usize>(
     let total_entries = local_results.iter().map(|(_, entries)| entries.len()).sum();
 
     if !unique_only {
-        let mut map = HashMap::with_capacity(total_entries);
+        let mut map = kmer_n_hash_map_with_capacity(total_entries);
         for (_, contig_entries) in local_results {
             for (key, pos_info) in contig_entries {
                 map.entry(key).or_insert(pos_info);
@@ -349,15 +308,15 @@ fn build_kmer_to_contig_map_n<const N: usize>(
         return map;
     }
 
-    let mut key_counts: HashMap<CleanupKmerKey, usize> = HashMap::with_capacity(total_entries);
-    let mut entries: Vec<(CleanupKmerKey, KmerPosition)> = Vec::with_capacity(total_entries);
+    let mut key_counts: KmerNHashMap<N, usize> = kmer_n_hash_map_with_capacity(total_entries);
+    let mut entries: Vec<(KmerN<N>, KmerPosition)> = Vec::with_capacity(total_entries);
     for (_, contig_entries) in local_results {
         for (key, pos_info) in contig_entries {
-            *key_counts.entry(key.clone()).or_insert(0) += 1;
+            *key_counts.entry(key).or_insert(0) += 1;
             entries.push((key, pos_info));
         }
     }
-    let mut map = HashMap::with_capacity(entries.len());
+    let mut map = kmer_n_hash_map_with_capacity(entries.len());
     for (key, pos_info) in entries {
         if !unique_only || key_counts.get(&key) == Some(&1usize) {
             map.insert(key, pos_info);
@@ -373,7 +332,7 @@ fn build_kmer_to_contig_map_n<const N: usize>(
 fn find_read_position(
     read_seq: &str,
     kmer_len: usize,
-    map: &HashMap<CleanupKmerKey, KmerPosition>,
+    map: &CleanupKmerToContig<1>,
     contigs: &[ContigSequence],
 ) -> Option<(i32, i32, usize)> {
     if read_seq.len() < kmer_len {
@@ -383,25 +342,14 @@ fn find_read_position(
     let mut rh = ReadHolder::new(false);
     rh.push_back_str(read_seq);
     let si = rh.string_iter();
-    find_read_position_iter(&si, kmer_len, map, contigs)
+    find_read_position_iter_n::<1>(&si, kmer_len, map, contigs)
 }
 
 /// Find where a read maps in the contig map without materializing the read.
-fn find_read_position_iter(
-    read: &StringIterator<'_>,
-    kmer_len: usize,
-    map: &HashMap<CleanupKmerKey, KmerPosition>,
-    contigs: &[ContigSequence],
-) -> Option<(i32, i32, usize)> {
-    crate::dispatch_kmer_precision!(kmer_len, |N| {
-        find_read_position_iter_n::<N>(read, kmer_len, map, contigs)
-    })
-}
-
 fn find_read_position_iter_n<const N: usize>(
     read: &StringIterator<'_>,
     kmer_len: usize,
-    map: &HashMap<CleanupKmerKey, KmerPosition>,
+    map: &CleanupKmerToContig<N>,
     contigs: &[ContigSequence],
 ) -> Option<(i32, i32, usize)> {
     let read_len = read.read_len();
@@ -417,9 +365,9 @@ fn find_read_position_iter_n<const N: usize>(
 
     for _ in 0..num_kmers {
         knum -= 1;
-        let (key, _, is_direct) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
+        let (canonical, is_direct) = canonical_kmer_key_n(ki.get_n::<N>(), kmer_len);
 
-        if let Some(pos_info) = map.get(&key) {
+        if let Some(pos_info) = map.get(&canonical) {
             if pos_info.position < 0 {
                 ki.advance();
                 continue;
@@ -496,7 +444,7 @@ fn check_and_clip_read_lite_n<const N: usize>(
     let mut good_node_at: Vec<bool> = Vec::with_capacity(num_kmers);
     for ek in 0..num_kmers {
         let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[ek..ek + kmer_len]);
-        let (_, canonical, _) = canonical_kmer_key_n(kmer, kmer_len);
+        let (canonical, _) = canonical_kmer_key_n(kmer, kmer_len);
         let idx = kmers.find_n(&canonical);
         let good = if idx >= kmers.size() {
             false
@@ -649,11 +597,35 @@ pub fn clean_reads(
     insert_size: usize,
     graph: Option<CleanupGraphParams<'_>>,
 ) -> Vec<ReadPair> {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        clean_reads_n::<N>(
+            reads,
+            contigs,
+            seed_contigs,
+            kmer_len,
+            min_contig_len,
+            margin,
+            insert_size,
+            graph,
+        )
+    })
+}
+
+fn clean_reads_n<const N: usize>(
+    reads: &[ReadPair],
+    contigs: &[ContigSequence],
+    seed_contigs: &[ContigSequence],
+    kmer_len: usize,
+    min_contig_len: usize,
+    margin: usize,
+    insert_size: usize,
+    graph: Option<CleanupGraphParams<'_>>,
+) -> Vec<ReadPair> {
     if contigs.is_empty() {
         return reads.to_vec();
     }
 
-    let map = build_kmer_to_contig_map(
+    let map = build_kmer_to_contig_map_n::<N>(
         contigs,
         seed_contigs,
         kmer_len,
@@ -693,7 +665,8 @@ pub fn clean_reads(
 
                     if read1_len < kmer_len || read2_len < kmer_len {
                         if read1_len >= kmer_len {
-                            let pos = find_read_position_iter(&read1, kmer_len, &map, contigs);
+                            let pos =
+                                find_read_position_iter_n::<N>(&read1, kmer_len, &map, contigs);
                             let should_remove = match pos {
                                 Some((p, plus, ci)) => read_is_deep_values(
                                     p,
@@ -712,7 +685,8 @@ pub fn clean_reads(
                             }
                         }
                         if read2_len >= kmer_len {
-                            let pos = find_read_position_iter(&read2, kmer_len, &map, contigs);
+                            let pos =
+                                find_read_position_iter_n::<N>(&read2, kmer_len, &map, contigs);
                             let should_remove = match pos {
                                 Some((p, plus, ci)) => read_is_deep_values(
                                     p,
@@ -733,8 +707,8 @@ pub fn clean_reads(
                         continue;
                     }
 
-                    let pos1 = find_read_position_iter(&read1, kmer_len, &map, contigs);
-                    let pos2 = find_read_position_iter(&read2, kmer_len, &map, contigs);
+                    let pos1 = find_read_position_iter_n::<N>(&read1, kmer_len, &map, contigs);
+                    let pos2 = find_read_position_iter_n::<N>(&read2, kmer_len, &map, contigs);
                     let m = margin as i32;
                     // C++ `RemoveUsedReadsJob` (assembler.hpp:581-595) uses
                     // `insert_size` directly in the deep-pair check.
@@ -810,7 +784,7 @@ pub fn clean_reads(
                         continue;
                     }
 
-                    let pos = find_read_position_iter(&read, kmer_len, &map, contigs);
+                    let pos = find_read_position_iter_n::<N>(&read, kmer_len, &map, contigs);
                     let should_remove = match pos {
                         Some((p, plus, ci)) => read_is_deep_values(
                             p,
@@ -846,6 +820,30 @@ pub fn clean_pair_connection_reads(
     insert_size: usize,
     graph: Option<CleanupGraphParams<'_>>,
 ) -> PairConnectionCleanup {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        clean_pair_connection_reads_n::<N>(
+            reads,
+            contigs,
+            seed_contigs,
+            kmer_len,
+            min_contig_len,
+            margin,
+            insert_size,
+            graph,
+        )
+    })
+}
+
+fn clean_pair_connection_reads_n<const N: usize>(
+    reads: &[ReadPair],
+    contigs: &[ContigSequence],
+    seed_contigs: &[ContigSequence],
+    kmer_len: usize,
+    min_contig_len: usize,
+    margin: usize,
+    insert_size: usize,
+    graph: Option<CleanupGraphParams<'_>>,
+) -> PairConnectionCleanup {
     let mut result = PairConnectionCleanup {
         remaining_pairs: Vec::with_capacity(reads.len()),
         internal_reads: ReadHolder::new(false),
@@ -855,7 +853,7 @@ pub fn clean_pair_connection_reads(
         return result;
     }
 
-    let map = build_kmer_to_contig_map(
+    let map = build_kmer_to_contig_map_n::<N>(
         contigs,
         seed_contigs,
         kmer_len,
@@ -906,8 +904,8 @@ pub fn clean_pair_connection_reads(
                         continue;
                     }
 
-                    let pos1 = find_read_position_iter(&read1, kmer_len, &map, contigs);
-                    let pos2 = find_read_position_iter(&read2, kmer_len, &map, contigs);
+                    let pos1 = find_read_position_iter_n::<N>(&read1, kmer_len, &map, contigs);
+                    let pos2 = find_read_position_iter_n::<N>(&read2, kmer_len, &map, contigs);
                     let mut classified = false;
                     if let Some((p1, plus1, ci1)) = pos1 {
                         if pair_span_is_deep_values(
@@ -1033,11 +1031,33 @@ pub fn clean_internal_reads(
     margin: usize,
     graph: Option<CleanupGraphParams<'_>>,
 ) -> ReadHolder {
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        clean_internal_reads_n::<N>(
+            reads,
+            contigs,
+            seed_contigs,
+            kmer_len,
+            min_contig_len,
+            margin,
+            graph,
+        )
+    })
+}
+
+fn clean_internal_reads_n<const N: usize>(
+    reads: &ReadHolder,
+    contigs: &[ContigSequence],
+    seed_contigs: &[ContigSequence],
+    kmer_len: usize,
+    min_contig_len: usize,
+    margin: usize,
+    graph: Option<CleanupGraphParams<'_>>,
+) -> ReadHolder {
     if contigs.is_empty() || reads.read_num() == 0 {
         return reads.clone();
     }
 
-    let map = build_kmer_to_contig_map(
+    let map = build_kmer_to_contig_map_n::<N>(
         contigs,
         seed_contigs,
         kmer_len,
@@ -1055,7 +1075,7 @@ pub fn clean_internal_reads(
         if read_len < kmer_len {
             continue;
         }
-        let pos = find_read_position_iter(&read, kmer_len, &map, contigs);
+        let pos = find_read_position_iter_n::<N>(&read, kmer_len, &map, contigs);
         let should_remove = match pos {
             Some((p, plus, ci)) => {
                 read_is_deep(p, plus, &contigs[ci], margin as i32, read_len as i32)
@@ -1087,7 +1107,7 @@ mod tests {
         let mut contig = ContigSequence::new();
         contig.insert_new_chunk_with("ACGTACGTACGTACGTACGTACGTAAAA".chars().collect());
         let contigs = vec![contig];
-        let map = build_kmer_to_contig_map(&contigs, &[], 21, 0, false, None);
+        let map = build_kmer_to_contig_map_n::<1>(&contigs, &[], 21, 0, false, None);
         assert!(!map.is_empty(), "Map should have entries for contig k-mers");
     }
 
@@ -1114,7 +1134,7 @@ mod tests {
         seed.insert_new_chunk_with("ACGTACGTACGTACGTACGTACGTAAAA".chars().collect());
         let mut contig = ContigSequence::new();
         contig.insert_new_chunk_with("ACGTACGTACGTACGTACGTACGTAAAA".chars().collect());
-        let map = build_kmer_to_contig_map(&[contig], &[seed], 21, 0, false, None);
+        let map = build_kmer_to_contig_map_n::<1>(&[contig], &[seed], 21, 0, false, None);
         assert!(
             map.is_empty(),
             "seed kmers should not be indexed for cleanup"
@@ -1132,10 +1152,10 @@ mod tests {
             vec![vec!['C', 'C']],
         ];
 
-        let seed_kmers = build_seed_kmer_set(&[seed], 3);
-        let merged = canonical_kmer_key(crate::kmer::Kmer::from_kmer_str("CTA"), 3);
+        let seed_kmers = build_seed_kmer_set_n::<1>(&[seed], 3);
+        let merged = canonical_kmer_n1("CTA");
 
-        assert!(seed_kmers.contains(&merged));
+        assert!(seed_kmers.contains_key(&merged));
     }
 
     #[test]
@@ -1150,10 +1170,10 @@ mod tests {
         ];
         seed.circular = true;
 
-        let seed_kmers = build_seed_kmer_set(&[seed], 3);
-        let wrapped = canonical_kmer_key(crate::kmer::Kmer::from_kmer_str("TAC"), 3);
+        let seed_kmers = build_seed_kmer_set_n::<1>(&[seed], 3);
+        let wrapped = canonical_kmer_n1("TAC");
 
-        assert!(seed_kmers.contains(&wrapped));
+        assert!(seed_kmers.contains_key(&wrapped));
     }
 
     #[test]
@@ -1162,8 +1182,8 @@ mod tests {
         contig.insert_new_chunk_with("ACGTA".chars().collect());
         contig.circular = true;
 
-        let map = build_kmer_to_contig_map(&[contig], &[], 3, 0, false, None);
-        let key = canonical_kmer_key(crate::kmer::Kmer::from_kmer_str("AAC"), 3);
+        let map = build_kmer_to_contig_map_n::<1>(&[contig], &[], 3, 0, false, None);
+        let key = canonical_kmer_n1("AAC");
         let wrapped = map.get(&key).expect("wraparound kmer should be indexed");
 
         assert_eq!(wrapped.position, 4);
@@ -1178,8 +1198,8 @@ mod tests {
         let mut contig = ContigSequence::new();
         contig.insert_new_chunk_with("AACTT".chars().collect());
         let contigs = vec![contig];
-        let mut map = HashMap::new();
-        let key = canonical_kmer_key(crate::kmer::Kmer::from_kmer_str("AAC"), 3);
+        let mut map: CleanupKmerToContig<1> = kmer_n_hash_map_with_capacity(1);
+        let key = canonical_kmer_n1("AAC");
         map.insert(
             key,
             KmerPosition {
@@ -1222,8 +1242,9 @@ mod tests {
             vec![vec!['C', 'C']],
         ];
 
-        let map = build_kmer_to_contig_map(&[single, variant], &[], 3, 0, false, Some(graph));
-        let shared = canonical_kmer_key(crate::kmer::Kmer::from_kmer_str("AAA"), 3);
+        let map =
+            build_kmer_to_contig_map_n::<1>(&[single, variant], &[], 3, 0, false, Some(graph));
+        let shared = canonical_kmer_n1("AAA");
         assert!(
             !map.contains_key(&shared),
             "cleanup map should reject kmers that are mult-contig via graph state"

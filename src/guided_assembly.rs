@@ -127,15 +127,29 @@ pub struct GuidedAssembler<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphHashEntry {
-    pub graph_index: usize,
-    pub reverse: bool,
-    pub count: u64,
+    pub node_id: usize,
+    pub count: u32,
 }
 
 impl GraphHashEntry {
+    fn new(graph_index: usize, reverse: bool, count: u64) -> Self {
+        Self {
+            node_id: graph_index * 2 + usize::from(reverse),
+            count: count as u32,
+        }
+    }
+
+    fn graph_index(&self) -> usize {
+        self.node_id / 2
+    }
+
+    fn reverse(&self) -> bool {
+        self.node_id % 2 != 0
+    }
+
     fn node_n<const N: usize>(&self, graph: &KmerCount, kmer_len: usize) -> KmerN<N> {
-        let (node, _) = graph.get_kmer_count_n::<N>(self.graph_index);
-        if self.reverse {
+        let (node, _) = graph.get_kmer_count_n::<N>(self.graph_index());
+        if self.reverse() {
             node.revcomp(kmer_len)
         } else {
             node
@@ -145,128 +159,65 @@ impl GraphHashEntry {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphHashBuckets {
-    bucket_count: usize,
-    offsets: Vec<usize>,
-    entries: Vec<GraphHashEntry>,
-    pending: Vec<(usize, GraphHashEntry)>,
+    buckets: Vec<Vec<GraphHashEntry>>,
 }
 
 impl GraphHashBuckets {
     pub fn new(bucket_count: usize) -> Self {
         Self {
-            bucket_count,
-            offsets: vec![0; bucket_count + 1],
-            entries: Vec::new(),
-            pending: Vec::new(),
+            buckets: vec![Vec::new(); bucket_count],
         }
     }
 
     pub fn len(&self) -> usize {
-        self.bucket_count
+        self.buckets.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bucket_count == 0
+        self.buckets.is_empty()
     }
 
     pub fn push(&mut self, bucket: usize, entry: GraphHashEntry) {
-        if bucket < self.bucket_count {
-            self.pending.push((bucket, entry));
+        if let Some(entries) = self.buckets.get_mut(bucket) {
+            entries.push(entry);
+        }
+    }
+
+    pub fn extend_bucket(&mut self, bucket: usize, entries: Vec<GraphHashEntry>) {
+        if let Some(dst) = self.buckets.get_mut(bucket) {
+            dst.extend(entries);
         }
     }
 
     pub fn bucket(&self, bucket: usize) -> &[GraphHashEntry] {
-        if bucket >= self.bucket_count || !self.pending.is_empty() {
-            return &[];
-        }
-        &self.entries[self.offsets[bucket]..self.offsets[bucket + 1]]
+        self.buckets.get(bucket).map_or(&[], Vec::as_slice)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &[GraphHashEntry]> {
-        (0..self.bucket_count).map(|bucket| self.bucket(bucket))
+        self.buckets.iter().map(Vec::as_slice)
     }
 
-    pub fn entries_iter(&self) -> Box<dyn Iterator<Item = &GraphHashEntry> + '_> {
-        if self.pending.is_empty() {
-            Box::new(self.entries.iter())
-        } else {
-            Box::new(
-                self.entries
-                    .iter()
-                    .chain(self.pending.iter().map(|(_, entry)| entry)),
-            )
-        }
+    pub fn entries_iter(&self) -> impl Iterator<Item = &GraphHashEntry> {
+        self.buckets.iter().flat_map(|bucket| bucket.iter())
     }
 
     pub fn sort_buckets_by_count(&mut self) {
-        if self.pending.is_empty() {
-            for bucket in 0..self.bucket_count {
-                let start = self.offsets[bucket];
-                let end = self.offsets[bucket + 1];
-                self.entries[start..end].sort_by(|a, b| b.count.cmp(&a.count));
-            }
-            return;
-        }
-
-        let mut pending = std::mem::take(&mut self.pending);
-        pending.sort_by(|(left_bucket, left), (right_bucket, right)| {
-            left_bucket
-                .cmp(right_bucket)
-                .then_with(|| right.count.cmp(&left.count))
-        });
-
-        self.offsets.clear();
-        self.offsets.resize(self.bucket_count + 1, 0);
-        for (bucket, _) in &pending {
-            self.offsets[*bucket + 1] += 1;
-        }
-        for bucket in 1..=self.bucket_count {
-            self.offsets[bucket] += self.offsets[bucket - 1];
-        }
-        self.entries = pending.into_iter().map(|(_, entry)| entry).collect();
+        self.buckets
+            .par_iter_mut()
+            .for_each(|bucket| bucket.sort_unstable_by(|a, b| b.count.cmp(&a.count)));
     }
 
     pub fn clear(&mut self) {
-        self.bucket_count = 0;
-        self.offsets.clear();
-        self.entries.clear();
-        self.pending.clear();
+        self.buckets.par_iter_mut().for_each(Vec::clear);
+        self.buckets.clear();
     }
 
     pub fn clear_range(&mut self, from: usize, step: usize) {
-        let to = from.saturating_add(step).min(self.bucket_count);
+        let to = from.saturating_add(step).min(self.buckets.len());
         if from >= to {
             return;
         }
-        self.pending
-            .retain(|(bucket, _)| *bucket < from || *bucket >= to);
-        if self.entries.is_empty() {
-            return;
-        }
-
-        let mut kept = Vec::with_capacity(self.entries.len());
-        for bucket in 0..self.bucket_count {
-            if bucket >= from && bucket < to {
-                continue;
-            }
-            kept.extend_from_slice(self.bucket(bucket));
-        }
-        self.entries = kept;
-
-        let mut offsets = vec![0; self.bucket_count + 1];
-        for bucket in 0..self.bucket_count {
-            let old_start = self.offsets[bucket];
-            let old_end = self.offsets[bucket + 1];
-            offsets[bucket + 1] = if bucket >= from && bucket < to {
-                0
-            } else {
-                old_end - old_start
-            };
-        }
-        for bucket in 1..=self.bucket_count {
-            offsets[bucket] += offsets[bucket - 1];
-        }
-        self.offsets = offsets;
+        self.buckets[from..to].par_iter_mut().for_each(Vec::clear);
     }
 }
 
@@ -2180,20 +2131,18 @@ fn reverse_complement_word(mut word: u32, word_size: usize) -> u32 {
     rc
 }
 
-fn graph_hash_words_for_node_n<const N: usize>(
+fn graph_hash_word_for_node_n<const N: usize>(
     node: &KmerN<N>,
     kmer_len: usize,
     word_size: usize,
     bucket_count: usize,
-) -> Vec<usize> {
+) -> Option<usize> {
     if word_size == 0 || word_size > kmer_len || bucket_count == 0 {
-        return Vec::new();
+        return None;
     }
-    let mut word = 0usize;
-    for pos in kmer_len - word_size..kmer_len {
-        word = (word << 2) | node.nucleotide_at(kmer_len - 1 - pos) as usize;
-    }
-    vec![word % bucket_count]
+    let mask = (1usize << (2 * word_size)) - 1;
+    let word = (node.as_words()[0] as usize) & mask;
+    Some(word % bucket_count)
 }
 
 fn count_kmer_matches_n<const N: usize>(a: &KmerN<N>, b: &KmerN<N>, kmer_len: usize) -> usize {
@@ -2303,7 +2252,7 @@ fn find_target_kmers_na_n<const N: usize>(
                 if !bucket.is_empty() {
                     'bucket_hits: for entry in bucket {
                         let bucket_node = entry.node_n::<N>(graph, kmer_len);
-                        let abundance = entry.count & 0xFFFF_FFFF;
+                        let abundance = (entry.count & 0xFFFF_FFFF) as u64;
                         let kdir = bucket_node.revcomp(kmer_len) < bucket_node;
                         let mut node = bucket_node;
                         if wdir > 0 {
@@ -4565,7 +4514,7 @@ fn find_target_kmers_aa_n<const N: usize>(
                     if !bucket.is_empty() {
                         for entry in bucket {
                             let bucket_node = entry.node_n::<N>(graph, kmer_len);
-                            let abundance = entry.count & 0xFFFF_FFFF;
+                            let abundance = (entry.count & 0xFFFF_FFFF) as u64;
                             if wdir == 0 {
                                 if let Some((left_pos, target_prot, selfscore)) = &target_protl {
                                     let alts =
@@ -5142,13 +5091,13 @@ impl<'a> GuidedAssembler<'a> {
                 })
                 .filter(|(from, to)| from < to)
                 .collect::<Vec<_>>();
-            let entries = chunks
+            let bucket_chunks = chunks
                 .into_par_iter()
-                .map(|(from, to)| self.graph_hash_entries_for_range_dispatched(from, to, buckets))
+                .map(|(from, to)| self.graph_hash_buckets_for_range_dispatched(from, to, buckets))
                 .collect::<Vec<_>>();
-            for chunk_entries in entries {
-                for (word, entry) in chunk_entries {
-                    self.kmer_hash.push(word, entry);
+            for mut chunk in bucket_chunks {
+                for (bucket, entries) in chunk.drain(..).enumerate() {
+                    self.kmer_hash.extend_bucket(bucket, entries);
                 }
             }
         } else {
@@ -5162,59 +5111,52 @@ impl<'a> GuidedAssembler<'a> {
         if self.kmer_hash.is_empty() {
             return;
         }
-        for (word, entry) in
-            self.graph_hash_entries_for_range_dispatched(from, to, self.kmer_hash.len())
+        for (bucket, entries) in self
+            .graph_hash_buckets_for_range_dispatched(from, to, self.kmer_hash.len())
+            .into_iter()
+            .enumerate()
         {
-            self.kmer_hash.push(word, entry);
+            self.kmer_hash.extend_bucket(bucket, entries);
         }
     }
 
-    fn graph_hash_entries_for_range_dispatched(
+    fn graph_hash_buckets_for_range_dispatched(
         &self,
         from: usize,
         to: usize,
         buckets: usize,
-    ) -> Vec<(usize, GraphHashEntry)> {
+    ) -> Vec<Vec<GraphHashEntry>> {
         crate::dispatch_kmer_precision!(self.config.kmer_len, |N| {
-            self.graph_hash_entries_for_range_n::<N>(from, to, buckets)
+            self.graph_hash_buckets_for_range_n::<N>(from, to, buckets)
         })
     }
 
-    fn graph_hash_entries_for_range_n<const N: usize>(
+    fn graph_hash_buckets_for_range_n<const N: usize>(
         &self,
         from: usize,
         to: usize,
         buckets: usize,
-    ) -> Vec<(usize, GraphHashEntry)> {
+    ) -> Vec<Vec<GraphHashEntry>> {
         let end = to.min(self.graph.size());
-        let mut entries = Vec::new();
+        let mut bucket_entries = vec![Vec::new(); buckets];
         for idx in from.min(end)..end {
             let (kmer, count) = self.graph.get_kmer_count_n::<N>(idx);
             if (count as u32) <= 1 {
                 continue;
             }
             for (reverse, node) in [(false, kmer), (true, kmer.revcomp(self.config.kmer_len))] {
-                let mut words = graph_hash_words_for_node_n(
+                let Some(word) = graph_hash_word_for_node_n(
                     &node,
                     self.config.kmer_len,
                     self.config.word_size,
                     buckets,
-                );
-                words.sort_unstable();
-                words.dedup();
-                for word in words {
-                    entries.push((
-                        word,
-                        GraphHashEntry {
-                            graph_index: idx,
-                            reverse,
-                            count,
-                        },
-                    ));
-                }
+                ) else {
+                    continue;
+                };
+                bucket_entries[word].push(GraphHashEntry::new(idx, reverse, count));
             }
         }
-        entries
+        bucket_entries
     }
 
     /// Port of `CGuidedAssembler::GraphHashSortJob`.

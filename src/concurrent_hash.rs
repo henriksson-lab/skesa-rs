@@ -2,12 +2,15 @@
 ///
 /// Port of SKESA's CKmerHashMap and CKmerHashCount from concurrenthash.hpp.
 ///
-/// This initial implementation uses a simpler approach (sharded mutexes) for
-/// correctness while matching the C++ interface. The lock-free open-addressing
-/// scheme from the C++ code will be implemented during optimization.
+/// Buckets use C++-shaped atomic status bits for fixed cells and an atomic
+/// push-front spill list, matching SKESA's read-mostly lookup path more closely
+/// than a coarse bucket mutex.
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::hint::spin_loop;
+use std::mem::MaybeUninit;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::histogram::Bins;
 use crate::kmer::{precision_for_kmer, Kmer, KmerN, MAX_KMER};
@@ -91,29 +94,40 @@ impl<const N: usize> HashBucketKey for KmerN<N> {
     }
 }
 
-struct HashBucket<K: HashBucketKey> {
-    cells: [Option<(K, KmerCounter)>; BUCKET_BLOCK],
-    /// Spill entries are stored tail-to-head so push-front is amortized O(1).
-    /// Iterate in reverse to match C++ `CForwardList` head-to-tail order.
-    extra: Vec<(K, KmerCounter)>,
+const CELL_ASSIGNED: u64 = 1;
+const CELL_KEY_EXISTS: u64 = 2;
+
+struct ExtraNode<K: HashBucketKey> {
+    data: UnsafeCell<(K, KmerCounter)>,
+    next: AtomicPtr<ExtraNode<K>>,
 }
+
+unsafe impl<K: HashBucketKey + Send> Send for ExtraNode<K> {}
+unsafe impl<K: HashBucketKey + Sync> Sync for ExtraNode<K> {}
+
+struct HashBucket<K: HashBucketKey> {
+    cells: [UnsafeCell<MaybeUninit<(K, KmerCounter)>>; BUCKET_BLOCK],
+    extra: AtomicPtr<ExtraNode<K>>,
+    status: AtomicU64,
+}
+
+// Cell initialization is guarded by status bits: readers wait for KEY_EXISTS
+// before dereferencing an ASSIGNED cell, and cleanup/rehash/drop are phase
+// separated from concurrent insertion.
+unsafe impl<K: HashBucketKey + Send> Send for HashBucket<K> {}
+unsafe impl<K: HashBucketKey + Sync> Sync for HashBucket<K> {}
 
 impl<K: HashBucketKey> HashBucket<K> {
     fn new() -> Self {
         Self {
-            cells: std::array::from_fn(|_| None),
-            extra: Vec::new(),
+            cells: std::array::from_fn(|_| UnsafeCell::new(MaybeUninit::uninit())),
+            extra: AtomicPtr::new(ptr::null_mut()),
+            status: AtomicU64::new(0),
         }
     }
 
-    fn update_count(&mut self, key: K, hint: usize, is_plus: bool) -> bool {
-        if let Some(counter) = self.find_counter(&key, hint) {
-            return counter.increment(is_plus) == 1;
-        }
-        let counter = KmerCounter::new();
-        let is_new = counter.increment(is_plus) == 1;
-        self.place_counter(key, hint, counter);
-        is_new
+    fn update_count(&self, key: K, hint: usize, is_plus: bool) -> bool {
+        self.find_or_insert(key, hint).increment(is_plus) == 1
     }
 
     fn increment_if_present(&self, key: &K, hint: usize, is_plus: bool) -> Option<bool> {
@@ -121,25 +135,23 @@ impl<K: HashBucketKey> HashBucket<K> {
             .map(|counter| counter.increment(is_plus) == 1)
     }
 
-    fn place_counter(&mut self, key: K, hint: usize, counter: KmerCounter) {
+    fn place_counter(&self, key: K, hint: usize, counter: KmerCounter) {
         if let Some((key, counter)) = self.place_counter_cell(key, hint, counter) {
-            self.extra.push((key, counter));
+            self.push_extra(key, counter);
         }
     }
 
     fn place_counter_cell(
-        &mut self,
+        &self,
         key: K,
         hint: usize,
         counter: KmerCounter,
     ) -> Option<(K, KmerCounter)> {
-        if self.cells[hint].is_none() {
-            self.cells[hint] = Some((key, counter));
+        if self.init_empty_cell(hint, key, counter.clone()).is_ok() {
             return None;
         }
         for shift in 0..BUCKET_BLOCK {
-            if shift != hint && self.cells[shift].is_none() {
-                self.cells[shift] = Some((key, counter));
+            if shift != hint && self.init_empty_cell(shift, key, counter.clone()).is_ok() {
                 return None;
             }
         }
@@ -147,98 +159,331 @@ impl<K: HashBucketKey> HashBucket<K> {
     }
 
     fn find_counter(&self, key: &K, hint: usize) -> Option<&KmerCounter> {
-        match self.cells[hint].as_ref() {
-            None => return None,
-            Some((stored, counter)) if stored == key => return Some(counter),
-            Some(_) => {}
+        if self.is_empty(hint) {
+            return None;
+        }
+        self.wait_key_exists(hint);
+        let (stored, counter) = self.cell_ref(hint);
+        if stored == key {
+            return Some(counter);
+        }
+
+        for shift in 0..BUCKET_BLOCK {
+            if shift == hint {
+                continue;
+            }
+            if self.is_empty(shift) {
+                return None;
+            }
+            self.wait_key_exists(shift);
+            let (stored, counter) = self.cell_ref(shift);
+            if stored == key {
+                return Some(counter);
+            }
+        }
+
+        let mut node = self.extra.load(Ordering::Acquire);
+        while !node.is_null() {
+            let (stored, counter) = unsafe { &*(*node).data.get() };
+            if stored == key {
+                return Some(counter);
+            }
+            node = unsafe { (*node).next.load(Ordering::Acquire) };
+        }
+        None
+    }
+
+    fn find_or_insert(&self, key: K, hint: usize) -> &KmerCounter {
+        if let Some(counter) = self.try_cell_or_existing(hint, key) {
+            return counter;
         }
         for shift in 0..BUCKET_BLOCK {
             if shift == hint {
                 continue;
             }
-            match self.cells[shift].as_ref() {
-                None => return None,
-                Some((stored, counter)) if stored == key => return Some(counter),
-                Some(_) => {}
+            if let Some(counter) = self.try_cell_or_existing(shift, key) {
+                return counter;
             }
         }
-        self.extra
-            .iter()
-            .rev()
-            .find(|(stored, _)| stored == key)
-            .map(|(_, counter)| counter)
-    }
 
-    fn retain_min_count(&mut self, min_count: u32, table_size: usize) {
-        let mut survivors = Vec::with_capacity(self.len());
-        let mut spill_survivors = Vec::new();
-        for cell in &mut self.cells {
-            if let Some((key, counter)) = cell.take() {
-                if counter.count() >= min_count {
-                    survivors.push((key, counter));
+        let mut existing_head = self.extra.load(Ordering::Acquire);
+        let node = Box::into_raw(Box::new(ExtraNode {
+            data: UnsafeCell::new((key, KmerCounter::new())),
+            next: AtomicPtr::new(existing_head),
+        }));
+        loop {
+            let mut scan = existing_head;
+            while !scan.is_null() {
+                let (stored, counter) = unsafe { &*(*scan).data.get() };
+                if stored == &key {
+                    unsafe {
+                        drop(Box::from_raw(node));
+                    }
+                    return counter;
+                }
+                scan = unsafe { (*scan).next.load(Ordering::Acquire) };
+            }
+            unsafe {
+                (*node).next.store(existing_head, Ordering::Relaxed);
+            }
+            match self.extra.compare_exchange(
+                existing_head,
+                node,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return unsafe { &(*(*node).data.get()).1 },
+                Err(actual) => {
+                    let mut scan = actual;
+                    while scan != existing_head {
+                        let (stored, counter) = unsafe { &*(*scan).data.get() };
+                        if stored == &key {
+                            unsafe {
+                                drop(Box::from_raw(node));
+                            }
+                            return counter;
+                        }
+                        scan = unsafe { (*scan).next.load(Ordering::Acquire) };
+                    }
+                    existing_head = actual;
                 }
             }
         }
-        for (key, counter) in self.extra.drain(..).rev() {
+    }
+
+    fn retain_min_count(&self, min_count: u32, table_size: usize) {
+        let mut inline_survivors = Vec::new();
+        for shift in 0..BUCKET_BLOCK {
+            if self.is_empty(shift) {
+                continue;
+            }
+            self.wait_key_exists(shift);
+            let (key, counter) = self.take_cell(shift);
             if counter.count() >= min_count {
-                survivors.push((key, counter));
+                inline_survivors.push((key, counter));
             }
         }
-        for (key, counter) in survivors {
+        let mut extra_survivors = Vec::new();
+        let old_extra = self.extra.swap(ptr::null_mut(), Ordering::AcqRel);
+        let mut node = old_extra;
+        while !node.is_null() {
+            let next = unsafe { (*node).next.load(Ordering::Acquire) };
+            let boxed = unsafe { Box::from_raw(node) };
+            let (key, counter) = boxed.data.into_inner();
+            if counter.count() >= min_count {
+                extra_survivors.push((key, counter));
+            }
+            node = next;
+        }
+        self.status.store(0, Ordering::Release);
+
+        let mut spill_survivors = Vec::new();
+        for (key, counter) in inline_survivors.into_iter().chain(extra_survivors) {
             let hint = (key.bucket_hash() as usize % table_size) % BUCKET_BLOCK;
             if let Some(spill) = self.place_counter_cell(key, hint, counter) {
                 spill_survivors.push(spill);
             }
         }
-        self.extra = spill_survivors.into_iter().rev().collect();
+        for (key, counter) in spill_survivors.into_iter().rev() {
+            self.push_extra(key, counter);
+        }
     }
 
     fn len(&self) -> usize {
-        self.cells.iter().filter(|cell| cell.is_some()).count() + self.extra.len()
+        let mut len = 0;
+        let status = self.status.load(Ordering::Acquire);
+        for shift in 0..BUCKET_BLOCK {
+            if status & (CELL_ASSIGNED << (2 * shift)) != 0 {
+                len += 1;
+            }
+        }
+        let mut node = self.extra.load(Ordering::Acquire);
+        while !node.is_null() {
+            len += 1;
+            node = unsafe { (*node).next.load(Ordering::Acquire) };
+        }
+        len
+    }
+
+    fn for_each_counter<F: FnMut(K, &KmerCounter)>(&self, mut f: F) {
+        for shift in 0..BUCKET_BLOCK {
+            if self.is_empty(shift) {
+                continue;
+            }
+            self.wait_key_exists(shift);
+            let (key, counter) = self.cell_ref(shift);
+            f(*key, counter);
+        }
+        let mut node = self.extra.load(Ordering::Acquire);
+        while !node.is_null() {
+            let (key, counter) = unsafe { &*(*node).data.get() };
+            f(*key, counter);
+            node = unsafe { (*node).next.load(Ordering::Acquire) };
+        }
+    }
+
+    fn is_empty(&self, shift: usize) -> bool {
+        self.status.load(Ordering::Acquire) & (CELL_ASSIGNED << (2 * shift)) == 0
+    }
+
+    fn wait_key_exists(&self, shift: usize) {
+        let key_exists = CELL_KEY_EXISTS << (2 * shift);
+        while self.status.load(Ordering::Acquire) & key_exists == 0 {
+            spin_loop();
+        }
+    }
+
+    fn cell_ref(&self, shift: usize) -> &(K, KmerCounter) {
+        unsafe { (&*self.cells[shift].get()).assume_init_ref() }
+    }
+
+    fn take_cell(&self, shift: usize) -> (K, KmerCounter) {
+        unsafe { (&mut *self.cells[shift].get()).assume_init_read() }
+    }
+
+    fn init_empty_cell(
+        &self,
+        shift: usize,
+        key: K,
+        counter: KmerCounter,
+    ) -> Result<&KmerCounter, ()> {
+        let assigned = CELL_ASSIGNED << (2 * shift);
+        let key_exists = CELL_KEY_EXISTS << (2 * shift);
+        let mut expected = self.status.load(Ordering::Acquire);
+        loop {
+            if expected & assigned != 0 {
+                return Err(());
+            }
+            match self.status.compare_exchange_weak(
+                expected,
+                expected | assigned,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    unsafe {
+                        (*self.cells[shift].get()).write((key, counter));
+                    }
+                    self.status.fetch_or(key_exists, Ordering::Release);
+                    return Ok(&self.cell_ref(shift).1);
+                }
+                Err(actual) => expected = actual,
+            }
+        }
+    }
+
+    fn try_cell_or_existing(&self, shift: usize, key: K) -> Option<&KmerCounter> {
+        if self.is_empty(shift) {
+            if let Ok(counter) = self.init_empty_cell(shift, key, KmerCounter::new()) {
+                return Some(counter);
+            }
+        }
+        self.wait_key_exists(shift);
+        let (stored, counter) = self.cell_ref(shift);
+        if stored == &key {
+            Some(counter)
+        } else {
+            None
+        }
+    }
+
+    fn push_extra(&self, key: K, counter: KmerCounter) {
+        let node = Box::into_raw(Box::new(ExtraNode {
+            data: UnsafeCell::new((key, counter)),
+            next: AtomicPtr::new(ptr::null_mut()),
+        }));
+        let mut head = self.extra.load(Ordering::Acquire);
+        loop {
+            unsafe {
+                (*node).next.store(head, Ordering::Relaxed);
+            }
+            match self
+                .extra
+                .compare_exchange(head, node, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(actual) => head = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn cell_key(&self, shift: usize) -> Option<K> {
+        if self.is_empty(shift) {
+            return None;
+        }
+        self.wait_key_exists(shift);
+        Some(self.cell_ref(shift).0)
+    }
+
+    #[cfg(test)]
+    fn inline_contains_key(&self, key: K) -> bool {
+        (0..BUCKET_BLOCK).any(|shift| self.cell_key(shift).is_some_and(|stored| stored == key))
+    }
+
+    #[cfg(test)]
+    fn extra_keys(&self) -> Vec<K> {
+        let mut keys = Vec::new();
+        let mut node = self.extra.load(Ordering::Acquire);
+        while !node.is_null() {
+            let (key, _) = unsafe { &*(*node).data.get() };
+            keys.push(*key);
+            node = unsafe { (*node).next.load(Ordering::Acquire) };
+        }
+        keys
     }
 }
 
-fn insert_counter_into_buckets<K: HashBucketKey>(
-    buckets: &[Mutex<HashBucket<K>>],
-    key: K,
-    counter: KmerCounter,
-) {
-    let (bucket, hint) = bucket_pos(key.bucket_hash(), buckets.len());
-    buckets[bucket]
-        .lock()
-        .unwrap()
-        .place_counter(key, hint, counter);
-}
-
-fn rehash_buckets<K: HashBucketKey>(
-    old_buckets: &[Mutex<HashBucket<K>>],
-    new_buckets: &[Mutex<HashBucket<K>>],
-) {
-    rehash_buckets_range(old_buckets, new_buckets, 0, old_buckets.len());
-}
-
-fn rehash_buckets_range<K: HashBucketKey>(
-    old_buckets: &[Mutex<HashBucket<K>>],
-    new_buckets: &[Mutex<HashBucket<K>>],
-    bucket_from: usize,
-    bucket_to: usize,
-) {
-    for bucket in &old_buckets[bucket_from..bucket_to] {
-        let bucket = bucket.lock().unwrap();
-        for (key, counter) in bucket
-            .cells
-            .iter()
-            .flatten()
-            .chain(bucket.extra.iter().rev())
-        {
-            insert_counter_into_buckets(new_buckets, *key, counter.clone());
+impl<K: HashBucketKey> Drop for HashBucket<K> {
+    fn drop(&mut self) {
+        let status = self.status.load(Ordering::Acquire);
+        for shift in 0..BUCKET_BLOCK {
+            if status & (CELL_ASSIGNED << (2 * shift)) != 0 {
+                unsafe {
+                    (&mut *self.cells[shift].get()).assume_init_drop();
+                }
+            }
+        }
+        let mut node = self.extra.load(Ordering::Acquire);
+        while !node.is_null() {
+            let next = unsafe { (*node).next.load(Ordering::Acquire) };
+            unsafe {
+                drop(Box::from_raw(node));
+            }
+            node = next;
         }
     }
 }
 
+fn insert_counter_into_buckets<K: HashBucketKey>(
+    buckets: &[HashBucket<K>],
+    key: K,
+    counter: KmerCounter,
+) {
+    let (bucket, hint) = bucket_pos(key.bucket_hash(), buckets.len());
+    buckets[bucket].place_counter(key, hint, counter);
+}
+
+fn rehash_buckets<K: HashBucketKey>(old_buckets: &[HashBucket<K>], new_buckets: &[HashBucket<K>]) {
+    rehash_buckets_range(old_buckets, new_buckets, 0, old_buckets.len());
+}
+
+fn rehash_buckets_range<K: HashBucketKey>(
+    old_buckets: &[HashBucket<K>],
+    new_buckets: &[HashBucket<K>],
+    bucket_from: usize,
+    bucket_to: usize,
+) {
+    for bucket in &old_buckets[bucket_from..bucket_to] {
+        bucket.for_each_counter(|key, counter| {
+            insert_counter_into_buckets(new_buckets, key, counter.clone());
+        });
+    }
+}
+
 fn rehash_buckets_parallel<K: HashBucketKey + Send + Sync + 'static>(
-    old_buckets: &[Mutex<HashBucket<K>>],
-    new_buckets: &[Mutex<HashBucket<K>>],
+    old_buckets: &[HashBucket<K>],
+    new_buckets: &[HashBucket<K>],
     ncores: usize,
 ) {
     let ncores = ncores.max(1);
@@ -283,22 +528,22 @@ pub struct KmerHashCount {
 }
 
 enum HashStorage {
-    Single(Vec<Mutex<HashBucket<u64>>>),
-    Words2(Vec<Mutex<HashBucket<KmerN<2>>>>),
-    Words3(Vec<Mutex<HashBucket<KmerN<3>>>>),
-    Words4(Vec<Mutex<HashBucket<KmerN<4>>>>),
-    Words5(Vec<Mutex<HashBucket<KmerN<5>>>>),
-    Words6(Vec<Mutex<HashBucket<KmerN<6>>>>),
-    Words7(Vec<Mutex<HashBucket<KmerN<7>>>>),
-    Words8(Vec<Mutex<HashBucket<KmerN<8>>>>),
-    Words9(Vec<Mutex<HashBucket<KmerN<9>>>>),
-    Words10(Vec<Mutex<HashBucket<KmerN<10>>>>),
-    Words11(Vec<Mutex<HashBucket<KmerN<11>>>>),
-    Words12(Vec<Mutex<HashBucket<KmerN<12>>>>),
-    Words13(Vec<Mutex<HashBucket<KmerN<13>>>>),
-    Words14(Vec<Mutex<HashBucket<KmerN<14>>>>),
-    Words15(Vec<Mutex<HashBucket<KmerN<15>>>>),
-    Words16(Vec<Mutex<HashBucket<KmerN<16>>>>),
+    Single(Vec<HashBucket<u64>>),
+    Words2(Vec<HashBucket<KmerN<2>>>),
+    Words3(Vec<HashBucket<KmerN<3>>>),
+    Words4(Vec<HashBucket<KmerN<4>>>),
+    Words5(Vec<HashBucket<KmerN<5>>>),
+    Words6(Vec<HashBucket<KmerN<6>>>),
+    Words7(Vec<HashBucket<KmerN<7>>>),
+    Words8(Vec<HashBucket<KmerN<8>>>),
+    Words9(Vec<HashBucket<KmerN<9>>>),
+    Words10(Vec<HashBucket<KmerN<10>>>),
+    Words11(Vec<HashBucket<KmerN<11>>>),
+    Words12(Vec<HashBucket<KmerN<12>>>),
+    Words13(Vec<HashBucket<KmerN<13>>>),
+    Words14(Vec<HashBucket<KmerN<14>>>),
+    Words15(Vec<HashBucket<KmerN<15>>>),
+    Words16(Vec<HashBucket<KmerN<16>>>),
 }
 
 macro_rules! with_hash_storage_buckets {
@@ -380,17 +625,11 @@ impl KmerHashCount {
         let bucket_count = bucket_count_for_estimate(estimated_size);
         macro_rules! kmer_n_buckets {
             () => {
-                (0..bucket_count)
-                    .map(|_| Mutex::new(HashBucket::new()))
-                    .collect()
+                (0..bucket_count).map(|_| HashBucket::new()).collect()
             };
         }
         let storage = match precision_for_kmer(kmer_len) {
-            1 => HashStorage::Single(
-                (0..bucket_count)
-                    .map(|_| Mutex::new(HashBucket::new()))
-                    .collect(),
-            ),
+            1 => HashStorage::Single((0..bucket_count).map(|_| HashBucket::new()).collect()),
             2 => HashStorage::Words2(kmer_n_buckets!()),
             3 => HashStorage::Words3(kmer_n_buckets!()),
             4 => HashStorage::Words4(kmer_n_buckets!()),
@@ -456,10 +695,7 @@ impl KmerHashCount {
             HashStorage::Single(buckets) => {
                 let key = Self::kmer_key_single(kmer);
                 let (bucket, hint) = bucket_pos(oahash64(key), buckets.len());
-                buckets[bucket]
-                    .lock()
-                    .unwrap()
-                    .update_count(key, hint, is_plus)
+                buckets[bucket].update_count(key, hint, is_plus)
             }
             HashStorage::Words2(_) => self.update_count_n::<2>(&KmerN::from_runtime(kmer), is_plus),
             HashStorage::Words3(_) => self.update_count_n::<3>(&KmerN::from_runtime(kmer), is_plus),
@@ -502,20 +738,14 @@ impl KmerHashCount {
             ($buckets:expr, $m:literal) => {{
                 let key = KmerN::<$m>::from_words(kmer.as_words());
                 let (bucket, hint) = bucket_pos(key.oahash(), $buckets.len());
-                $buckets[bucket]
-                    .lock()
-                    .unwrap()
-                    .update_count(key, hint, is_plus)
+                $buckets[bucket].update_count(key, hint, is_plus)
             }};
         }
         match &self.storage {
             HashStorage::Single(buckets) if N == 1 => {
                 let key = kmer.get_val();
                 let (bucket, hint) = bucket_pos(oahash64(key), buckets.len());
-                buckets[bucket]
-                    .lock()
-                    .unwrap()
-                    .update_count(key, hint, is_plus)
+                buckets[bucket].update_count(key, hint, is_plus)
             }
             HashStorage::Words2(shards) if N == 2 => update!(shards, 2),
             HashStorage::Words3(shards) if N == 3 => update!(shards, 3),
@@ -553,20 +783,14 @@ impl KmerHashCount {
             ($buckets:expr, $m:literal) => {{
                 let key = KmerN::<$m>::from_words(kmer.as_words());
                 let (bucket, hint) = bucket_pos(key.oahash(), $buckets.len());
-                $buckets[bucket]
-                    .lock()
-                    .unwrap()
-                    .increment_if_present(&key, hint, is_plus)
+                $buckets[bucket].increment_if_present(&key, hint, is_plus)
             }};
         }
         match &self.storage {
             HashStorage::Single(buckets) if N == 1 => {
                 let key = kmer.get_val();
                 let (bucket, hint) = bucket_pos(oahash64(key), buckets.len());
-                buckets[bucket]
-                    .lock()
-                    .unwrap()
-                    .increment_if_present(&key, hint, is_plus)
+                buckets[bucket].increment_if_present(&key, hint, is_plus)
             }
             HashStorage::Words2(shards) if N == 2 => increment!(shards, 2),
             HashStorage::Words3(shards) if N == 3 => increment!(shards, 3),
@@ -597,8 +821,6 @@ impl KmerHashCount {
                 let key = Self::kmer_key_single(kmer);
                 let (bucket, hint) = bucket_pos(oahash64(key), buckets.len());
                 buckets[bucket]
-                    .lock()
-                    .unwrap()
                     .find_counter(&key, hint)
                     .map(|counter| counter.count())
             }
@@ -630,8 +852,6 @@ impl KmerHashCount {
                 let key = KmerN::<$m>::from_words(kmer.as_words());
                 let (bucket, hint) = bucket_pos(key.oahash(), $buckets.len());
                 $buckets[bucket]
-                    .lock()
-                    .unwrap()
                     .find_counter(&key, hint)
                     .map(|counter| counter.count())
             }};
@@ -641,8 +861,6 @@ impl KmerHashCount {
                 let key = kmer.get_val();
                 let (bucket, hint) = bucket_pos(oahash64(key), buckets.len());
                 buckets[bucket]
-                    .lock()
-                    .unwrap()
                     .find_counter(&key, hint)
                     .map(|counter| counter.count())
             }
@@ -691,7 +909,7 @@ impl KmerHashCount {
     /// Total number of k-mers in the table
     pub fn size(&self) -> usize {
         with_hash_storage_buckets!(&self.storage, buckets, {
-            buckets.iter().map(|s| s.lock().unwrap().len()).sum()
+            buckets.iter().map(HashBucket::len).sum()
         })
     }
 
@@ -729,44 +947,35 @@ impl KmerHashCount {
 }
 
 fn bins_from_buckets<K: HashBucketKey>(
-    buckets: &[Mutex<HashBucket<K>>],
+    buckets: &[HashBucket<K>],
     count_freq: &mut HashMap<i32, usize>,
 ) {
     for bucket in buckets {
-        let bucket = bucket.lock().unwrap();
-        for (_, counter) in bucket
-            .cells
-            .iter()
-            .flatten()
-            .chain(bucket.extra.iter().rev())
-        {
+        bucket.for_each_counter(|_, counter| {
             let count = counter.count() as i32;
             *count_freq.entry(count).or_insert(0) += 1;
-        }
+        });
     }
 }
 
-fn retain_buckets<K: HashBucketKey>(buckets: &[Mutex<HashBucket<K>>], min_count: u32) {
+fn retain_buckets<K: HashBucketKey>(buckets: &[HashBucket<K>], min_count: u32) {
     retain_buckets_range(buckets, min_count, 0, buckets.len());
 }
 
 fn retain_buckets_range<K: HashBucketKey>(
-    buckets: &[Mutex<HashBucket<K>>],
+    buckets: &[HashBucket<K>],
     min_count: u32,
     bucket_from: usize,
     bucket_to: usize,
 ) {
     let table_size = buckets.len() * BUCKET_BLOCK;
     for bucket in &buckets[bucket_from..bucket_to] {
-        bucket
-            .lock()
-            .unwrap()
-            .retain_min_count(min_count, table_size);
+        bucket.retain_min_count(min_count, table_size);
     }
 }
 
 fn retain_buckets_parallel<K: HashBucketKey + Send + Sync + 'static>(
-    buckets: &[Mutex<HashBucket<K>>],
+    buckets: &[HashBucket<K>],
     min_count: u32,
     ncores: usize,
 ) {
@@ -790,69 +999,45 @@ fn retain_buckets_parallel<K: HashBucketKey + Send + Sync + 'static>(
     });
 }
 
-fn for_each_bucket_u64<F: FnMut(&[u64], u32, u32)>(buckets: &[Mutex<HashBucket<u64>>], f: &mut F) {
+fn for_each_bucket_u64<F: FnMut(&[u64], u32, u32)>(buckets: &[HashBucket<u64>], f: &mut F) {
     let mut buf = [0u64; 1];
     for bucket in buckets {
-        let bucket = bucket.lock().unwrap();
-        for (key, counter) in bucket
-            .cells
-            .iter()
-            .flatten()
-            .chain(bucket.extra.iter().rev())
-        {
-            buf[0] = *key;
+        bucket.for_each_counter(|key, counter| {
+            buf[0] = key;
             f(&buf, counter.count(), counter.plus_count());
-        }
+        });
     }
 }
 
 fn for_each_bucket_n<const N: usize, F: FnMut(&[u64], u32, u32)>(
-    buckets: &[Mutex<HashBucket<KmerN<N>>>],
+    buckets: &[HashBucket<KmerN<N>>],
     f: &mut F,
 ) {
     for bucket in buckets {
-        let bucket = bucket.lock().unwrap();
-        for (key, counter) in bucket
-            .cells
-            .iter()
-            .flatten()
-            .chain(bucket.extra.iter().rev())
-        {
+        bucket.for_each_counter(|key, counter| {
             f(key.as_words(), counter.count(), counter.plus_count());
-        }
+        });
     }
 }
 
-fn for_each_bucket_u64_raw<F: FnMut(&[u64], u64)>(buckets: &[Mutex<HashBucket<u64>>], f: &mut F) {
+fn for_each_bucket_u64_raw<F: FnMut(&[u64], u64)>(buckets: &[HashBucket<u64>], f: &mut F) {
     let mut buf = [0u64; 1];
     for bucket in buckets {
-        let bucket = bucket.lock().unwrap();
-        for (key, counter) in bucket
-            .cells
-            .iter()
-            .flatten()
-            .chain(bucket.extra.iter().rev())
-        {
-            buf[0] = *key;
+        bucket.for_each_counter(|key, counter| {
+            buf[0] = key;
             f(&buf, counter.load());
-        }
+        });
     }
 }
 
 fn for_each_bucket_n_raw<const N: usize, F: FnMut(&[u64], u64)>(
-    buckets: &[Mutex<HashBucket<KmerN<N>>>],
+    buckets: &[HashBucket<KmerN<N>>],
     f: &mut F,
 ) {
     for bucket in buckets {
-        let bucket = bucket.lock().unwrap();
-        for (key, counter) in bucket
-            .cells
-            .iter()
-            .flatten()
-            .chain(bucket.extra.iter().rev())
-        {
+        bucket.for_each_counter(|key, counter| {
             f(key.as_words(), counter.load());
-        }
+        });
     }
 }
 
@@ -1039,20 +1224,14 @@ mod tests {
     fn test_hash_bucket_uses_hint_cells_then_spill_and_updates_existing_spill() {
         let hint = 3;
         let keys = u64_keys_for_hint(hint, BUCKET_BLOCK + 1);
-        let mut bucket = HashBucket::<u64>::new();
+        let bucket = HashBucket::<u64>::new();
 
         for key in &keys {
             assert!(bucket.update_count(*key, hint, true));
         }
 
-        assert!(bucket.cells[hint]
-            .as_ref()
-            .is_some_and(|(key, _)| *key == keys[0]));
-        assert_eq!(bucket.extra.len(), 1);
-        assert_eq!(
-            bucket.extra.iter().rev().next().unwrap().0,
-            keys[BUCKET_BLOCK]
-        );
+        assert_eq!(bucket.cell_key(hint), Some(keys[0]));
+        assert_eq!(bucket.extra_keys(), vec![keys[BUCKET_BLOCK]]);
 
         assert!(!bucket.update_count(keys[BUCKET_BLOCK], hint, false));
         assert_eq!(
@@ -1067,7 +1246,7 @@ mod tests {
     fn test_hash_bucket_retain_compacts_survivors_for_cpp_lookup_order() {
         let hint = 0;
         let keys = u64_keys_for_hint(hint, 2);
-        let mut bucket = HashBucket::<u64>::new();
+        let bucket = HashBucket::<u64>::new();
         assert!(bucket.update_count(keys[0], hint, true));
         assert!(bucket.update_count(keys[1], hint, true));
         assert!(!bucket.update_count(keys[1], hint, false));
@@ -1075,9 +1254,7 @@ mod tests {
         bucket.retain_min_count(2, BUCKET_BLOCK);
 
         assert_eq!(bucket.len(), 1);
-        assert!(bucket.cells[hint]
-            .as_ref()
-            .is_some_and(|(key, _)| *key == keys[1]));
+        assert_eq!(bucket.cell_key(hint), Some(keys[1]));
         assert_eq!(
             bucket
                 .find_counter(&keys[1], hint)
@@ -1091,34 +1268,28 @@ mod tests {
     fn test_hash_bucket_precision_two_uses_inline_kmer_keys() {
         let hint = 5;
         let keys = kmer_n2_keys_for_hint(hint, BUCKET_BLOCK + 1);
-        let mut bucket = HashBucket::<KmerN<2>>::new();
+        let bucket = HashBucket::<KmerN<2>>::new();
 
         for key in &keys {
             assert!(bucket.update_count(*key, hint, true));
         }
 
-        assert!(bucket.cells[hint]
-            .as_ref()
-            .is_some_and(|(key, _)| *key == keys[0]));
-        assert_eq!(bucket.extra.len(), 1);
-        assert_eq!(
-            bucket.extra.iter().rev().next().unwrap().0,
-            keys[BUCKET_BLOCK]
-        );
+        assert_eq!(bucket.cell_key(hint), Some(keys[0]));
+        assert_eq!(bucket.extra_keys(), vec![keys[BUCKET_BLOCK]]);
     }
 
     #[test]
     fn test_hash_bucket_spill_order_is_push_front_and_survives_cleanup() {
         let hint = 2;
         let keys = u64_keys_for_hint(hint, BUCKET_BLOCK + 3);
-        let mut bucket = HashBucket::<u64>::new();
+        let bucket = HashBucket::<u64>::new();
 
         for key in &keys {
             assert!(bucket.update_count(*key, hint, true));
             assert!(!bucket.update_count(*key, hint, false));
         }
 
-        let spill_order: Vec<u64> = bucket.extra.iter().rev().map(|(key, _)| *key).collect();
+        let spill_order = bucket.extra_keys();
         assert_eq!(
             spill_order,
             vec![
@@ -1130,7 +1301,7 @@ mod tests {
 
         bucket.retain_min_count(2, BUCKET_BLOCK);
 
-        let spill_order: Vec<u64> = bucket.extra.iter().rev().map(|(key, _)| *key).collect();
+        let spill_order = bucket.extra_keys();
         assert_eq!(
             spill_order,
             vec![
@@ -1145,7 +1316,7 @@ mod tests {
     fn test_hash_bucket_cleanup_moves_spill_head_into_inline_hole() {
         let hint = 4;
         let keys = u64_keys_for_hint(hint, BUCKET_BLOCK + 3);
-        let mut bucket = HashBucket::<u64>::new();
+        let bucket = HashBucket::<u64>::new();
 
         assert!(bucket.update_count(keys[0], hint, true));
         for key in keys.iter().skip(1) {
@@ -1158,12 +1329,8 @@ mod tests {
         assert_eq!(bucket.len(), BUCKET_BLOCK + 2);
         assert!(bucket.find_counter(&keys[0], hint).is_none());
         assert!(bucket.find_counter(&keys[BUCKET_BLOCK + 2], hint).is_some());
-        assert!(bucket
-            .cells
-            .iter()
-            .flatten()
-            .any(|(key, _)| *key == keys[BUCKET_BLOCK + 2]));
-        let spill_order: Vec<u64> = bucket.extra.iter().rev().map(|(key, _)| *key).collect();
+        assert!(bucket.inline_contains_key(keys[BUCKET_BLOCK + 2]));
+        let spill_order = bucket.extra_keys();
         assert_eq!(
             spill_order,
             vec![keys[BUCKET_BLOCK + 1], keys[BUCKET_BLOCK]]

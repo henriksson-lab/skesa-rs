@@ -7,8 +7,8 @@
 /// positions are probed using `hashp += hashm` steps.
 ///
 /// Counter sizes can be 2, 4, or 8 bits. Counters saturate at their max value.
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::hint::spin_loop;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 /// Cache-line aligned block of counters
 #[repr(C, align(64))]
@@ -40,7 +40,7 @@ const BITS_IN_CELL_LOG: u32 = 6;
 
 pub struct ConcurrentBlockedBloomFilter {
     count_table: Vec<BloomBlock<BLOOM_BLOCK_WORDS>>,
-    block_status: Vec<Mutex<()>>,
+    block_status: Vec<AtomicU8>,
     counter_bit_size: usize,
     hash_num: usize,
     min_count: usize,
@@ -78,7 +78,7 @@ impl ConcurrentBlockedBloomFilter {
         let mut block_status = Vec::with_capacity(blocks);
         for _ in 0..blocks {
             count_table.push(BloomBlock::new());
-            block_status.push(Mutex::new(()));
+            block_status.push(AtomicU8::new(0));
         }
 
         ConcurrentBlockedBloomFilter {
@@ -103,9 +103,15 @@ impl ConcurrentBlockedBloomFilter {
         }
 
         let block_idx = (hashp as usize) % self.blocks;
-        let _guard = self.block_status[block_idx].lock().unwrap();
+        while self.block_status[block_idx]
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            spin_loop();
+        }
         let count = self.test(hashp, hashm);
         if count >= self.min_count as u64 {
+            self.block_status[block_idx].store(0, Ordering::SeqCst);
             return InsertResult::Existing;
         }
 
@@ -129,6 +135,7 @@ impl ConcurrentBlockedBloomFilter {
                 block.data[cell_idx].store(new_val, Ordering::Relaxed);
             }
         }
+        self.block_status[block_idx].store(0, Ordering::SeqCst);
 
         if count == 0 {
             InsertResult::NewKmer

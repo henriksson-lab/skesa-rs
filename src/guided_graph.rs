@@ -887,14 +887,14 @@ where
         }
 
         let mut gfa = GfaGraph::new_with_target(self.target.clone(), self.kmer_len);
-        let gfa_segments: Vec<_> = segments
+        let gfa_segment_ids: Vec<_> = segments
             .iter()
             .map(|seg| {
                 let mut gfa_seg = GfaSegment::new(seg.seq.iter().map(|base| base.base).collect());
                 gfa_seg.forks = seg.seq.iter().map(|base| base.fork).collect();
                 gfa_seg.left_len = seg.not_aligned_left;
                 gfa_seg.right_len = seg.not_aligned_right;
-                gfa.push_segment_back(gfa_seg)
+                gfa.push_segment_back_id(gfa_seg)
             })
             .collect();
 
@@ -902,35 +902,29 @@ where
             if let Some((_, conns)) = seg.left_connections.iter().min_by_key(|(pos, _)| *pos) {
                 for conn in conns {
                     if let Some(&(mapped_idx, _)) = link_map.get(conn) {
-                        gfa_segments[idx]
-                            .lock()
-                            .expect("GFA segment mutex poisoned")
-                            .left_connections
-                            .push_front(std::sync::Arc::downgrade(&gfa_segments[mapped_idx]));
+                        gfa.push_left_connection_id_only(
+                            gfa_segment_ids[idx],
+                            gfa_segment_ids[mapped_idx],
+                        );
                     }
                 }
             }
             if let Some((_, conns)) = seg.right_connections.iter().min_by_key(|(pos, _)| *pos) {
                 for conn in conns {
                     if let Some(&(mapped_idx, _)) = link_map.get(conn) {
-                        gfa_segments[idx]
-                            .lock()
-                            .expect("GFA segment mutex poisoned")
-                            .right_connections
-                            .push_front(std::sync::Arc::downgrade(&gfa_segments[mapped_idx]));
+                        gfa.push_right_connection_id_only(
+                            gfa_segment_ids[idx],
+                            gfa_segment_ids[mapped_idx],
+                        );
                     }
                 }
             }
         }
 
-        Self::propagate_gfa_not_aligned(&mut gfa);
-        Self::clear_gfa_not_aligned_with_aligned_connections(&mut gfa);
-        Self::clip_gfa_not_aligned(&mut gfa);
-        for seg in &mut gfa.segments {
-            let mut seg = seg.lock().expect("GFA segment mutex poisoned");
-            seg.left_len = 0;
-            seg.right_len = 0;
-        }
+        gfa.propagate_not_aligned_lengths();
+        gfa.clear_not_aligned_with_aligned_connections();
+        gfa.clip_not_aligned_segments();
+        gfa.clear_not_aligned_lengths();
         gfa
     }
 
@@ -1259,147 +1253,6 @@ where
                 false
             }
         });
-    }
-
-    fn propagate_gfa_not_aligned(gfa: &mut GfaGraph) {
-        let mut keep_doing = true;
-        while keep_doing {
-            keep_doing = false;
-            let segments = gfa.segments.iter().cloned().collect::<Vec<_>>();
-            for segment in segments {
-                let len = segment.lock().expect("GFA segment mutex poisoned").len() as i32;
-                let left_len = segment.lock().expect("GFA segment mutex poisoned").left_len;
-                if left_len > len {
-                    let propagated = left_len - len;
-                    let right_connections = segment
-                        .lock()
-                        .expect("GFA segment mutex poisoned")
-                        .right_connections
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for conn in right_connections {
-                        if let Some(target) = conn.upgrade() {
-                            let mut target = target.lock().expect("GFA segment mutex poisoned");
-                            target.left_len = propagated;
-                            if target.left_len > target.len() as i32 {
-                                keep_doing = true;
-                            }
-                        }
-                    }
-                    segment.lock().expect("GFA segment mutex poisoned").left_len = len;
-                }
-                let right_len = segment
-                    .lock()
-                    .expect("GFA segment mutex poisoned")
-                    .right_len;
-                if right_len > len {
-                    let propagated = right_len - len;
-                    let left_connections = segment
-                        .lock()
-                        .expect("GFA segment mutex poisoned")
-                        .left_connections
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    for conn in left_connections {
-                        if let Some(target) = conn.upgrade() {
-                            let mut target = target.lock().expect("GFA segment mutex poisoned");
-                            target.right_len = propagated;
-                            if target.right_len > target.len() as i32 {
-                                keep_doing = true;
-                            }
-                        }
-                    }
-                    segment
-                        .lock()
-                        .expect("GFA segment mutex poisoned")
-                        .right_len = len;
-                }
-            }
-        }
-    }
-
-    fn clear_gfa_not_aligned_with_aligned_connections(gfa: &mut GfaGraph) {
-        let mut keep_doing = true;
-        while keep_doing {
-            keep_doing = false;
-            let segments = gfa.segments.iter().cloned().collect::<Vec<_>>();
-            for segment in segments {
-                if segment.lock().expect("GFA segment mutex poisoned").left_len > 0 {
-                    let left_connections = segment
-                        .lock()
-                        .expect("GFA segment mutex poisoned")
-                        .left_connections
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    let clear = left_connections.iter().any(|conn| {
-                        conn.upgrade().is_some_and(|seg| {
-                            let seg = seg.lock().expect("GFA segment mutex poisoned");
-                            seg.left_len < seg.len() as i32
-                        })
-                    });
-                    if clear {
-                        segment.lock().expect("GFA segment mutex poisoned").left_len = 0;
-                        keep_doing = true;
-                    }
-                }
-                if segment
-                    .lock()
-                    .expect("GFA segment mutex poisoned")
-                    .right_len
-                    > 0
-                {
-                    let right_connections = segment
-                        .lock()
-                        .expect("GFA segment mutex poisoned")
-                        .right_connections
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    let clear = right_connections.iter().any(|conn| {
-                        conn.upgrade().is_some_and(|seg| {
-                            let seg = seg.lock().expect("GFA segment mutex poisoned");
-                            seg.right_len < seg.len() as i32
-                        })
-                    });
-                    if clear {
-                        segment
-                            .lock()
-                            .expect("GFA segment mutex poisoned")
-                            .right_len = 0;
-                        keep_doing = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn clip_gfa_not_aligned(gfa: &mut GfaGraph) {
-        let mut remove = Vec::new();
-        let segments = gfa.segments.iter().cloned().collect::<Vec<_>>();
-        for segment in segments {
-            let mut seg = segment.lock().expect("GFA segment mutex poisoned");
-            let len = seg.len() as i32;
-            if seg.left_len >= len || seg.right_len >= len {
-                drop(seg);
-                remove.push(segment);
-            } else if seg.left_len > 0 {
-                seg.left_connections.clear();
-                let clip = seg.left_len as usize;
-                seg.seq.drain(0..clip);
-                seg.forks.drain(0..clip);
-            } else if seg.right_len > 0 {
-                seg.right_connections.clear();
-                let keep_len = seg.seq.len() - seg.right_len as usize;
-                seg.seq.truncate(keep_len);
-                seg.forks.truncate(keep_len);
-            }
-        }
-        for segment in remove {
-            gfa.remove_segment(&segment);
-        }
     }
 }
 
@@ -1856,6 +1709,7 @@ mod tests {
             .push((left_id, 1));
 
         let gfa = graph.get_gfa_graph();
+        let _ = gfa.segment_refs_in_order();
         let seqs: Vec<String> = gfa
             .segments
             .iter()

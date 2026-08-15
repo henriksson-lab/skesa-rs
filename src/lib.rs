@@ -77,6 +77,7 @@ pub mod assembler;
 pub mod graph_digger;
 pub mod kmer_counter;
 pub mod rlimit;
+mod rss_probe;
 pub mod sorted_counter;
 
 // High-level builder API for library users

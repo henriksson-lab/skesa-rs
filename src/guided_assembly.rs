@@ -8,7 +8,7 @@
 use crate::counter::KmerCount;
 use crate::db_graph::{DBGraph, SortedDbGraph, Successor};
 use crate::genetic_code::GeneticCode;
-use crate::gfa::{GfaGraph, GraphCleaner, VarNum};
+use crate::gfa::{GfaBase, GfaGraph, GraphCleaner, VarNum};
 use crate::glb_align::SMatrix;
 use crate::graph_digger::{
     get_filtered_node_successors_f, get_filtered_node_successors_f_n,
@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io::Write;
-use std::sync::{Mutex, Weak};
+use std::sync::Mutex;
 
 /// A target/reference sequence for guided assembly
 #[derive(Clone, Debug)]
@@ -121,7 +121,7 @@ pub struct GuidedAssembler<'a> {
     pub secondary_graph: Option<KmerCount>,
     pub secondary_graph_shares_primary: bool,
     pub raw_reads: Option<&'a mut [ReadPair]>,
-    pub kmer_hash: Vec<Vec<GraphHashEntry>>,
+    pub kmer_hash: GraphHashBuckets,
     pub gfa_collection: Vec<GfaGraph>,
 }
 
@@ -140,6 +140,133 @@ impl GraphHashEntry {
         } else {
             node
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphHashBuckets {
+    bucket_count: usize,
+    offsets: Vec<usize>,
+    entries: Vec<GraphHashEntry>,
+    pending: Vec<(usize, GraphHashEntry)>,
+}
+
+impl GraphHashBuckets {
+    pub fn new(bucket_count: usize) -> Self {
+        Self {
+            bucket_count,
+            offsets: vec![0; bucket_count + 1],
+            entries: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.bucket_count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bucket_count == 0
+    }
+
+    pub fn push(&mut self, bucket: usize, entry: GraphHashEntry) {
+        if bucket < self.bucket_count {
+            self.pending.push((bucket, entry));
+        }
+    }
+
+    pub fn bucket(&self, bucket: usize) -> &[GraphHashEntry] {
+        if bucket >= self.bucket_count || !self.pending.is_empty() {
+            return &[];
+        }
+        &self.entries[self.offsets[bucket]..self.offsets[bucket + 1]]
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[GraphHashEntry]> {
+        (0..self.bucket_count).map(|bucket| self.bucket(bucket))
+    }
+
+    pub fn entries_iter(&self) -> Box<dyn Iterator<Item = &GraphHashEntry> + '_> {
+        if self.pending.is_empty() {
+            Box::new(self.entries.iter())
+        } else {
+            Box::new(
+                self.entries
+                    .iter()
+                    .chain(self.pending.iter().map(|(_, entry)| entry)),
+            )
+        }
+    }
+
+    pub fn sort_buckets_by_count(&mut self) {
+        if self.pending.is_empty() {
+            for bucket in 0..self.bucket_count {
+                let start = self.offsets[bucket];
+                let end = self.offsets[bucket + 1];
+                self.entries[start..end].sort_by(|a, b| b.count.cmp(&a.count));
+            }
+            return;
+        }
+
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.sort_by(|(left_bucket, left), (right_bucket, right)| {
+            left_bucket
+                .cmp(right_bucket)
+                .then_with(|| right.count.cmp(&left.count))
+        });
+
+        self.offsets.clear();
+        self.offsets.resize(self.bucket_count + 1, 0);
+        for (bucket, _) in &pending {
+            self.offsets[*bucket + 1] += 1;
+        }
+        for bucket in 1..=self.bucket_count {
+            self.offsets[bucket] += self.offsets[bucket - 1];
+        }
+        self.entries = pending.into_iter().map(|(_, entry)| entry).collect();
+    }
+
+    pub fn clear(&mut self) {
+        self.bucket_count = 0;
+        self.offsets.clear();
+        self.entries.clear();
+        self.pending.clear();
+    }
+
+    pub fn clear_range(&mut self, from: usize, step: usize) {
+        let to = from.saturating_add(step).min(self.bucket_count);
+        if from >= to {
+            return;
+        }
+        self.pending
+            .retain(|(bucket, _)| *bucket < from || *bucket >= to);
+        if self.entries.is_empty() {
+            return;
+        }
+
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for bucket in 0..self.bucket_count {
+            if bucket >= from && bucket < to {
+                continue;
+            }
+            kept.extend_from_slice(self.bucket(bucket));
+        }
+        self.entries = kept;
+
+        let mut offsets = vec![0; self.bucket_count + 1];
+        for bucket in 0..self.bucket_count {
+            let old_start = self.offsets[bucket];
+            let old_end = self.offsets[bucket + 1];
+            offsets[bucket + 1] = if bucket >= from && bucket < to {
+                0
+            } else {
+                old_end - old_start
+            };
+        }
+        for bucket in 1..=self.bucket_count {
+            offsets[bucket] += offsets[bucket - 1];
+        }
+        self.offsets = offsets;
     }
 }
 
@@ -1892,10 +2019,7 @@ fn set_aa_result_frames(allow_frameshifts: bool, results: &mut [GuidedAssemblyRe
         return;
     }
     for result in results {
-        for segment in &result.graph.segments {
-            let mut segment = segment.lock().expect("GFA segment mutex poisoned");
-            segment.frame = segment.left_len.rem_euclid(3);
-        }
+        result.graph.set_frames_from_left_len_mod3();
     }
 }
 
@@ -2089,7 +2213,7 @@ fn find_target_kmers_na(
     seed_prec: i32,
     kmer_complexity: usize,
     fraction: f64,
-    graph_hash: Option<&[Vec<GraphHashEntry>]>,
+    graph_hash: Option<&GraphHashBuckets>,
 ) -> NaSeedDiscovery {
     crate::dispatch_kmer_precision!(kmer_len, |N| {
         find_target_kmers_na_n::<N>(
@@ -2119,7 +2243,7 @@ fn find_target_kmers_na_n<const N: usize>(
     seed_prec: i32,
     kmer_complexity: usize,
     fraction: f64,
-    graph_hash: Option<&[Vec<GraphHashEntry>]>,
+    graph_hash: Option<&GraphHashBuckets>,
 ) -> NaSeedDiscoveryN<N> {
     let target_len = target.sequence.len();
     let Some(positions_len) = target_len.checked_sub(kmer_len - 1) else {
@@ -2175,7 +2299,8 @@ fn find_target_kmers_na_n<const N: usize>(
             }
 
             for wdir in 0..2 {
-                if let Some(bucket) = hash.get(word) {
+                let bucket = hash.bucket(word);
+                if !bucket.is_empty() {
                     'bucket_hits: for entry in bucket {
                         let bucket_node = entry.node_n::<N>(graph, kmer_len);
                         let abundance = entry.count & 0xFFFF_FFFF;
@@ -4346,7 +4471,7 @@ fn find_target_kmers_aa(
     fraction: f64,
     genetic_code: &GeneticCode,
     delta: &[[i8; 256]; 256],
-    graph_hash: Option<&[Vec<GraphHashEntry>]>,
+    graph_hash: Option<&GraphHashBuckets>,
 ) -> AaSeedDiscovery {
     crate::dispatch_kmer_precision!(kmer_len, |N| {
         find_target_kmers_aa_n::<N>(
@@ -4374,7 +4499,7 @@ fn find_target_kmers_aa_n<const N: usize>(
     fraction: f64,
     genetic_code: &GeneticCode,
     delta: &[[i8; 256]; 256],
-    graph_hash: Option<&[Vec<GraphHashEntry>]>,
+    graph_hash: Option<&GraphHashBuckets>,
 ) -> AaSeedDiscoveryN<N> {
     let target_len = target.sequence.len();
     let kmer_aa_len = kmer_len / 3;
@@ -4436,7 +4561,8 @@ fn find_target_kmers_aa_n<const N: usize>(
             for seed in protein_seed_codons(aa_seed, p == 0 && tstart, genetic_code) {
                 let mut word = encode_skesa_nt_word(&seed) as usize;
                 for wdir in 0..2 {
-                    if let Some(bucket) = hash.get(word) {
+                    let bucket = hash.bucket(word);
+                    if !bucket.is_empty() {
                         for entry in bucket {
                             let bucket_node = entry.node_n::<N>(graph, kmer_len);
                             let abundance = entry.count & 0xFFFF_FFFF;
@@ -4659,7 +4785,7 @@ impl<'a> GuidedAssembler<'a> {
             secondary_graph,
             secondary_graph_shares_primary,
             raw_reads: None,
-            kmer_hash: Vec::new(),
+            kmer_hash: GraphHashBuckets::default(),
             gfa_collection: Vec::new(),
         })
     }
@@ -4680,7 +4806,9 @@ impl<'a> GuidedAssembler<'a> {
             min_count as usize,
             mem_available_gb,
         );
+        crate::rss_probe::log("after_primary_graph_count_sorted");
         let mut assembler = Self::new(config, primary)?;
+        crate::rss_probe::log("after_primary_graph_create");
         if !assembler.secondary_graph_shares_primary {
             let secondary = sorted_counter::count_kmers_sorted(
                 &*reads,
@@ -4688,11 +4816,13 @@ impl<'a> GuidedAssembler<'a> {
                 min_count as usize,
                 mem_available_gb,
             );
+            crate::rss_probe::log("after_secondary_graph_count_sorted");
             assembler.secondary_graph = Some(Self::create_graph(
                 secondary,
                 secondary_kmer_len,
                 min_count,
             )?);
+            crate::rss_probe::log("after_secondary_graph_create");
         }
         assembler.raw_reads = Some(reads);
         Ok(assembler)
@@ -4718,7 +4848,9 @@ impl<'a> GuidedAssembler<'a> {
             skip_bloom_filter,
             ncores,
         )?;
+        crate::rss_probe::log("after_primary_graph_count_hash");
         let mut assembler = Self::new(config, primary)?;
+        crate::rss_probe::log("after_primary_graph_create");
         if !assembler.secondary_graph_shares_primary {
             let secondary = Self::count_kmers_from_reads_hash(
                 &*reads,
@@ -4728,11 +4860,13 @@ impl<'a> GuidedAssembler<'a> {
                 skip_bloom_filter,
                 ncores,
             )?;
+            crate::rss_probe::log("after_secondary_graph_count_hash");
             assembler.secondary_graph = Some(Self::create_graph(
                 secondary,
                 secondary_kmer_len,
                 min_count,
             )?);
+            crate::rss_probe::log("after_secondary_graph_create");
         }
         assembler.raw_reads = Some(reads);
         Ok(assembler)
@@ -4875,6 +5009,7 @@ impl<'a> GuidedAssembler<'a> {
         T: FnMut(&str) -> Option<(usize, HashSet<u32>)>,
     {
         self.create_graph_hash();
+        crate::rss_probe::log("after_create_graph_hash");
         let ncores = self.config.ncores.max(1);
         let mut thread_results = vec![Vec::new(); ncores];
         thread_results
@@ -4884,7 +5019,9 @@ impl<'a> GuidedAssembler<'a> {
         for mut rslts in thread_results {
             self.gfa_collection.append(&mut rslts);
         }
+        crate::rss_probe::log("after_guided_graph_to_gfa_collection");
         self.clear_graph_hash();
+        crate::rss_probe::log("after_clear_graph_hash");
 
         if self.config.keep_subgraphs {
             Self::sort_collection(&mut self.gfa_collection);
@@ -4923,6 +5060,7 @@ impl<'a> GuidedAssembler<'a> {
                 self.config.no_pairs,
                 self.config.ncores,
             );
+            crate::rss_probe::log("after_graph_cleaner_setup");
             collection = cleaner.align_colored_graphs(
                 collection,
                 raw_reads,
@@ -4932,6 +5070,7 @@ impl<'a> GuidedAssembler<'a> {
                 self.config.not_aligned_count.max(0) as usize,
                 self.config.aligned_count.max(0) as usize,
             );
+            crate::rss_probe::log("after_graph_cleaner_alignment");
         }
         if self.secondary_graph_shares_primary {
             let bins = sorted_counter::get_bins(&self.graph);
@@ -4967,6 +5106,7 @@ impl<'a> GuidedAssembler<'a> {
             )?;
         }
         self.gfa_collection = collection;
+        crate::rss_probe::log("after_final_cleanup_collection");
 
         if self.config.keep_subgraphs {
             Self::sort_collection(&mut self.gfa_collection);
@@ -4986,7 +5126,7 @@ impl<'a> GuidedAssembler<'a> {
     /// Port of `CGuidedAssembler::CreateGraphHash` for the current graph.
     pub fn create_graph_hash(&mut self) {
         let buckets = 1_usize << (2 * self.config.word_size);
-        self.kmer_hash = vec![Vec::new(); buckets];
+        self.kmer_hash = GraphHashBuckets::new(buckets);
         if buckets == 0 {
             return;
         }
@@ -5008,7 +5148,7 @@ impl<'a> GuidedAssembler<'a> {
                 .collect::<Vec<_>>();
             for chunk_entries in entries {
                 for (word, entry) in chunk_entries {
-                    self.kmer_hash[word].push(entry);
+                    self.kmer_hash.push(word, entry);
                 }
             }
         } else {
@@ -5025,7 +5165,7 @@ impl<'a> GuidedAssembler<'a> {
         for (word, entry) in
             self.graph_hash_entries_for_range_dispatched(from, to, self.kmer_hash.len())
         {
-            self.kmer_hash[word].push(entry);
+            self.kmer_hash.push(word, entry);
         }
     }
 
@@ -5079,22 +5219,17 @@ impl<'a> GuidedAssembler<'a> {
 
     /// Port of `CGuidedAssembler::GraphHashSortJob`.
     pub fn graph_hash_sort_job(&mut self) {
-        self.kmer_hash.par_iter_mut().for_each(|bucket| {
-            bucket.sort_by(|a, b| b.count.cmp(&a.count));
-        });
+        self.kmer_hash.sort_buckets_by_count();
     }
 
     /// Port of `CGuidedAssembler::ClearGraphHash`.
     pub fn clear_graph_hash(&mut self) {
-        self.kmer_hash.par_iter_mut().for_each(Vec::clear);
         self.kmer_hash.clear();
     }
 
     /// Port of `CGuidedAssembler::GraphHashClearJob`.
     pub fn graph_hash_clear_job(&mut self, from: usize, step: usize) {
-        for i in from..(from + step).min(self.kmer_hash.len()) {
-            self.kmer_hash[i].clear();
-        }
+        self.kmer_hash.clear_range(from, step);
     }
 
     fn cleanup_assembled_collection<G, T>(
@@ -5183,9 +5318,7 @@ impl<'a> GuidedAssembler<'a> {
             graph.enumerate_segments();
             let group = target_groups.entry(graph.target.clone()).or_default();
             *group += 1;
-            for segment in &graph.segments {
-                segment.lock().expect("GFA segment mutex poisoned").group = *group;
-            }
+            graph.set_group_for_all_segments(*group);
         }
     }
 
@@ -5240,48 +5373,14 @@ impl<'a> GuidedAssembler<'a> {
         total
     }
 
-    fn sequence_signature(graph: &GfaGraph) -> Vec<Vec<char>> {
-        graph
-            .segments
-            .iter()
-            .map(|segment| {
-                segment
-                    .lock()
-                    .expect("GFA segment mutex poisoned")
-                    .seq
-                    .clone()
-            })
-            .collect()
+    fn sequence_signature(graph: &GfaGraph) -> Vec<Vec<GfaBase>> {
+        graph.sequence_signature()
     }
 
     fn connection_signature(
         graph: &GfaGraph,
-    ) -> Vec<(usize, Vec<Vec<char>>, usize, Vec<Vec<char>>)> {
-        graph
-            .segments
-            .iter()
-            .map(|segment| {
-                let segment = segment.lock().expect("GFA segment mutex poisoned");
-                let right = segment
-                    .right_connections
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .map(|seg| seg.lock().expect("GFA segment mutex poisoned").seq.clone())
-                    .collect();
-                let left = segment
-                    .left_connections
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .map(|seg| seg.lock().expect("GFA segment mutex poisoned").seq.clone())
-                    .collect();
-                (
-                    segment.right_connections.len(),
-                    right,
-                    segment.left_connections.len(),
-                    left,
-                )
-            })
-            .collect()
+    ) -> Vec<(usize, Vec<Vec<GfaBase>>, usize, Vec<Vec<GfaBase>>)> {
+        graph.connection_sequence_signature()
     }
 
     /// Port of `CGuidedAssembler::CheckSeed`.
@@ -5446,8 +5545,8 @@ mod tests {
             "AssemblerJob must populate coverage before GraphCleaner"
         );
         assert!(
-            !segment.left_kmers.iter().all(Vec::is_empty)
-                || !segment.right_kmers.iter().all(Vec::is_empty),
+            !segment.left_kmers.iter().all(|row| row.is_empty())
+                || !segment.right_kmers.iter().all(|row| row.is_empty()),
             "AssemblerJob must populate per-base k-mer evidence"
         );
     }
@@ -5490,8 +5589,8 @@ mod tests {
             gfa.push_segment_back(segment);
         }
         let segments: Vec<_> = gfa.segments.iter().cloned().collect();
-        GfaGraph::link_segments(&segments[0], &segments[1]);
-        GfaGraph::link_segments(&segments[1], &segments[2]);
+        gfa.link_segment_refs(&segments[0], &segments[1]);
+        gfa.link_segment_refs(&segments[1], &segments[2]);
         assembler.gfa_collection.push(gfa);
 
         let mut gfa_out = Vec::new();
@@ -5620,7 +5719,7 @@ mod tests {
                     right.kmer_count = 6;
                     let left = graph.push_segment_back(left);
                     let right = graph.push_segment_back(right);
-                    GfaGraph::link_segments(&left, &right);
+                    graph.link_segment_refs(&left, &right);
                     graph.k_signature = vec![1, 2, 3];
                     rslts.push(graph);
                 },
@@ -5871,27 +5970,34 @@ mod tests {
         assembler.create_graph_hash();
 
         assert_eq!(assembler.kmer_hash.len(), 4);
-        assert!(assembler.kmer_hash[3]
+        assert!(assembler
+            .kmer_hash
+            .bucket(3)
             .iter()
             .any(|entry| entry.node_n::<1>(&assembler.graph, 3).to_kmer_string(3) == "ACG"));
-        assert!(assembler.kmer_hash[2]
+        assert!(assembler
+            .kmer_hash
+            .bucket(2)
             .iter()
             .any(|entry| entry.node_n::<1>(&assembler.graph, 3).to_kmer_string(3) == "CGT"));
-        assert!(!assembler.kmer_hash[0]
+        assert!(!assembler
+            .kmer_hash
+            .bucket(0)
             .iter()
             .any(|entry| entry.node_n::<1>(&assembler.graph, 3).to_kmer_string(3) == "ACG"));
-        assert!(!assembler.kmer_hash[1]
+        assert!(!assembler
+            .kmer_hash
+            .bucket(1)
             .iter()
             .any(|entry| entry.node_n::<1>(&assembler.graph, 3).to_kmer_string(3) == "CGT"));
         assert!(
             assembler
                 .kmer_hash
-                .iter()
-                .flatten()
+                .entries_iter()
                 .all(|entry| (entry.count as u32) > 1),
             "C++ graph hash skips abundance <= 1 nodes"
         );
-        for bucket in &assembler.kmer_hash {
+        for bucket in assembler.kmer_hash.iter() {
             assert!(bucket.windows(2).all(|w| w[0].count >= w[1].count));
         }
 
@@ -5909,22 +6015,21 @@ mod tests {
         };
         let kmers = kmer_count_from_entries(3, &[("ACG", 5), ("AAA", 2), ("CCC", 7)]);
         let mut assembler = GuidedAssembler::new(config, kmers).unwrap();
-        assembler.kmer_hash = vec![Vec::new(); 4];
+        assembler.kmer_hash = GraphHashBuckets::new(4);
 
         assembler.graph_hash_job(0, assembler.graph.size());
         assert!(assembler
             .kmer_hash
-            .iter()
-            .flatten()
+            .entries_iter()
             .all(|entry| (entry.count as u32) > 1));
         assembler.graph_hash_sort_job();
-        for bucket in &assembler.kmer_hash {
+        for bucket in assembler.kmer_hash.iter() {
             assert!(bucket.windows(2).all(|w| w[0].count >= w[1].count));
         }
 
         assembler.graph_hash_clear_job(1, 2);
-        assert!(assembler.kmer_hash[1].is_empty());
-        assert!(assembler.kmer_hash[2].is_empty());
+        assert!(assembler.kmer_hash.bucket(1).is_empty());
+        assert!(assembler.kmer_hash.bucket(2).is_empty());
         assert_eq!(assembler.kmer_hash.len(), 4);
     }
 
@@ -6054,7 +6159,9 @@ mod tests {
             &first_target_kmer[assembler.config.kmer_len - assembler.config.word_size..],
         ) as usize;
         assert!(
-            assembler.kmer_hash[first_seed_word]
+            assembler
+                .kmer_hash
+                .bucket(first_seed_word)
                 .iter()
                 .any(|entry| entry
                     .node_n::<1>(&assembler.graph, assembler.config.kmer_len)

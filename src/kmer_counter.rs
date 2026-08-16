@@ -57,9 +57,30 @@ pub fn count_kmers_with_ncores(
         let mut estimated_uniq_kmers = estimated_kmer_num;
         loop {
             let bf = build_bloom_filter(min_count, estimated_uniq_kmers);
+            crate::rss_probe::log("after_bloom_filter_alloc");
+            crate::rss_probe::log_values(
+                "after_bloom_filter_alloc",
+                &[
+                    ("bloom_table_size", bf.table_size()),
+                    ("bloom_hash_num", bf.hash_num()),
+                    ("bloom_bytes", bf.memory_footprint()),
+                    ("estimated_uniq_kmers", estimated_uniq_kmers),
+                ],
+            );
             let (bf, mut est_above, est_uniq) = crate::dispatch_kmer_precision!(kmer_len, |N| {
                 bloom_filter_pass_n::<N>(reads, kmer_len, bf, ncores)
             });
+            crate::rss_probe::log("after_bloom_filter_pass");
+            crate::rss_probe::log_values(
+                "after_bloom_filter_pass",
+                &[
+                    ("bloom_table_size", bf.table_size()),
+                    ("bloom_hash_num", bf.hash_num()),
+                    ("bloom_bytes", bf.memory_footprint()),
+                    ("estimated_above_threshold", est_above),
+                    ("estimated_uniq_kmers", est_uniq),
+                ],
+            );
             if min_count == 1 {
                 est_above = est_uniq;
             }
@@ -84,6 +105,7 @@ pub fn count_kmers_with_ncores(
 
     // Phase 2: Hash table counting
     let mut hash_table = KmerHashCount::new(kmer_len, (1.5 * estimated_table_size as f64) as usize);
+    log_hash_counter_state("after_hash_table_alloc", &hash_table);
 
     // Count k-mers from all reads
     let shared = CountShared::default();
@@ -105,10 +127,12 @@ pub fn count_kmers_with_ncores(
             kmer_step,
             ncores,
         );
+        log_hash_counter_state("after_hash_count_jobs", &hash_table);
         if shared.rehash_status.load(Ordering::SeqCst) {
             let new_size = hash_table.table_size() * 2;
             eprintln!("Rehash new size: {new_size}");
             hash_table.rehash_with_ncores(new_size, ncores);
+            log_hash_counter_state("after_hash_table_rehash", &hash_table);
             kmer_step = compute_kmer_step(hash_table.table_size(), ncores);
         } else {
             break;
@@ -117,6 +141,7 @@ pub fn count_kmers_with_ncores(
 
     // Phase 3: Remove false positives
     hash_table.remove_low_count_with_ncores(min_count as u32, ncores);
+    log_hash_counter_state("after_hash_remove_low_count", &hash_table);
 
     let kmer_num_raw = shared.kmer_num_raw.load(Ordering::Relaxed);
     let kmer_count = shared.kmer_count.load(Ordering::Relaxed);
@@ -131,6 +156,22 @@ pub fn count_kmers_with_ncores(
     );
 
     hash_table
+}
+
+fn log_hash_counter_state(label: &str, hash_table: &KmerHashCount) {
+    if !crate::rss_probe::enabled() {
+        return;
+    }
+    crate::rss_probe::log(label);
+    crate::rss_probe::log_values(
+        label,
+        &[
+            ("hash_table_size", hash_table.table_size()),
+            ("hash_size", hash_table.size()),
+            ("hash_spill_count", hash_table.spill_count()),
+            ("hash_bytes", hash_table.memory_footprint()),
+        ],
+    );
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

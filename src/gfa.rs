@@ -12,10 +12,11 @@ use crate::glb_align::entropy_str;
 use crate::graph_digger::get_reversible_node_successors_f_n;
 use crate::kmer::{precision_for_kmer, Kmer, KmerN, KmerNHashMap};
 use crate::model::{complement, to_ambiguous_iupac, BIN2NT};
+use crate::output::StdioOutput;
+use crate::paired_reads;
 use crate::read_holder::ReadHolder;
 use crate::reads_getter::ReadPair;
 use rayon::prelude::*;
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::io::Write;
@@ -260,6 +261,54 @@ impl GfaKmerRow {
             Self::Words15(row) => row.len(),
             Self::Words16(row) => row.len(),
         }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Words1(row) => row.capacity(),
+            Self::Words2(row) => row.capacity(),
+            Self::Words3(row) => row.capacity(),
+            Self::Words4(row) => row.capacity(),
+            Self::Words5(row) => row.capacity(),
+            Self::Words6(row) => row.capacity(),
+            Self::Words7(row) => row.capacity(),
+            Self::Words8(row) => row.capacity(),
+            Self::Words9(row) => row.capacity(),
+            Self::Words10(row) => row.capacity(),
+            Self::Words11(row) => row.capacity(),
+            Self::Words12(row) => row.capacity(),
+            Self::Words13(row) => row.capacity(),
+            Self::Words14(row) => row.capacity(),
+            Self::Words15(row) => row.capacity(),
+            Self::Words16(row) => row.capacity(),
+        }
+    }
+
+    fn element_size(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Words1(_) => std::mem::size_of::<KmerN<1>>(),
+            Self::Words2(_) => std::mem::size_of::<KmerN<2>>(),
+            Self::Words3(_) => std::mem::size_of::<KmerN<3>>(),
+            Self::Words4(_) => std::mem::size_of::<KmerN<4>>(),
+            Self::Words5(_) => std::mem::size_of::<KmerN<5>>(),
+            Self::Words6(_) => std::mem::size_of::<KmerN<6>>(),
+            Self::Words7(_) => std::mem::size_of::<KmerN<7>>(),
+            Self::Words8(_) => std::mem::size_of::<KmerN<8>>(),
+            Self::Words9(_) => std::mem::size_of::<KmerN<9>>(),
+            Self::Words10(_) => std::mem::size_of::<KmerN<10>>(),
+            Self::Words11(_) => std::mem::size_of::<KmerN<11>>(),
+            Self::Words12(_) => std::mem::size_of::<KmerN<12>>(),
+            Self::Words13(_) => std::mem::size_of::<KmerN<13>>(),
+            Self::Words14(_) => std::mem::size_of::<KmerN<14>>(),
+            Self::Words15(_) => std::mem::size_of::<KmerN<15>>(),
+            Self::Words16(_) => std::mem::size_of::<KmerN<16>>(),
+        }
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.capacity() * self.element_size()
     }
 
     pub fn push(&mut self, evidence: GfaKmerEvidence) {
@@ -699,6 +748,23 @@ impl GfaKmerRows {
 
     fn len(&self) -> usize {
         self.0.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    fn entries_len(&self) -> usize {
+        self.0.iter().map(GfaKmerRow::len).sum()
+    }
+
+    fn entries_capacity(&self) -> usize {
+        self.0.iter().map(GfaKmerRow::capacity).sum()
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<GfaKmerRow>()
+            + self.0.iter().map(GfaKmerRow::capacity_bytes).sum::<usize>()
     }
 
     fn resize_with_empty(&mut self, len: usize) {
@@ -1559,6 +1625,49 @@ pub struct GfaGraph {
     pub max_num: i32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GfaGraphStorageStats {
+    pub graphs: usize,
+    pub live_segments: usize,
+    pub segment_slots_len: usize,
+    pub segment_slots_capacity: usize,
+    pub segment_free_len: usize,
+    pub bases_len: usize,
+    pub bases_capacity: usize,
+    pub forks_len: usize,
+    pub forks_capacity: usize,
+    pub evidence_rows_len: usize,
+    pub evidence_rows_capacity: usize,
+    pub evidence_entries_len: usize,
+    pub evidence_entries_capacity: usize,
+    pub left_connections: usize,
+    pub right_connections: usize,
+    pub compat_refs: usize,
+    pub estimated_bytes: usize,
+}
+
+impl GfaGraphStorageStats {
+    pub fn add_assign(&mut self, other: Self) {
+        self.graphs += other.graphs;
+        self.live_segments += other.live_segments;
+        self.segment_slots_len += other.segment_slots_len;
+        self.segment_slots_capacity += other.segment_slots_capacity;
+        self.segment_free_len += other.segment_free_len;
+        self.bases_len += other.bases_len;
+        self.bases_capacity += other.bases_capacity;
+        self.forks_len += other.forks_len;
+        self.forks_capacity += other.forks_capacity;
+        self.evidence_rows_len += other.evidence_rows_len;
+        self.evidence_rows_capacity += other.evidence_rows_capacity;
+        self.evidence_entries_len += other.evidence_entries_len;
+        self.evidence_entries_capacity += other.evidence_entries_capacity;
+        self.left_connections += other.left_connections;
+        self.right_connections += other.right_connections;
+        self.compat_refs += other.compat_refs;
+        self.estimated_bytes += other.estimated_bytes;
+    }
+}
+
 impl Clone for GfaGraph {
     fn clone(&self) -> Self {
         let mut old_to_new: HashMap<GfaSegmentId, GfaSegmentId> = HashMap::new();
@@ -1652,6 +1761,46 @@ impl GfaGraph {
 
     pub fn is_empty(&self) -> bool {
         self.segment_head.is_none()
+    }
+
+    pub fn storage_stats(&self) -> GfaGraphStorageStats {
+        let mut stats = GfaGraphStorageStats {
+            graphs: 1,
+            segment_slots_len: self.segment_slots.len(),
+            segment_slots_capacity: self.segment_slots.capacity(),
+            segment_free_len: self.segment_free.len(),
+            estimated_bytes: self.segment_slots.capacity() * std::mem::size_of::<GfaSegmentSlot>()
+                + self.segment_free.capacity() * std::mem::size_of::<usize>()
+                + self.target.capacity()
+                + self.k_signature.capacity() * std::mem::size_of::<usize>(),
+            ..GfaGraphStorageStats::default()
+        };
+        for slot in &self.segment_slots {
+            if !slot.live {
+                continue;
+            }
+            stats.live_segments += 1;
+            stats.bases_len += slot.segment.seq.len();
+            stats.bases_capacity += slot.segment.seq.capacity();
+            stats.forks_len += slot.segment.forks.len();
+            stats.forks_capacity += slot.segment.forks.capacity();
+            stats.evidence_rows_len +=
+                slot.segment.left_kmers.len() + slot.segment.right_kmers.len();
+            stats.evidence_rows_capacity +=
+                slot.segment.left_kmers.capacity() + slot.segment.right_kmers.capacity();
+            stats.evidence_entries_len +=
+                slot.segment.left_kmers.entries_len() + slot.segment.right_kmers.entries_len();
+            stats.evidence_entries_capacity += slot.segment.left_kmers.entries_capacity()
+                + slot.segment.right_kmers.entries_capacity();
+            stats.left_connections += slot.left_connections.len();
+            stats.right_connections += slot.right_connections.len();
+            stats.compat_refs += usize::from(slot.compat_segment_ref.get().is_some());
+            stats.estimated_bytes += slot.segment.seq.capacity() * std::mem::size_of::<GfaBase>()
+                + slot.segment.forks.capacity() * std::mem::size_of::<i32>()
+                + slot.segment.left_kmers.capacity_bytes()
+                + slot.segment.right_kmers.capacity_bytes();
+        }
+        stats
     }
 
     pub fn segment_refs_in_order(&self) -> Vec<GfaSegmentRef> {
@@ -2787,7 +2936,7 @@ impl GfaGraph {
             let coverage = if self.is_aa {
                 Self::format_gfa_coverage(kmer_count as f64 / 3.0)
             } else {
-                kmer_count.to_string()
+                Self::format_gfa_coverage(kmer_count as f64)
             };
             writeln!(
                 out,
@@ -4513,8 +4662,16 @@ impl GfaGraph {
     }
 
     fn format_gfa_coverage(value: f64) -> String {
-        if value.fract() == 0.0 {
-            return format!("{value:.0}");
+        if value != 0.0 && (value.abs() >= 1.0e6 || value.abs() < 1.0e-4) {
+            let formatted = format!("{value:.5e}");
+            if let Some(exp_pos) = formatted.find('e') {
+                let mantissa = &formatted[..exp_pos];
+                let exponent = formatted[exp_pos + 1..]
+                    .parse::<i32>()
+                    .expect("Rust scientific exponent should parse");
+                return format!("{mantissa}e{exponent:+03}");
+            }
+            return formatted;
         }
         let mut formatted = format!("{value:.6}");
         while formatted.contains('.') && formatted.ends_with('0') {
@@ -8859,6 +9016,81 @@ impl<V> GraphCleanerKmerMap<V> {
         self.get_compact(kmer).is_some()
     }
 
+    #[inline(always)]
+    fn contains_n<const N: usize>(&self, kmer: &KmerN<N>) -> bool {
+        self.get_n(kmer).is_some()
+    }
+
+    #[inline(always)]
+    fn get_n<const N: usize>(&self, kmer: &KmerN<N>) -> Option<&V> {
+        match self {
+            Self::Words1(map) => {
+                debug_assert_eq!(N, 1);
+                map.get(&KmerN::<1>::from_words(kmer.as_words()))
+            }
+            Self::Words2(map) => {
+                debug_assert_eq!(N, 2);
+                map.get(&KmerN::<2>::from_words(kmer.as_words()))
+            }
+            Self::Words3(map) => {
+                debug_assert_eq!(N, 3);
+                map.get(&KmerN::<3>::from_words(kmer.as_words()))
+            }
+            Self::Words4(map) => {
+                debug_assert_eq!(N, 4);
+                map.get(&KmerN::<4>::from_words(kmer.as_words()))
+            }
+            Self::Words5(map) => {
+                debug_assert_eq!(N, 5);
+                map.get(&KmerN::<5>::from_words(kmer.as_words()))
+            }
+            Self::Words6(map) => {
+                debug_assert_eq!(N, 6);
+                map.get(&KmerN::<6>::from_words(kmer.as_words()))
+            }
+            Self::Words7(map) => {
+                debug_assert_eq!(N, 7);
+                map.get(&KmerN::<7>::from_words(kmer.as_words()))
+            }
+            Self::Words8(map) => {
+                debug_assert_eq!(N, 8);
+                map.get(&KmerN::<8>::from_words(kmer.as_words()))
+            }
+            Self::Words9(map) => {
+                debug_assert_eq!(N, 9);
+                map.get(&KmerN::<9>::from_words(kmer.as_words()))
+            }
+            Self::Words10(map) => {
+                debug_assert_eq!(N, 10);
+                map.get(&KmerN::<10>::from_words(kmer.as_words()))
+            }
+            Self::Words11(map) => {
+                debug_assert_eq!(N, 11);
+                map.get(&KmerN::<11>::from_words(kmer.as_words()))
+            }
+            Self::Words12(map) => {
+                debug_assert_eq!(N, 12);
+                map.get(&KmerN::<12>::from_words(kmer.as_words()))
+            }
+            Self::Words13(map) => {
+                debug_assert_eq!(N, 13);
+                map.get(&KmerN::<13>::from_words(kmer.as_words()))
+            }
+            Self::Words14(map) => {
+                debug_assert_eq!(N, 14);
+                map.get(&KmerN::<14>::from_words(kmer.as_words()))
+            }
+            Self::Words15(map) => {
+                debug_assert_eq!(N, 15);
+                map.get(&KmerN::<15>::from_words(kmer.as_words()))
+            }
+            Self::Words16(map) => {
+                debug_assert_eq!(N, 16);
+                map.get(&KmerN::<16>::from_words(kmer.as_words()))
+            }
+        }
+    }
+
     fn get_compact(&self, kmer: &GraphCleanerKmerKey) -> Option<&V> {
         macro_rules! get {
             ($map:expr, $n:literal) => {{
@@ -8883,6 +9115,94 @@ impl<V> GraphCleanerKmerMap<V> {
             Self::Words14(map) => get!(map, 14),
             Self::Words15(map) => get!(map, 15),
             Self::Words16(map) => get!(map, 16),
+        }
+    }
+
+    fn entry_or_default_n<const N: usize>(&mut self, kmer: KmerN<N>) -> &mut V
+    where
+        V: Default,
+    {
+        match self {
+            Self::Words1(map) => {
+                debug_assert_eq!(N, 1);
+                map.entry(KmerN::<1>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words2(map) => {
+                debug_assert_eq!(N, 2);
+                map.entry(KmerN::<2>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words3(map) => {
+                debug_assert_eq!(N, 3);
+                map.entry(KmerN::<3>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words4(map) => {
+                debug_assert_eq!(N, 4);
+                map.entry(KmerN::<4>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words5(map) => {
+                debug_assert_eq!(N, 5);
+                map.entry(KmerN::<5>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words6(map) => {
+                debug_assert_eq!(N, 6);
+                map.entry(KmerN::<6>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words7(map) => {
+                debug_assert_eq!(N, 7);
+                map.entry(KmerN::<7>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words8(map) => {
+                debug_assert_eq!(N, 8);
+                map.entry(KmerN::<8>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words9(map) => {
+                debug_assert_eq!(N, 9);
+                map.entry(KmerN::<9>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words10(map) => {
+                debug_assert_eq!(N, 10);
+                map.entry(KmerN::<10>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words11(map) => {
+                debug_assert_eq!(N, 11);
+                map.entry(KmerN::<11>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words12(map) => {
+                debug_assert_eq!(N, 12);
+                map.entry(KmerN::<12>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words13(map) => {
+                debug_assert_eq!(N, 13);
+                map.entry(KmerN::<13>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words14(map) => {
+                debug_assert_eq!(N, 14);
+                map.entry(KmerN::<14>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words15(map) => {
+                debug_assert_eq!(N, 15);
+                map.entry(KmerN::<15>::from_words(kmer.as_words()))
+                    .or_default()
+            }
+            Self::Words16(map) => {
+                debug_assert_eq!(N, 16);
+                map.entry(KmerN::<16>::from_words(kmer.as_words()))
+                    .or_default()
+            }
         }
     }
 
@@ -9141,6 +9461,19 @@ impl<const N: usize> GraphCleanerBlockedBucket<N> {
                 .filter(|(_, read_pos)| !read_pos.hits.is_empty())
                 .count()
     }
+
+    fn total_hit_count(&self) -> usize {
+        self.cells
+            .iter()
+            .flatten()
+            .map(|(_, read_pos)| read_pos.hits.len())
+            .sum::<usize>()
+            + self
+                .extra
+                .iter()
+                .map(|(_, read_pos)| read_pos.hits.len())
+                .sum::<usize>()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -9187,6 +9520,13 @@ impl<const N: usize> GraphCleanerBlockedReadPosMap<N> {
         self.buckets
             .iter()
             .map(GraphCleanerBlockedBucket::occupied_read_pos_count)
+            .sum()
+    }
+
+    fn total_hit_count(&self) -> usize {
+        self.buckets
+            .iter()
+            .map(GraphCleanerBlockedBucket::total_hit_count)
             .sum()
     }
 
@@ -9462,6 +9802,27 @@ impl GraphCleanerReadPosMap {
             Self::Words16(map) => map.occupied_read_pos_count(),
         }
     }
+
+    fn total_hit_count(&self) -> usize {
+        match self {
+            Self::Words1(map) => map.total_hit_count(),
+            Self::Words2(map) => map.total_hit_count(),
+            Self::Words3(map) => map.total_hit_count(),
+            Self::Words4(map) => map.total_hit_count(),
+            Self::Words5(map) => map.total_hit_count(),
+            Self::Words6(map) => map.total_hit_count(),
+            Self::Words7(map) => map.total_hit_count(),
+            Self::Words8(map) => map.total_hit_count(),
+            Self::Words9(map) => map.total_hit_count(),
+            Self::Words10(map) => map.total_hit_count(),
+            Self::Words11(map) => map.total_hit_count(),
+            Self::Words12(map) => map.total_hit_count(),
+            Self::Words13(map) => map.total_hit_count(),
+            Self::Words14(map) => map.total_hit_count(),
+            Self::Words15(map) => map.total_hit_count(),
+            Self::Words16(map) => map.total_hit_count(),
+        }
+    }
 }
 
 impl std::ops::Index<&Kmer> for GraphCleanerReadPosMap {
@@ -9523,12 +9884,14 @@ struct GraphCleanerIndexJobResult<const N: usize> {
     hits: Vec<GraphCleanerPendingReadHit<N>>,
 }
 
-#[derive(Clone, Debug)]
-pub struct GraphCleaner {
+#[derive(Clone)]
+pub struct GraphCleaner<'a> {
     pub kmer_len: usize,
     pub entropy_level: f64,
     pub no_reads: bool,
     pub no_pairs: bool,
+    graph: Option<&'a KmerCount>,
+    graph_kmers: Option<GraphCleanerKmerMap<()>>,
     pub read_length: usize,
     pub insert_length: usize,
     pub insert_min: usize,
@@ -9540,7 +9903,7 @@ pub struct GraphCleaner {
     pub kmers_in_assembly: usize,
 }
 
-impl GraphCleaner {
+impl<'a> GraphCleaner<'a> {
     /// First-pass port of `GraphCleaner` construction through read indexing.
     ///
     /// This does not yet run upstream `AlignReads`; it translates the
@@ -9556,11 +9919,56 @@ impl GraphCleaner {
         no_pairs: bool,
         ncores: usize,
     ) -> Self {
-        let mut cleaner = Self {
+        let mut cleaner = Self::new_empty(kmer_len, entropy_level, no_reads, no_pairs, None);
+        if no_reads && no_pairs {
+            return cleaner;
+        }
+        cleaner.estimate_reads_from_raw_lengths(raw_reads);
+        cleaner.color_kmers(graphs, ncores);
+        cleaner.init_kmer_hash(graphs);
+        cleaner.clip_reads(raw_reads);
+        cleaner.index_reads(raw_reads, graphs.first().map(|g| g.id).unwrap_or_default());
+        cleaner
+    }
+
+    pub fn new_with_graph(
+        graphs: &mut [GfaGraph],
+        graph: &'a KmerCount,
+        raw_reads: &mut [ReadPair],
+        kmer_len: usize,
+        fraction: f64,
+        entropy_level: f64,
+        no_reads: bool,
+        no_pairs: bool,
+        ncores: usize,
+    ) -> Self {
+        let mut cleaner = Self::new_empty(kmer_len, entropy_level, no_reads, no_pairs, Some(graph));
+        if no_reads && no_pairs {
+            return cleaner;
+        }
+        cleaner.estimate_reads(raw_reads, graph, fraction, ncores);
+        cleaner.init_graph_kmers(graph);
+        cleaner.color_kmers(graphs, ncores);
+        cleaner.init_kmer_hash(graphs);
+        cleaner.clip_reads(raw_reads);
+        cleaner.index_reads(raw_reads, graphs.first().map(|g| g.id).unwrap_or_default());
+        cleaner
+    }
+
+    fn new_empty(
+        kmer_len: usize,
+        entropy_level: f64,
+        no_reads: bool,
+        no_pairs: bool,
+        graph: Option<&'a KmerCount>,
+    ) -> Self {
+        Self {
             kmer_len,
             entropy_level,
             no_reads,
             no_pairs,
+            graph,
+            graph_kmers: None,
             read_length: 0,
             insert_length: 0,
             insert_min: 0,
@@ -9570,20 +9978,77 @@ impl GraphCleaner {
             read_pos: GraphCleanerReadPosMap::new(kmer_len),
             selected_read_blocks: GraphCleanerBlockedIndex::new(1000),
             kmers_in_assembly: 0,
-        };
-        if no_reads && no_pairs {
-            return cleaner;
         }
-        cleaner.estimate_reads(raw_reads);
-        cleaner.color_kmers(graphs, ncores);
-        cleaner.init_kmer_hash(graphs);
-        cleaner.clip_reads(raw_reads);
-        cleaner.index_reads(raw_reads, graphs.first().map(|g| g.id).unwrap_or_default());
-        cleaner
     }
 
     /// Port of `GraphCleaner::EstimateReads` without mate-connection sampling.
-    pub fn estimate_reads(&mut self, raw_reads: &[ReadPair]) {
+    pub fn estimate_reads(
+        &mut self,
+        raw_reads: &[ReadPair],
+        graph: &KmerCount,
+        fraction: f64,
+        ncores: usize,
+    ) {
+        let mut total_seq = 0usize;
+        let mut total_reads = 0usize;
+        let mut mates = 0usize;
+        for reads in raw_reads {
+            total_seq += reads[0].total_seq() + reads[1].total_seq();
+            total_reads += reads[0].read_num() + reads[1].read_num();
+            mates += reads[0].read_num();
+        }
+        self.read_length = if total_reads > 0 {
+            ((total_seq as f64 / total_reads as f64) + 0.5).floor() as usize
+        } else {
+            0
+        };
+
+        if mates > 0 {
+            let connected = paired_reads::connect_pairs_full_with_output(
+                &sample_mate_pairs_for_insert_estimate(raw_reads, 10_000, ncores),
+                graph,
+                self.kmer_len,
+                2000,
+                fraction,
+                0,
+                false,
+                &StdioOutput,
+            )
+            .connected;
+            let mut connected_lengths = connected
+                .read_lengths()
+                .iter()
+                .copied()
+                .map(|len| len as usize)
+                .collect::<Vec<_>>();
+            connected_lengths.sort_unstable();
+            self.insert_length = nxx_from_lengths(&connected_lengths, 0.50);
+            self.insert_max = nxx_from_lengths(&connected_lengths, 0.15);
+            self.insert_min = nxx_from_lengths(&connected_lengths, 0.85);
+        }
+        crate::rss_probe::log_values(
+            "graph_cleaner_estimate_reads",
+            &[
+                ("read_length", self.read_length),
+                ("insert_max", self.insert_max),
+                ("insert_length", self.insert_length),
+                ("insert_min", self.insert_min),
+            ],
+        );
+    }
+
+    fn init_graph_kmers(&mut self, graph: &KmerCount) {
+        crate::dispatch_kmer_precision!(self.kmer_len, |N| {
+            let mut graph_kmers = GraphCleanerKmerMap::new_n::<N>();
+            for index in 0..graph.size() {
+                let (kmer, _) = graph.get_kmer_count_n::<N>(index);
+                let _ = graph_kmers.entry_or_default_n(kmer);
+            }
+            self.graph_kmers = Some(graph_kmers);
+        });
+    }
+
+    fn estimate_reads_from_raw_lengths(&mut self, raw_reads: &[ReadPair]) {
         let mut total_seq = 0usize;
         let mut total_reads = 0usize;
         let mut paired_lengths = Vec::new();
@@ -9745,6 +10210,14 @@ impl GraphCleaner {
 
     /// Port of `GraphCleaner::ClipReads`.
     pub fn clip_reads(&mut self, raw_reads: &mut [ReadPair]) {
+        let total_reads: usize = raw_reads
+            .iter()
+            .map(|reads| reads[0].read_num() + reads[1].read_num())
+            .sum();
+        let total_seq: usize = raw_reads
+            .iter()
+            .map(|reads| reads[0].total_seq() + reads[1].total_seq())
+            .sum();
         self.read_colors = raw_reads
             .par_iter_mut()
             .map(|reads| {
@@ -9753,6 +10226,23 @@ impl GraphCleaner {
                 colors
             })
             .collect();
+        let total_reads_after: usize = raw_reads
+            .iter()
+            .map(|reads| reads[0].read_num() + reads[1].read_num())
+            .sum();
+        let total_seq_after: usize = raw_reads
+            .iter()
+            .map(|reads| reads[0].total_seq() + reads[1].total_seq())
+            .sum();
+        crate::rss_probe::log_values(
+            "graph_cleaner_clip_reads",
+            &[
+                ("raw_reads", total_reads),
+                ("raw_sequence", total_seq),
+                ("reads_after_clip", total_reads_after),
+                ("sequence_after_clip", total_seq_after),
+            ],
+        );
     }
 
     /// Port of `GraphCleaner::ClipReadsJob`.
@@ -9999,9 +10489,20 @@ impl GraphCleaner {
                 Some((possible_extend, read_len, reversed, selected))
             })
             .collect();
-        hits.sort_by(|left, right| right.0.cmp(&left.0));
-
-        for (possible_extend, read_len, reversed, selected) in hits {
+        let mut hit_idx = 0usize;
+        let mut sorted_so_far = 0usize;
+        let chunk_for_sort = 25usize;
+        while hit_idx < hits.len() {
+            if hit_idx == sorted_so_far {
+                sorted_so_far = (sorted_so_far + chunk_for_sort).min(hits.len());
+                cpp_partial_sort_by(
+                    &mut hits[hit_idx..],
+                    sorted_so_far - hit_idx,
+                    |left, right| right.0.cmp(&left.0),
+                );
+            }
+            let (possible_extend, read_len, reversed, selected) = hits[hit_idx];
+            hit_idx += 1;
             let Some(first_len) = counts.keys().next().copied() else {
                 return (GraphCleanerReadSupport::Supported, slen);
             };
@@ -10020,16 +10521,14 @@ impl GraphCleaner {
             if left_clip + right_clip > selected_sequence.len() {
                 continue;
             }
-            let read_seq = if reversed {
-                Cow::Owned(reverse_complement_string(&selected_sequence))
-            } else {
-                Cow::Borrowed(selected_sequence.as_str())
-            };
-            let right_bound = read_seq.len().saturating_sub(right_clip);
-            if left_clip > right_bound {
+            let Some(clipped) = graph_cleaner_oriented_clipped_sequence(
+                &selected_sequence,
+                left_clip,
+                right_clip,
+                reversed,
+            ) else {
                 continue;
-            }
-            let clipped = &read_seq[left_clip..right_bound];
+            };
             let extend = clipped.len().min(common_prefix_len(
                 clipped.as_bytes(),
                 compare_seq.as_bytes(),
@@ -10201,9 +10700,21 @@ impl GraphCleaner {
                 }
             }
         }
-        hits.sort_by(|left, right| right.0.cmp(&left.0));
-
-        for (possible_extend, first_clip, read_len, reversed, mate_exists, selected) in hits {
+        let mut hit_idx = 0usize;
+        let mut sorted_so_far = 0usize;
+        let chunk_for_sort = 25usize;
+        while hit_idx < hits.len() {
+            if hit_idx == sorted_so_far {
+                sorted_so_far = (sorted_so_far + chunk_for_sort).min(hits.len());
+                cpp_partial_sort_by(
+                    &mut hits[hit_idx..],
+                    sorted_so_far - hit_idx,
+                    |left, right| right.0.cmp(&left.0),
+                );
+            }
+            let (possible_extend, first_clip, read_len, reversed, mate_exists, selected) =
+                hits[hit_idx];
+            hit_idx += 1;
             let Some(first_len) = counts.keys().next().copied() else {
                 return (GraphCleanerReadSupport::Supported, slen);
             };
@@ -10223,16 +10734,14 @@ impl GraphCleaner {
             if left_clip + right_clip > selected_sequence.len() {
                 continue;
             }
-            let read_seq = if reversed {
-                Cow::Owned(reverse_complement_string(&selected_sequence))
-            } else {
-                Cow::Borrowed(selected_sequence.as_str())
-            };
-            let right_bound = read_seq.len().saturating_sub(right_clip);
-            if left_clip > right_bound {
+            let Some(clipped) = graph_cleaner_oriented_clipped_sequence(
+                &selected_sequence,
+                left_clip,
+                right_clip,
+                reversed,
+            ) else {
                 continue;
-            }
-            let clipped = &read_seq[left_clip..right_bound];
+            };
             let extend = clipped.len().min(common_prefix_len(
                 clipped.as_bytes(),
                 compare_seq.as_bytes(),
@@ -10382,7 +10891,16 @@ impl GraphCleaner {
         let mut filtered = Vec::new();
         for (graph_id, chunk) in by_color {
             self.init_kmer_hash(&chunk);
-            self.index_reads(clipped_reads, graph_id);
+            let selected_reads = self.index_reads(clipped_reads, graph_id);
+            crate::rss_probe::log_values(
+                "graph_cleaner_after_index_reads",
+                &[
+                    ("graph_id", graph_id as usize),
+                    ("selected_reads", selected_reads),
+                    ("read_hash_elements", self.kmers_in_assembly),
+                    ("total_entries", self.read_pos.total_hit_count()),
+                ],
+            );
             filtered.extend(self.align_reads(
                 clipped_reads,
                 chunk,
@@ -10407,8 +10925,20 @@ impl GraphCleaner {
         not_aligned_count: usize,
         aligned_count: usize,
     ) -> Vec<GfaGraph> {
+        crate::rss_probe::log_values(
+            "graph_cleaner_align_job_start",
+            &[("live_segments", graph.len())],
+        );
         self.align_reads_same_pair_bubble_pass(&mut graph, maxp);
+        crate::rss_probe::log_values(
+            "graph_cleaner_after_same_pair_bubble",
+            &[("live_segments", graph.len())],
+        );
         graph.cut_to_chunks();
+        crate::rss_probe::log_values(
+            "graph_cleaner_after_cut_to_chunks",
+            &[("live_segments", graph.len())],
+        );
         let mut graph_copy = graph.clone();
         let initial_gsize = graph.len().max(1);
         let mut last_gsize = initial_gsize;
@@ -10429,12 +10959,24 @@ impl GraphCleaner {
                 initial_gsize,
                 &mut last_gsize,
             );
+            crate::rss_probe::log_values(
+                "graph_cleaner_after_read_support_pass",
+                &[("live_segments", graph.len())],
+            );
             if !interrupted {
                 graph.reduce_graph(min_len.min(i32::MAX as usize) as i32, &mut copies);
                 last_gsize = graph.len();
+                crate::rss_probe::log_values(
+                    "graph_cleaner_after_read_reduce_graph",
+                    &[("live_segments", graph.len())],
+                );
             } else {
                 read_interrupted = true;
                 graph = graph_copy;
+                crate::rss_probe::log_values(
+                    "graph_cleaner_after_read_interrupt_restore",
+                    &[("live_segments", graph.len())],
+                );
             }
         }
         if !read_interrupted && !self.no_pairs && self.insert_length > 0 {
@@ -10465,10 +11007,27 @@ impl GraphCleaner {
                 graph = graph_copy;
             }
         }
+        crate::rss_probe::log_values(
+            "graph_cleaner_before_remove_redundant_paths",
+            &[("live_segments", graph.len())],
+        );
         graph.remove_redundant_paths(maxp);
+        crate::rss_probe::log_values(
+            "graph_cleaner_after_remove_redundant_paths",
+            &[("live_segments", graph.len())],
+        );
         graph.merge_forks();
+        crate::rss_probe::log_values(
+            "graph_cleaner_after_merge_forks",
+            &[("live_segments", graph.len())],
+        );
         graph.assign_group_number();
-        graph.split_groups_into()
+        let split = graph.split_groups_into();
+        crate::rss_probe::log_values(
+            "graph_cleaner_after_split_groups",
+            &[("graphs", split.len())],
+        );
+        split
     }
 
     fn align_reads_same_pair_bubble_pass(&self, graph: &mut GfaGraph, maxp: usize) {
@@ -11004,7 +11563,7 @@ impl GraphCleaner {
     ) -> bool {
         let mut included = false;
         let rlen = read.len();
-        for start in 0..=rlen - self.kmer_len {
+        for start in (0..=rlen - self.kmer_len).rev() {
             let pos = start;
             let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[start..start + self.kmer_len]);
             let terminal = pos == rlen - self.kmer_len;
@@ -11108,7 +11667,7 @@ impl GraphCleaner {
     ) -> Vec<GraphCleanerPendingReadHit<N>> {
         let mut hits = Vec::new();
         let rlen = read.len();
-        for start in 0..=rlen - self.kmer_len {
+        for start in (0..=rlen - self.kmer_len).rev() {
             let pos = start;
             let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[start..start + self.kmer_len]);
             let terminal = pos == rlen - self.kmer_len;
@@ -11305,37 +11864,43 @@ impl GraphCleaner {
         if read.len() < self.kmer_len {
             return (String::new(), 0);
         }
-        let mut bases = vec![false; read.len()];
+        let kmer_count = read.len() - self.kmer_len + 1;
+        let mut kmers = Vec::with_capacity(kmer_count);
+        let mut good_base_delta = vec![0i32; read.len() + 1];
         for start in 0..=read.len() - self.kmer_len {
             let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[start..start + self.kmer_len]);
-            let direct = GraphCleanerKmerKey::from_kmer_n(kmer);
-            let revcomp = GraphCleanerKmerKey::from_kmer_n(kmer.revcomp(self.kmer_len));
-            if self.graph_colors.contains_compact(&direct)
-                || self.graph_colors.contains_compact(&revcomp)
-            {
-                for base in &mut bases[start..start + self.kmer_len] {
-                    *base = true;
-                }
+            let revcomp = kmer.revcomp(self.kmer_len);
+            let good_node = self.graph_has_good_node_n(&kmer, &revcomp);
+            kmers.push((kmer, revcomp));
+            if good_node {
+                good_base_delta[start] += 1;
+                good_base_delta[start + self.kmer_len] -= 1;
             }
         }
 
         let mut best_left = 0usize;
         let mut best_len = 0usize;
-        let mut pos = 0usize;
-        while pos < bases.len() {
-            while pos < bases.len() && !bases[pos] {
-                pos += 1;
-            }
-            let current_left = pos;
-            let mut current_len = 0usize;
-            while pos < bases.len() && bases[pos] {
-                pos += 1;
+        let mut current_left = 0usize;
+        let mut current_len = 0usize;
+        let mut depth = 0i32;
+        for (pos, delta) in good_base_delta.iter().take(read.len()).copied().enumerate() {
+            depth += delta;
+            if depth > 0 {
+                if current_len == 0 {
+                    current_left = pos;
+                }
                 current_len += 1;
+            } else if current_len > 0 {
+                if current_len > best_len {
+                    best_left = current_left;
+                    best_len = current_len;
+                }
+                current_len = 0;
             }
-            if current_len > best_len {
-                best_left = current_left;
-                best_len = current_len;
-            }
+        }
+        if current_len > best_len {
+            best_left = current_left;
+            best_len = current_len;
         }
 
         if best_len < self.kmer_len {
@@ -11344,17 +11909,30 @@ impl GraphCleaner {
         let clipped = read[best_left..best_left + best_len].to_string();
         let mut color = 0u8;
         for start in best_left..=best_left + best_len - self.kmer_len {
-            let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[start..start + self.kmer_len]);
-            let direct = GraphCleanerKmerKey::from_kmer_n(kmer);
-            if let Some(kmer_color) = self.graph_colors.get_compact(&direct) {
+            let (kmer, revcomp) = kmers[start];
+            if let Some(kmer_color) = self.graph_colors.get_n(&kmer) {
                 color |= *kmer_color;
             }
-            let revcomp = GraphCleanerKmerKey::from_kmer_n(kmer.revcomp(self.kmer_len));
-            if let Some(kmer_color) = self.graph_colors.get_compact(&revcomp) {
+            if let Some(kmer_color) = self.graph_colors.get_n(&revcomp) {
                 color |= *kmer_color;
             }
         }
         (clipped, color)
+    }
+
+    fn graph_has_good_node_n<const N: usize>(&self, kmer: &KmerN<N>, revcomp: &KmerN<N>) -> bool {
+        if let Some(graph_kmers) = &self.graph_kmers {
+            let canonical = if *revcomp < *kmer { *revcomp } else { *kmer };
+            return graph_kmers.contains_n(&canonical);
+        }
+        let Some(graph) = self.graph else {
+            let direct = GraphCleanerKmerKey::from_kmer_n(*kmer);
+            let revcomp = GraphCleanerKmerKey::from_kmer_n(*revcomp);
+            return self.graph_colors.contains_compact(&direct)
+                || self.graph_colors.contains_compact(&revcomp);
+        };
+        let canonical = if *revcomp < *kmer { *revcomp } else { *kmer };
+        graph.find_n(&canonical) != graph.size()
     }
 }
 
@@ -11397,6 +11975,80 @@ fn nxx_from_lengths(lengths: &[usize], xx: f64) -> usize {
         acc += len;
     }
     lengths[0]
+}
+
+struct GraphCleanerMinstdRand0(u64);
+
+impl GraphCleanerMinstdRand0 {
+    fn new() -> Self {
+        Self(1)
+    }
+
+    fn next(&mut self) -> u64 {
+        const A: u64 = 16_807;
+        const M: u64 = 2_147_483_647;
+        self.0 = (A * self.0) % M;
+        self.0
+    }
+
+    fn uniform(&mut self, upper_exclusive: u64) -> u64 {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        self.next() % upper_exclusive
+    }
+}
+
+fn sample_mate_pairs_for_insert_estimate(
+    raw_reads: &[ReadPair],
+    sample_size: usize,
+    ncores: usize,
+) -> Vec<ReadPair> {
+    let total_pairs: usize = raw_reads.iter().map(|reads| reads[0].read_num() / 2).sum();
+    if total_pairs == 0 {
+        return Vec::new();
+    }
+
+    let selection: HashSet<usize> = if total_pairs > 2 * sample_size {
+        let mut generator = GraphCleanerMinstdRand0::new();
+        let mut selection = HashSet::with_capacity(sample_size);
+        while selection.len() < sample_size {
+            selection.insert(generator.uniform(total_pairs as u64) as usize);
+        }
+        selection
+    } else {
+        (0..total_pairs).collect()
+    };
+
+    let sub_sample = (sample_size / ncores.max(1)).max(1);
+    let mut mate_pairs = Vec::new();
+    let mut mp = 0usize;
+    let mut num = 0usize;
+    for reads in raw_reads {
+        let mut iter = reads[0].string_iter();
+        while !iter.at_end() {
+            let is1 = iter.clone();
+            iter.advance();
+            if iter.at_end() {
+                break;
+            }
+            let is2 = iter.clone();
+            iter.advance();
+            if selection.contains(&mp) {
+                if num % sub_sample == 0 {
+                    mate_pairs.push([ReadHolder::new(true), ReadHolder::new(false)]);
+                }
+                let pair = mate_pairs
+                    .last_mut()
+                    .expect("sample group exists for selected mate pair");
+                pair[0].push_back_iter(&is1);
+                pair[0].push_back_iter(&is2);
+                num += 1;
+            }
+            mp += 1;
+        }
+    }
+    mate_pairs
 }
 
 fn graph_cleaner_read_counts_id(
@@ -11638,6 +12290,39 @@ fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
         .zip(right.iter())
         .take_while(|(left, right)| left == right)
         .count()
+}
+
+fn graph_cleaner_oriented_clipped_sequence(
+    sequence: &str,
+    left_clip: usize,
+    right_clip: usize,
+    reversed: bool,
+) -> Option<String> {
+    let right_bound = sequence.len().checked_sub(right_clip)?;
+    if left_clip > right_bound {
+        return None;
+    }
+    let clipped = &sequence[left_clip..right_bound];
+    Some(if reversed {
+        reverse_complement_string(clipped)
+    } else {
+        clipped.to_string()
+    })
+}
+
+fn cpp_partial_sort_by<T, F>(items: &mut [T], sorted_count: usize, mut compare: F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    if sorted_count == 0 || items.len() <= 1 {
+        return;
+    }
+    if sorted_count >= items.len() {
+        items.sort_unstable_by(compare);
+        return;
+    }
+    items.select_nth_unstable_by(sorted_count, &mut compare);
+    items[..sorted_count].sort_unstable_by(compare);
 }
 
 fn find_all_subseq_positions(sequence: &str, needle: &str) -> Vec<usize> {

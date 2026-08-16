@@ -201,6 +201,26 @@ impl GraphHashBuckets {
         self.buckets.iter().flat_map(|bucket| bucket.iter())
     }
 
+    pub fn entry_count(&self) -> usize {
+        self.buckets.iter().map(Vec::len).sum()
+    }
+
+    pub fn entry_capacity(&self) -> usize {
+        self.buckets.iter().map(Vec::capacity).sum()
+    }
+
+    pub fn occupied_bucket_count(&self) -> usize {
+        self.buckets
+            .iter()
+            .filter(|bucket| !bucket.is_empty())
+            .count()
+    }
+
+    pub fn memory_footprint(&self) -> usize {
+        self.buckets.capacity() * std::mem::size_of::<Vec<GraphHashEntry>>()
+            + self.entry_capacity() * std::mem::size_of::<GraphHashEntry>()
+    }
+
     pub fn sort_buckets_by_count(&mut self) {
         self.buckets
             .par_iter_mut()
@@ -656,6 +676,7 @@ impl<'a> GuidedAssemblerNa<'a> {
                 self.base.config.secondary_kmer_len,
             );
             guided_graph.set_target(&acc);
+            log_guided_graph_storage("na_after_seed_discovery", &guided_graph, target_kmers.len());
             let mut stats = GuidedSeedExtensionStats::default();
 
             while let Some((initial_node, first_matching_kmer)) =
@@ -678,13 +699,12 @@ impl<'a> GuidedAssemblerNa<'a> {
                     stats.interrupted |= seed_stats.interrupted;
                 }
             }
+            log_guided_graph_storage("na_after_seed_extension", &guided_graph, target_kmers.len());
 
-            let graphs = postprocess_guided_gfa(
-                guided_graph.get_gfa_graph(),
-                &self.base,
-                min_len,
-                &target_words,
-            );
+            let gfa_graph = guided_graph.get_gfa_graph();
+            crate::rss_probe::log("na_after_get_gfa_graph");
+            let graphs = postprocess_guided_gfa(gfa_graph, &self.base, min_len, &target_words);
+            crate::rss_probe::log("na_after_postprocess_guided_gfa");
             for graph in graphs {
                 results.push(GuidedAssemblyResult {
                     accession: acc.clone(),
@@ -960,6 +980,7 @@ impl<'a> GuidedAssemblerAa<'a> {
                 self.base.config.secondary_kmer_len,
             );
             guided_graph.set_target(&acc);
+            log_guided_graph_storage("aa_after_seed_discovery", &guided_graph, target_kmers.len());
             let mut stats = GuidedSeedExtensionStats::default();
 
             while let Some((initial_node, first_matching_kmer)) = select_next_seed_aa_n::<N>(
@@ -990,13 +1011,12 @@ impl<'a> GuidedAssemblerAa<'a> {
                     stats.aligned_length += seed_stats.aligned_length;
                 }
             }
+            log_guided_graph_storage("aa_after_seed_extension", &guided_graph, target_kmers.len());
 
-            let mut graphs = postprocess_guided_gfa(
-                guided_graph.get_gfa_graph(),
-                &self.base,
-                min_len,
-                &target_words,
-            );
+            let gfa_graph = guided_graph.get_gfa_graph();
+            crate::rss_probe::log("aa_after_get_gfa_graph");
+            let mut graphs = postprocess_guided_gfa(gfa_graph, &self.base, min_len, &target_words);
+            crate::rss_probe::log("aa_after_postprocess_guided_gfa");
             let mut target_results = graphs
                 .drain(..)
                 .map(|graph| GuidedAssemblyResult {
@@ -1039,6 +1059,67 @@ fn split_fasta_records_preserving_embedded_gt(body: &str) -> Vec<String> {
         }
     }
     records
+}
+
+fn log_guided_graph_storage<K>(label: &str, graph: &GuidedGraph<K>, target_kmers: usize)
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    if !crate::rss_probe::enabled() {
+        return;
+    }
+    crate::rss_probe::log(label);
+    let stats = graph.storage_stats();
+    crate::rss_probe::log_values(
+        label,
+        &[
+            ("target_kmers", target_kmers),
+            ("guided_segments_len", stats.segments_len),
+            ("guided_segments_capacity", stats.segments_capacity),
+            ("guided_bases_len", stats.bases_len),
+            ("guided_bases_capacity", stats.bases_capacity),
+            ("guided_left_connection_keys", stats.left_connection_keys),
+            ("guided_right_connection_keys", stats.right_connection_keys),
+            (
+                "guided_left_connection_values",
+                stats.left_connection_values,
+            ),
+            (
+                "guided_right_connection_values",
+                stats.right_connection_values,
+            ),
+            (
+                "guided_left_connection_value_capacity",
+                stats.left_connection_value_capacity,
+            ),
+            (
+                "guided_right_connection_value_capacity",
+                stats.right_connection_value_capacity,
+            ),
+            ("guided_left_anchors_len", stats.left_anchors_len),
+            ("guided_left_anchors_capacity", stats.left_anchors_capacity),
+            ("guided_right_anchors_len", stats.right_anchors_len),
+            (
+                "guided_right_anchors_capacity",
+                stats.right_anchors_capacity,
+            ),
+            ("guided_not_aligned_len", stats.not_aligned_len),
+            ("guided_not_aligned_capacity", stats.not_aligned_capacity),
+            ("guided_not_aligned_values", stats.not_aligned_values),
+            (
+                "guided_not_aligned_value_capacity",
+                stats.not_aligned_value_capacity,
+            ),
+            ("guided_last_segments_len", stats.last_segments_len),
+            (
+                "guided_last_segments_capacity",
+                stats.last_segments_capacity,
+            ),
+            ("guided_last_chain_len", stats.last_chain_len),
+            ("guided_last_chain_capacity", stats.last_chain_capacity),
+            ("guided_estimated_bytes", stats.estimated_bytes),
+        ],
+    );
 }
 
 #[allow(dead_code)]
@@ -1165,6 +1246,7 @@ fn assemble_seed_na_with_base_runtime(
         plan.boundary.left_not_aligned as i32,
         plan.boundary.right_not_aligned as i32,
     );
+    crate::rss_probe::log("na_seed_after_start_new_assembly");
 
     let mut stats = GuidedSeedExtensionStats::default();
     let delta = SMatrix::new_dna(match_score as i8, mismatch as i8).matrix;
@@ -1264,12 +1346,14 @@ fn assemble_seed_na_with_base_n<const N: usize>(
         plan.boundary.left_not_aligned as i32,
         plan.boundary.right_not_aligned as i32,
     );
+    crate::rss_probe::log("na_seed_after_start_new_assembly");
 
     let mut stats = GuidedSeedExtensionStats::default();
     let delta = SMatrix::new_dna(match_score as i8, mismatch as i8).matrix;
     let needs_left_extension = plan.needs_left_extension();
     let needs_right_extension = plan.needs_right_extension();
     if needs_left_extension {
+        crate::rss_probe::log("na_seed_before_left_extension");
         let left_initial = initial_node.revcomp(base.config.kmer_len);
         let left_stats = extend_seed_na_side_with_remove_n(
             &base.graph,
@@ -1293,11 +1377,15 @@ fn assemble_seed_na_with_base_n<const N: usize>(
         stats.assembled_len += left_stats.assembled_len;
         stats.collapsed_left += left_stats.collapsed_left;
         stats.interrupted |= left_stats.interrupted;
+        crate::rss_probe::log("na_seed_after_left_extension");
     }
 
+    crate::rss_probe::log("na_seed_before_clean_branch");
     guided_graph.clean_branch();
+    crate::rss_probe::log("na_seed_after_clean_branch");
 
     if needs_right_extension {
+        crate::rss_probe::log("na_seed_before_right_extension");
         let right_stats = extend_seed_na_side_with_remove_n(
             &base.graph,
             base.secondary_graph.as_ref(),
@@ -1320,9 +1408,11 @@ fn assemble_seed_na_with_base_n<const N: usize>(
         stats.assembled_len += right_stats.assembled_len;
         stats.collapsed_right += right_stats.collapsed_right;
         stats.interrupted |= right_stats.interrupted;
+        crate::rss_probe::log("na_seed_after_right_extension");
     }
 
     guided_graph.remove_not_aligned_segments(0.25);
+    crate::rss_probe::log("na_seed_after_remove_not_aligned");
     Some(stats)
 }
 
@@ -1405,6 +1495,11 @@ fn assemble_targets_na_job_shared_n<const N: usize>(
             base.config.secondary_kmer_len,
         );
         guided_graph.set_target(&acc);
+        log_guided_graph_storage(
+            "na_shared_after_seed_discovery",
+            &guided_graph,
+            target_kmers.len(),
+        );
         let mut stats = GuidedSeedExtensionStats::default();
 
         while let Some((initial_node, first_matching_kmer)) =
@@ -1427,9 +1522,16 @@ fn assemble_targets_na_job_shared_n<const N: usize>(
                 stats.interrupted |= seed_stats.interrupted;
             }
         }
+        log_guided_graph_storage(
+            "na_shared_after_seed_extension",
+            &guided_graph,
+            target_kmers.len(),
+        );
 
-        let graphs =
-            postprocess_guided_gfa(guided_graph.get_gfa_graph(), base, min_len, &target_words);
+        let gfa_graph = guided_graph.get_gfa_graph();
+        crate::rss_probe::log("na_shared_after_get_gfa_graph");
+        let graphs = postprocess_guided_gfa(gfa_graph, base, min_len, &target_words);
+        crate::rss_probe::log("na_shared_after_postprocess_guided_gfa");
         for graph in graphs {
             results.push(GuidedAssemblyResult {
                 accession: acc.clone(),
@@ -1906,6 +2008,11 @@ fn assemble_targets_aa_job_shared_n<const N: usize>(
             base.config.secondary_kmer_len,
         );
         guided_graph.set_target(&acc);
+        log_guided_graph_storage(
+            "aa_shared_after_seed_discovery",
+            &guided_graph,
+            target_kmers.len(),
+        );
         let mut stats = GuidedSeedExtensionStats::default();
 
         while let Some((initial_node, first_matching_kmer)) =
@@ -1933,9 +2040,16 @@ fn assemble_targets_aa_job_shared_n<const N: usize>(
                 stats.aligned_length += seed_stats.aligned_length;
             }
         }
+        log_guided_graph_storage(
+            "aa_shared_after_seed_extension",
+            &guided_graph,
+            target_kmers.len(),
+        );
 
-        let mut graphs =
-            postprocess_guided_gfa(guided_graph.get_gfa_graph(), base, min_len, &target_words);
+        let gfa_graph = guided_graph.get_gfa_graph();
+        crate::rss_probe::log("aa_shared_after_get_gfa_graph");
+        let mut graphs = postprocess_guided_gfa(gfa_graph, base, min_len, &target_words);
+        crate::rss_probe::log("aa_shared_after_postprocess_guided_gfa");
         let mut target_results = graphs
             .drain(..)
             .map(|graph| GuidedAssemblyResult {
@@ -2203,9 +2317,20 @@ fn find_target_kmers_na_n<const N: usize>(
     let threshold = ((mismatch as f64 / (match_score + mismatch) as f64) * kmer_len as f64
         + seed_prec as f64)
         .min(kmer_len.saturating_sub(1) as f64);
-    let graph_kmers = oriented_graph_kmers_n::<N>(graph, kmer_len);
+    let graph_hash = graph_hash.filter(|hash| !hash.is_empty());
+    let mut abundance_by_node: KmerNHashMap<N, u64> = KmerNHashMap::default();
+    let graph_kmers = if graph_hash.is_none() {
+        let graph_kmers = oriented_graph_kmers_n::<N>(graph, kmer_len);
+        abundance_by_node.reserve(graph_kmers.len());
+        for (node, count) in &graph_kmers {
+            abundance_by_node.insert(*node, *count);
+        }
+        graph_kmers
+    } else {
+        Vec::new()
+    };
 
-    if let Some(hash) = graph_hash.filter(|hash| !hash.is_empty()) {
+    if let Some(hash) = graph_hash {
         if word_size == 0 || target_len <= word_size {
             return NaSeedDiscoveryN::default();
         }
@@ -2252,7 +2377,7 @@ fn find_target_kmers_na_n<const N: usize>(
                 if !bucket.is_empty() {
                     'bucket_hits: for entry in bucket {
                         let bucket_node = entry.node_n::<N>(graph, kmer_len);
-                        let abundance = (entry.count & 0xFFFF_FFFF) as u64;
+                        let hit_count = (entry.count & 0xFFFF_FFFF) as u64;
                         let kdir = bucket_node.revcomp(kmer_len) < bucket_node;
                         let mut node = bucket_node;
                         if wdir > 0 {
@@ -2267,9 +2392,10 @@ fn find_target_kmers_na_n<const N: usize>(
                         if let Some((leftp, template)) = &templates[template_index] {
                             let matches = count_kmer_matches_n(&node, template, kmer_len);
                             if (matches as f64) > threshold {
+                                abundance_by_node.entry(node).or_insert(hit_count);
                                 kmers_for_pos[*leftp].insert(node);
                                 max_counts_for_pos[*leftp] =
-                                    max_counts_for_pos[*leftp].max(abundance);
+                                    max_counts_for_pos[*leftp].max(hit_count);
                                 if kmers_for_pos[*leftp].len() >= kmer_complexity {
                                     break 'bucket_hits;
                                 }
@@ -2328,11 +2454,10 @@ fn find_target_kmers_na_n<const N: usize>(
     }
     let simplified_bases = target.sequence.chars().filter(|&c| c == 'N').count();
 
-    let abundance: KmerNHashMap<N, u64> = graph_kmers.iter().copied().collect();
     for (p, kfp) in kmers_for_pos.iter_mut().enumerate() {
         let max_count = max_counts_for_pos[p] as f64;
         kfp.retain(|node| {
-            let abundance = *abundance.get(node).unwrap_or(&0);
+            let abundance = *abundance_by_node.get(node).unwrap_or(&0);
             abundance != 1 && (abundance as f64) >= fraction * max_count
         });
     }
@@ -2415,19 +2540,14 @@ fn select_next_seed_na_n<const N: usize>(
     graph: &KmerCount,
     kmer_len: usize,
 ) -> Option<(KmerN<N>, usize)> {
-    let abundance: KmerNHashMap<N, u64> = oriented_graph_kmers_n::<N>(graph, kmer_len)
-        .into_iter()
-        .collect();
     target_kmers
         .iter()
         .min_by(|(node_a, pos_a), (node_b, pos_b)| {
             pos_a
                 .cmp(pos_b)
                 .then_with(|| {
-                    abundance
-                        .get(*node_b)
-                        .unwrap_or(&0)
-                        .cmp(abundance.get(*node_a).unwrap_or(&0))
+                    graph_abundance_n(graph, node_b, kmer_len)
+                        .cmp(&graph_abundance_n(graph, node_a, kmer_len))
                 })
                 .then_with(|| {
                     node_a
@@ -4467,7 +4587,18 @@ fn find_target_kmers_aa_n<const N: usize>(
     let tstart = tcopy.starts_with('M');
     let mut kmers_for_pos: Vec<BTreeSet<KmerN<N>>> = vec![BTreeSet::new(); positions_len];
     let mut max_counts_for_pos = vec![0_u64; positions_len];
-    let graph_kmers = oriented_graph_kmers_n::<N>(graph, kmer_len);
+    let graph_hash = graph_hash.filter(|hash| !hash.is_empty());
+    let mut abundance_by_node: KmerNHashMap<N, u64> = KmerNHashMap::default();
+    let graph_kmers = if graph_hash.is_none() {
+        let graph_kmers = oriented_graph_kmers_n::<N>(graph, kmer_len);
+        abundance_by_node.reserve(graph_kmers.len());
+        for (node, count) in &graph_kmers {
+            abundance_by_node.insert(*node, *count);
+        }
+        graph_kmers
+    } else {
+        Vec::new()
+    };
     let left_offset = (word_size as isize - kmer_len as isize) / 3;
     let complexity_limit = kmer_complexity.max(1);
 
@@ -4506,7 +4637,7 @@ fn find_target_kmers_aa_n<const N: usize>(
             continue;
         }
 
-        if let Some(hash) = graph_hash.filter(|hash| !hash.is_empty()) {
+        if let Some(hash) = graph_hash {
             for seed in protein_seed_codons(aa_seed, p == 0 && tstart, genetic_code) {
                 let mut word = encode_skesa_nt_word(&seed) as usize;
                 for wdir in 0..2 {
@@ -4514,7 +4645,7 @@ fn find_target_kmers_aa_n<const N: usize>(
                     if !bucket.is_empty() {
                         for entry in bucket {
                             let bucket_node = entry.node_n::<N>(graph, kmer_len);
-                            let abundance = (entry.count & 0xFFFF_FFFF) as u64;
+                            let hit_count = (entry.count & 0xFFFF_FFFF) as u64;
                             if wdir == 0 {
                                 if let Some((left_pos, target_prot, selfscore)) = &target_protl {
                                     let alts =
@@ -4526,9 +4657,10 @@ fn find_target_kmers_aa_n<const N: usize>(
                                             > 0.75 * *selfscore as f64
                                         && kmers_for_pos[*left_pos].len() < complexity_limit
                                     {
+                                        abundance_by_node.entry(bucket_node).or_insert(hit_count);
                                         kmers_for_pos[*left_pos].insert(bucket_node);
                                         max_counts_for_pos[*left_pos] =
-                                            max_counts_for_pos[*left_pos].max(abundance);
+                                            max_counts_for_pos[*left_pos].max(hit_count);
                                     }
                                 }
                             } else if let Some((right_pos, target_prot, selfscore)) = &target_protr
@@ -4542,9 +4674,10 @@ fn find_target_kmers_aa_n<const N: usize>(
                                         > 0.75 * *selfscore as f64
                                     && kmers_for_pos[*right_pos].len() < complexity_limit
                                 {
+                                    abundance_by_node.entry(node).or_insert(hit_count);
                                     kmers_for_pos[*right_pos].insert(node);
                                     max_counts_for_pos[*right_pos] =
-                                        max_counts_for_pos[*right_pos].max(abundance);
+                                        max_counts_for_pos[*right_pos].max(hit_count);
                                 }
                             }
                         }
@@ -4602,11 +4735,10 @@ fn find_target_kmers_aa_n<const N: usize>(
     }
     let simplified_bases = target.sequence.chars().filter(|&c| c == 'X').count();
 
-    let abundance: KmerNHashMap<N, u64> = graph_kmers.iter().copied().collect();
     for (p, kfp) in kmers_for_pos.iter_mut().enumerate() {
         let max_count = max_counts_for_pos[p] as f64;
         kfp.retain(|node| {
-            let abundance = *abundance.get(node).unwrap_or(&0);
+            let abundance = *abundance_by_node.get(node).unwrap_or(&0);
             abundance != 1 && (abundance as f64) >= fraction * max_count
         });
     }
@@ -4679,9 +4811,6 @@ fn select_next_seed_aa_n<const N: usize>(
     kmer_len: usize,
     target_len: usize,
 ) -> Option<(KmerN<N>, usize)> {
-    let abundance: KmerNHashMap<N, u64> = oriented_graph_kmers_n::<N>(graph, kmer_len)
-        .into_iter()
-        .collect();
     let center = (target_len as i64 - kmer_len as i64) / 2;
     target_kmers
         .iter()
@@ -4691,10 +4820,8 @@ fn select_next_seed_aa_n<const N: usize>(
             dist_a
                 .cmp(&dist_b)
                 .then_with(|| {
-                    abundance
-                        .get(*node_b)
-                        .unwrap_or(&0)
-                        .cmp(abundance.get(*node_a).unwrap_or(&0))
+                    graph_abundance_n(graph, node_b, kmer_len)
+                        .cmp(&graph_abundance_n(graph, node_a, kmer_len))
                 })
                 .then_with(|| {
                     node_a
@@ -4959,6 +5086,7 @@ impl<'a> GuidedAssembler<'a> {
     {
         self.create_graph_hash();
         crate::rss_probe::log("after_create_graph_hash");
+        self.log_storage_state("after_create_graph_hash");
         let ncores = self.config.ncores.max(1);
         let mut thread_results = vec![Vec::new(); ncores];
         thread_results
@@ -4969,8 +5097,10 @@ impl<'a> GuidedAssembler<'a> {
             self.gfa_collection.append(&mut rslts);
         }
         crate::rss_probe::log("after_guided_graph_to_gfa_collection");
+        self.log_storage_state("after_guided_graph_to_gfa_collection");
         self.clear_graph_hash();
         crate::rss_probe::log("after_clear_graph_hash");
+        self.log_storage_state("after_clear_graph_hash");
 
         if self.config.keep_subgraphs {
             Self::sort_collection(&mut self.gfa_collection);
@@ -4978,10 +5108,12 @@ impl<'a> GuidedAssembler<'a> {
         } else {
             Self::remove_redundant_graphs(&mut self.gfa_collection);
         }
+        self.log_storage_state("after_collection_dedup");
 
         let variants_before = Self::collection_variants(&self.gfa_collection);
         let graph_count_before_cleanup = self.gfa_collection.len();
         if (self.config.no_reads && self.config.no_pairs) || self.gfa_collection.is_empty() {
+            self.log_storage_state("before_no_filter_return");
             return Ok(GuidedAssembleSummary {
                 variants_after: variants_before.clone(),
                 variants_before,
@@ -5000,16 +5132,22 @@ impl<'a> GuidedAssembler<'a> {
                     }
                 }
             }
-            let mut cleaner = GraphCleaner::new(
+            let mut cleaner = GraphCleaner::new_with_graph(
                 &mut collection,
+                &self.graph,
                 raw_reads,
                 self.config.kmer_len,
+                self.config.fraction,
                 0.51,
                 self.config.no_reads,
                 self.config.no_pairs,
                 self.config.ncores,
             );
             crate::rss_probe::log("after_graph_cleaner_setup");
+            crate::rss_probe::log_values(
+                "after_graph_cleaner_setup",
+                &[("collection_graphs", collection.len())],
+            );
             collection = cleaner.align_colored_graphs(
                 collection,
                 raw_reads,
@@ -5020,6 +5158,10 @@ impl<'a> GuidedAssembler<'a> {
                 self.config.aligned_count.max(0) as usize,
             );
             crate::rss_probe::log("after_graph_cleaner_alignment");
+            crate::rss_probe::log_values(
+                "after_graph_cleaner_alignment",
+                &[("collection_graphs", collection.len())],
+            );
         }
         if self.secondary_graph_shares_primary {
             let bins = sorted_counter::get_bins(&self.graph);
@@ -5056,6 +5198,7 @@ impl<'a> GuidedAssembler<'a> {
         }
         self.gfa_collection = collection;
         crate::rss_probe::log("after_final_cleanup_collection");
+        self.log_storage_state("after_final_cleanup_collection");
 
         if self.config.keep_subgraphs {
             Self::sort_collection(&mut self.gfa_collection);
@@ -5063,6 +5206,7 @@ impl<'a> GuidedAssembler<'a> {
         } else {
             Self::remove_redundant_graphs(&mut self.gfa_collection);
         }
+        self.log_storage_state("after_final_collection_dedup");
 
         Ok(GuidedAssembleSummary {
             variants_before,
@@ -5070,6 +5214,72 @@ impl<'a> GuidedAssembler<'a> {
             graph_count_before_cleanup,
             graph_count_after_cleanup: self.gfa_collection.len(),
         })
+    }
+
+    fn log_storage_state(&self, label: &str) {
+        if !crate::rss_probe::enabled() {
+            return;
+        }
+        let mut gfa_stats = crate::gfa::GfaGraphStorageStats::default();
+        for graph in &self.gfa_collection {
+            gfa_stats.add_assign(graph.storage_stats());
+        }
+        crate::rss_probe::log_values(
+            label,
+            &[
+                ("graph_size", self.graph.size()),
+                ("graph_capacity", self.graph.capacity()),
+                ("graph_bytes", self.graph.memory_footprint()),
+                (
+                    "secondary_graph_size",
+                    self.secondary_graph.as_ref().map_or(0, KmerCount::size),
+                ),
+                (
+                    "secondary_graph_capacity",
+                    self.secondary_graph.as_ref().map_or(0, KmerCount::capacity),
+                ),
+                (
+                    "secondary_graph_bytes",
+                    self.secondary_graph
+                        .as_ref()
+                        .map_or(0, KmerCount::memory_footprint),
+                ),
+                ("graph_hash_buckets", self.kmer_hash.len()),
+                (
+                    "graph_hash_occupied",
+                    self.kmer_hash.occupied_bucket_count(),
+                ),
+                ("graph_hash_entries", self.kmer_hash.entry_count()),
+                ("graph_hash_entry_capacity", self.kmer_hash.entry_capacity()),
+                ("graph_hash_bytes", self.kmer_hash.memory_footprint()),
+                ("gfa_graphs", gfa_stats.graphs),
+                ("gfa_live_segments", gfa_stats.live_segments),
+                ("gfa_segment_slots_len", gfa_stats.segment_slots_len),
+                (
+                    "gfa_segment_slots_capacity",
+                    gfa_stats.segment_slots_capacity,
+                ),
+                ("gfa_segment_free_len", gfa_stats.segment_free_len),
+                ("gfa_bases_len", gfa_stats.bases_len),
+                ("gfa_bases_capacity", gfa_stats.bases_capacity),
+                ("gfa_forks_len", gfa_stats.forks_len),
+                ("gfa_forks_capacity", gfa_stats.forks_capacity),
+                ("gfa_evidence_rows_len", gfa_stats.evidence_rows_len),
+                (
+                    "gfa_evidence_rows_capacity",
+                    gfa_stats.evidence_rows_capacity,
+                ),
+                ("gfa_evidence_entries_len", gfa_stats.evidence_entries_len),
+                (
+                    "gfa_evidence_entries_capacity",
+                    gfa_stats.evidence_entries_capacity,
+                ),
+                ("gfa_left_connections", gfa_stats.left_connections),
+                ("gfa_right_connections", gfa_stats.right_connections),
+                ("gfa_compat_refs", gfa_stats.compat_refs),
+                ("gfa_estimated_bytes", gfa_stats.estimated_bytes),
+            ],
+        );
     }
 
     /// Port of `CGuidedAssembler::CreateGraphHash` for the current graph.
@@ -5091,19 +5301,38 @@ impl<'a> GuidedAssembler<'a> {
                 })
                 .filter(|(from, to)| from < to)
                 .collect::<Vec<_>>();
-            let bucket_chunks = chunks
+            let entry_chunks = chunks
                 .into_par_iter()
-                .map(|(from, to)| self.graph_hash_buckets_for_range_dispatched(from, to, buckets))
+                .map(|(from, to)| self.graph_hash_entries_for_range_dispatched(from, to, buckets))
                 .collect::<Vec<_>>();
-            for mut chunk in bucket_chunks {
-                for (bucket, entries) in chunk.drain(..).enumerate() {
-                    self.kmer_hash.extend_bucket(bucket, entries);
+            crate::rss_probe::log("after_graph_hash_entry_chunks");
+            if crate::rss_probe::enabled() {
+                let chunk_entries = entry_chunks.iter().map(Vec::len).sum();
+                let chunk_capacity = entry_chunks.iter().map(Vec::capacity).sum();
+                crate::rss_probe::log_values(
+                    "after_graph_hash_entry_chunks",
+                    &[
+                        ("graph_hash_chunk_count", entry_chunks.len()),
+                        ("graph_hash_chunk_entries", chunk_entries),
+                        ("graph_hash_chunk_capacity", chunk_capacity),
+                        (
+                            "graph_hash_chunk_bytes",
+                            chunk_capacity * std::mem::size_of::<(usize, GraphHashEntry)>(),
+                        ),
+                    ],
+                );
+            }
+            for chunk in entry_chunks {
+                for (bucket, entry) in chunk {
+                    self.kmer_hash.push(bucket, entry);
                 }
             }
+            crate::rss_probe::log("after_graph_hash_entry_merge");
         } else {
             self.graph_hash_job(0, size);
         }
         self.graph_hash_sort_job();
+        crate::rss_probe::log("after_graph_hash_sort");
     }
 
     /// Port of `CGuidedAssembler::GraphHashJob`.
@@ -5111,34 +5340,32 @@ impl<'a> GuidedAssembler<'a> {
         if self.kmer_hash.is_empty() {
             return;
         }
-        for (bucket, entries) in self
-            .graph_hash_buckets_for_range_dispatched(from, to, self.kmer_hash.len())
-            .into_iter()
-            .enumerate()
+        for (bucket, entry) in
+            self.graph_hash_entries_for_range_dispatched(from, to, self.kmer_hash.len())
         {
-            self.kmer_hash.extend_bucket(bucket, entries);
+            self.kmer_hash.push(bucket, entry);
         }
     }
 
-    fn graph_hash_buckets_for_range_dispatched(
+    fn graph_hash_entries_for_range_dispatched(
         &self,
         from: usize,
         to: usize,
         buckets: usize,
-    ) -> Vec<Vec<GraphHashEntry>> {
+    ) -> Vec<(usize, GraphHashEntry)> {
         crate::dispatch_kmer_precision!(self.config.kmer_len, |N| {
-            self.graph_hash_buckets_for_range_n::<N>(from, to, buckets)
+            self.graph_hash_entries_for_range_n::<N>(from, to, buckets)
         })
     }
 
-    fn graph_hash_buckets_for_range_n<const N: usize>(
+    fn graph_hash_entries_for_range_n<const N: usize>(
         &self,
         from: usize,
         to: usize,
         buckets: usize,
-    ) -> Vec<Vec<GraphHashEntry>> {
+    ) -> Vec<(usize, GraphHashEntry)> {
         let end = to.min(self.graph.size());
-        let mut bucket_entries = vec![Vec::new(); buckets];
+        let mut bucket_entries = Vec::new();
         for idx in from.min(end)..end {
             let (kmer, count) = self.graph.get_kmer_count_n::<N>(idx);
             if (count as u32) <= 1 {
@@ -5153,7 +5380,7 @@ impl<'a> GuidedAssembler<'a> {
                 ) else {
                     continue;
                 };
-                bucket_entries[word].push(GraphHashEntry::new(idx, reverse, count));
+                bucket_entries.push((word, GraphHashEntry::new(idx, reverse, count)));
             }
         }
         bucket_entries

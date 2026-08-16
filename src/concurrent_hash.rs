@@ -305,6 +305,16 @@ impl<K: HashBucketKey> HashBucket<K> {
         len
     }
 
+    fn extra_len(&self) -> usize {
+        let mut len = 0;
+        let mut node = self.extra.load(Ordering::Acquire);
+        while !node.is_null() {
+            len += 1;
+            node = unsafe { (*node).next.load(Ordering::Acquire) };
+        }
+        len
+    }
+
     fn for_each_counter<F: FnMut(K, &KmerCounter)>(&self, mut f: F) {
         for shift in 0..BUCKET_BLOCK {
             if self.is_empty(shift) {
@@ -659,6 +669,33 @@ impl KmerHashCount {
         with_hash_storage_buckets!(&self.storage, buckets, buckets.len())
     }
 
+    pub fn memory_footprint(&self) -> usize {
+        match &self.storage {
+            HashStorage::Single(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words2(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words3(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words4(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words5(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words6(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words7(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words8(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words9(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words10(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words11(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words12(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words13(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words14(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words15(buckets) => hash_storage_memory_footprint(buckets),
+            HashStorage::Words16(buckets) => hash_storage_memory_footprint(buckets),
+        }
+    }
+
+    pub fn spill_count(&self) -> usize {
+        with_hash_storage_buckets!(&self.storage, buckets, {
+            buckets.iter().map(HashBucket::extra_len).sum()
+        })
+    }
+
     /// Rebuild into a larger bucket table, preserving raw packed counters.
     ///
     /// This is the serial equivalent of C++ `RehashOtherBuckets`: traverse old
@@ -944,6 +981,12 @@ impl KmerHashCount {
             }
         }
     }
+}
+
+fn hash_storage_memory_footprint<K: HashBucketKey>(buckets: &[HashBucket<K>]) -> usize {
+    buckets.len() * std::mem::size_of::<HashBucket<K>>()
+        + buckets.iter().map(HashBucket::extra_len).sum::<usize>()
+            * std::mem::size_of::<ExtraNode<K>>()
 }
 
 fn bins_from_buckets<K: HashBucketKey>(

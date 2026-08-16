@@ -4,6 +4,7 @@ Pure Rust port of NCBI's [SKESA](https://github.com/ncbi/SKESA) (Strategic K-mer
 
 Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi/SKESA/commit/27caba2ed075c7f44dd5bd4a24332c23b5b2bdaa), 2024-10-11)
 
+* 2027-08-16: Performance and parity now back
 * 2026-08-14: SAUTE parity but more testing needed. Changing data structures to be closer to original, improving performance
 * 2026-08-13: Initial SAUTE translation
 * 2026-08-11: Larger audit performed
@@ -142,16 +143,52 @@ Original benchmark baseline: `/usr/bin/skesa` reports SKESA 2.4.0; the source sn
 
 Current local diagnostic snapshot (`SRR1703350_10x`, paired FASTQ.gz, `--cores 4`,
 `--kmer 21 --min-count 2 --vector-percent 1.0 --estimated-kmers 100
---min-contig 200`, contigs-only output, measured 2026-07-14). Detailed commands
-and input hashes are staged in `benchmarks/skesa-rs.tsv` in the presentation repo:
+--min-contig 200`, contigs-only output, single local run measured 2026-08-16
+against the current Rust source and bundled C++ binary):
 
 | implementation | wall time | wall ratio | CPU time | CPU ratio | max RSS | RSS ratio | output SHA-256 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Rust `target/release/skesa-rs` | `45.97s` | `0.972x` | `135.62s` | `0.810x` | `783,816 KB` | `1.000x` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
-| bundled C++ `SKESA/skesa` | `47.29s` | `1.000x` | `167.20s` | `1.000x` | `783,536 KB` | `1.000x` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
+| Rust `target/release/skesa-rs skesa` | `45.18s` | `0.834x` | `136.04s` | `0.719x` | `786,360 KB` | `1.004x` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
+| bundled C++ `SKESA/skesa` | `54.19s` | `1.000x` | `189.14s` | `1.000x` | `783,196 KB` | `1.000x` | `37788987fae96213428bb0782826823c188c3cac58ab0c1903f8bbbe28893060` |
 
 Treat this as a local diagnostic run, not a portable performance claim. The Rust
-and C++ output files were compared byte-for-byte for this snapshot.
+and C++ contig files were compared byte-for-byte for this snapshot.
+
+Current SAUTE local diagnostic snapshot (`SRR1703350` first 25k FASTQ records
+per mate, target `.tmp/saute-real-bench/srr_1180_target1.fasta`, `--cores 4`,
+`--kmer 21 --secondary-kmer 21 --min-count 2 --estimated-kmers 10
+--vector-percent 1.0`, measured 2026-08-16):
+
+| mode | implementation | wall time | wall ratio | max RSS | RSS ratio | parity |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| no-filter | Rust `target/release/skesa-rs saute` | `2.71s` | `0.97x` | `243,516 KB` | `0.77x` | byte-identical GFA/all/selected |
+| no-filter | bundled C++ `SKESA/saute` | `2.80s` | `1.00x` | `315,412 KB` | `1.00x` | baseline |
+| default filtering | Rust `target/release/skesa-rs saute` | `3.34s` | `0.62x` | `243,612 KB` | `0.79x` | byte-identical GFA/all/selected |
+| default filtering | bundled C++ `SKESA/saute` | `5.38s` | `1.00x` | `310,036 KB` | `1.00x` | baseline |
+
+This SAUTE snapshot is a local regression/parity benchmark. It is not yet broad
+enough to claim general SAUTE performance. The same fixture directory also
+contains the full gzipped SRR1703350 mate files, which should be used for the
+next larger SAUTE comparison once runtime is acceptable.
+
+Larger SAUTE probe (`SRR1703350` first 100k FASTQ records per mate, same target
+and parameters, measured 2026-08-16 after the guided-graph fork metadata fix):
+default filtering is byte-identical for GFA/all/selected outputs. No-filter
+still differs byte-for-byte in names/order/coverage, but sorted FASTA sequence
+sets match for both all and selected variants.
+
+| mode | implementation | wall time | wall ratio | max RSS | RSS ratio | parity |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| no-filter | Rust `target/release/skesa-rs saute` | `7.96s` | `0.88x` | `423,212 KB` | `0.71x` | matching sequence sets; GFA 56 S / 69 L |
+| no-filter | bundled C++ `SKESA/saute` | `9.05s` | `1.00x` | `593,588 KB` | `1.00x` | baseline |
+| default filtering | Rust `target/release/skesa-rs saute` | `10.28s` | `0.87x` | `424,432 KB` | `0.73x` | byte-identical GFA/all/selected |
+| default filtering | bundled C++ `SKESA/saute` | `11.78s` | `1.00x` | `581,888 KB` | `1.00x` | baseline |
+
+The default-filter 100k run shows byte parity with faster Rust wall time and
+lower Rust RSS on this no-LTO local build after adding a cleaner-local graph
+k-mer membership cache and typed map lookups for `CheckAndClipReadLite`.
+No-filter still needs a smaller audit if byte-identical metadata/order parity
+is required.
 
 ```bash
 python3 tools/benchmark_command.py \

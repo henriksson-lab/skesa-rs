@@ -215,6 +215,7 @@ fn saute_prot_missing_genetic_code_lists_accepted_codes() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
     let targets = data_dir.join("seed_small.fasta");
+    let gfa = std::env::temp_dir().join("skesa_rs_saute_prot_missing_code.gfa");
 
     let output = Command::new(cargo_bin())
         .args([
@@ -224,7 +225,7 @@ fn saute_prot_missing_genetic_code_lists_accepted_codes() {
             "--targets",
             targets.to_str().unwrap(),
             "--gfa",
-            "/tmp/skesa_rs_saute_prot_missing_code.gfa",
+            gfa.to_str().unwrap(),
         ])
         .output()
         .expect("failed to run");
@@ -250,6 +251,7 @@ fn saute_prot_invalid_genetic_code_lists_accepted_codes() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
     let targets = data_dir.join("seed_small.fasta");
+    let gfa = std::env::temp_dir().join("skesa_rs_saute_prot_invalid_code.gfa");
 
     let output = Command::new(cargo_bin())
         .args([
@@ -259,7 +261,7 @@ fn saute_prot_invalid_genetic_code_lists_accepted_codes() {
             "--targets",
             targets.to_str().unwrap(),
             "--gfa",
-            "/tmp/skesa_rs_saute_prot_invalid_code.gfa",
+            gfa.to_str().unwrap(),
             "--genetic_code",
             "999",
         ])
@@ -287,6 +289,7 @@ fn saute_missing_required_args_print_help_in_cpp_order() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
     let targets = data_dir.join("seed_small.fasta");
+    let missing_reads_gfa = std::env::temp_dir().join("skesa_rs_saute_missing_reads.gfa");
 
     let missing_gfa = Command::new(cargo_bin())
         .args(["saute", "--reads", reads.to_str().unwrap()])
@@ -307,7 +310,7 @@ fn saute_missing_required_args_print_help_in_cpp_order() {
         .args([
             "saute",
             "--gfa",
-            "/tmp/skesa_rs_saute_missing_reads.gfa",
+            missing_reads_gfa.to_str().unwrap(),
             "--targets",
             targets.to_str().unwrap(),
         ])
@@ -367,6 +370,7 @@ fn saute_opens_variant_outputs_before_targets_like_cpp() {
 fn saute_prot_missing_required_args_print_help_in_cpp_order() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
+    let missing_targets_gfa = std::env::temp_dir().join("skesa_rs_saute_prot_missing_targets.gfa");
 
     let missing_gfa = Command::new(cargo_bin())
         .args([
@@ -397,7 +401,7 @@ fn saute_prot_missing_required_args_print_help_in_cpp_order() {
             "--reads",
             reads.to_str().unwrap(),
             "--gfa",
-            "/tmp/skesa_rs_saute_prot_missing_targets.gfa",
+            missing_targets_gfa.to_str().unwrap(),
         ])
         .output()
         .expect("failed to run");
@@ -505,6 +509,9 @@ fn gfa_connector_upstream_options_reach_unsupported_stub() {
     let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
     let reads = data_dir.join("small_test.fasta");
     let contigs = data_dir.join("expected_contigs_min1.fasta");
+    let gfa = std::env::temp_dir().join("skesa_rs_gfa_connector_stub.gfa");
+    let csv = std::env::temp_dir().join("skesa_rs_gfa_connector_stub.csv");
+    let dbg = std::env::temp_dir().join("skesa_rs_gfa_connector_stub.dbg");
 
     let cases: Vec<(Vec<String>, &str)> = vec![(
         vec![
@@ -514,11 +521,11 @@ fn gfa_connector_upstream_options_reach_unsupported_stub() {
             "--contigs".to_string(),
             contigs.to_str().unwrap().to_string(),
             "--gfa".to_string(),
-            "/tmp/skesa_rs_gfa_connector_stub.gfa".to_string(),
+            gfa.to_str().unwrap().to_string(),
             "--csv".to_string(),
-            "/tmp/skesa_rs_gfa_connector_stub.csv".to_string(),
+            csv.to_str().unwrap().to_string(),
             "--dbg".to_string(),
-            "/tmp/skesa_rs_gfa_connector_stub.dbg".to_string(),
+            dbg.to_str().unwrap().to_string(),
             "--connector_color".to_string(),
             "Green".to_string(),
             "--no_filter_by_pairs".to_string(),

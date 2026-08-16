@@ -181,6 +181,11 @@ impl ConcurrentBlockedBloomFilter {
         self.table_size
     }
 
+    pub fn memory_footprint(&self) -> usize {
+        self.count_table.capacity() * std::mem::size_of::<BloomBlock<BLOOM_BLOCK_WORDS>>()
+            + self.block_status.capacity() * std::mem::size_of::<AtomicU8>()
+    }
+
     pub fn min_count(&self) -> usize {
         self.min_count
     }

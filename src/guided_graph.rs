@@ -158,6 +158,33 @@ pub struct GuidedGraph<K = NodeKey> {
     target: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GuidedGraphStorageStats {
+    pub segments_len: usize,
+    pub segments_capacity: usize,
+    pub bases_len: usize,
+    pub bases_capacity: usize,
+    pub left_connection_keys: usize,
+    pub right_connection_keys: usize,
+    pub left_connection_values: usize,
+    pub right_connection_values: usize,
+    pub left_connection_value_capacity: usize,
+    pub right_connection_value_capacity: usize,
+    pub left_anchors_len: usize,
+    pub left_anchors_capacity: usize,
+    pub right_anchors_len: usize,
+    pub right_anchors_capacity: usize,
+    pub not_aligned_len: usize,
+    pub not_aligned_capacity: usize,
+    pub not_aligned_values: usize,
+    pub not_aligned_value_capacity: usize,
+    pub last_segments_len: usize,
+    pub last_segments_capacity: usize,
+    pub last_chain_len: usize,
+    pub last_chain_capacity: usize,
+    pub estimated_bytes: usize,
+}
+
 impl GuidedGraph<NodeKey> {
     pub fn new(kmer_len: usize) -> Self {
         Self::new_for_key_with_secondary_kmer_len(kmer_len, kmer_len)
@@ -390,6 +417,10 @@ where
         let shift = shift as i32;
 
         let fork_flags: Vec<i32> = segment.iter().map(|base| base.fork).collect();
+        let mut segment = segment;
+        for base in &mut segment {
+            base.fork = 0;
+        }
         let new_segment_id = self.add_segment_with_shift(segment, starting_shift, not_aligned, 0);
         let plen = self.segments[prev_segment_id].len() as i32;
         let nlen = self.segments[new_segment_id].len() as i32;
@@ -451,6 +482,10 @@ where
         let shift = shift as i32;
 
         let fork_flags: Vec<i32> = segment.iter().map(|base| base.fork).collect();
+        let mut segment = segment;
+        for base in &mut segment {
+            base.fork = 0;
+        }
         let new_segment_id = self.add_segment_with_shift(segment, starting_shift, 0, not_aligned);
         let nlen = self.segments[new_segment_id].len() as i32;
         let prev_pos = shift - 1;
@@ -974,6 +1009,58 @@ where
     /// Set the target sequence
     pub fn set_target(&mut self, target: &str) {
         self.target = target.to_string();
+    }
+
+    pub(crate) fn storage_stats(&self) -> GuidedGraphStorageStats {
+        let mut stats = GuidedGraphStorageStats {
+            segments_len: self.segments.len(),
+            segments_capacity: self.segments.capacity(),
+            left_anchors_len: self.left_anchors.len(),
+            left_anchors_capacity: self.left_anchors.capacity(),
+            right_anchors_len: self.right_anchors.len(),
+            right_anchors_capacity: self.right_anchors.capacity(),
+            not_aligned_len: self.not_aligned.len(),
+            not_aligned_capacity: self.not_aligned.capacity(),
+            last_segments_len: self.last_segments.len(),
+            last_segments_capacity: self.last_segments.capacity(),
+            last_chain_len: self.last_chain.len(),
+            last_chain_capacity: self.last_chain.capacity(),
+            estimated_bytes: self.segments.capacity() * std::mem::size_of::<SeqSegment>()
+                + self.left_anchors.capacity() * std::mem::size_of::<(Anchor<K>, (usize, i32))>()
+                + self.right_anchors.capacity() * std::mem::size_of::<(Anchor<K>, (usize, i32))>()
+                + self.not_aligned.capacity() * std::mem::size_of::<(K, Vec<(usize, i32)>)>()
+                + self.last_segments.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+                + self.last_chain.capacity() * std::mem::size_of::<(usize, (usize, usize))>()
+                + self.target.capacity(),
+            ..GuidedGraphStorageStats::default()
+        };
+        for segment in &self.segments {
+            stats.bases_len += segment.seq.len();
+            stats.bases_capacity += segment.seq.capacity();
+            stats.left_connection_keys += segment.left_connections.len();
+            stats.right_connection_keys += segment.right_connections.len();
+            stats.estimated_bytes += segment.seq.capacity() * std::mem::size_of::<PathBase>()
+                + segment.left_connections.capacity()
+                    * std::mem::size_of::<(i32, Vec<(usize, i32)>)>()
+                + segment.right_connections.capacity()
+                    * std::mem::size_of::<(i32, Vec<(usize, i32)>)>();
+            for conns in segment.left_connections.values() {
+                stats.left_connection_values += conns.len();
+                stats.left_connection_value_capacity += conns.capacity();
+                stats.estimated_bytes += conns.capacity() * std::mem::size_of::<(usize, i32)>();
+            }
+            for conns in segment.right_connections.values() {
+                stats.right_connection_values += conns.len();
+                stats.right_connection_value_capacity += conns.capacity();
+                stats.estimated_bytes += conns.capacity() * std::mem::size_of::<(usize, i32)>();
+            }
+        }
+        for hooks in self.not_aligned.values() {
+            stats.not_aligned_values += hooks.len();
+            stats.not_aligned_value_capacity += hooks.capacity();
+            stats.estimated_bytes += hooks.capacity() * std::mem::size_of::<(usize, i32)>();
+        }
+        stats
     }
 
     /// Get target reference

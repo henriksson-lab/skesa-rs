@@ -1176,7 +1176,7 @@ impl GfaIdPath {
     pub fn clip_right(&mut self, graph: &GfaGraph, mut clip: i32) {
         self.len -= clip;
         while clip > 0 && !self.segments.is_empty() {
-            if self.right + 1 <= clip {
+            if self.right < clip {
                 clip -= self.right + 1;
                 self.segments.pop_back();
                 if self.segments.is_empty() {
@@ -1491,7 +1491,7 @@ impl GfaPath {
         let _ = graph;
         self.len -= clip;
         while clip > 0 && !self.segments.is_empty() {
-            if self.right + 1 <= clip {
+            if self.right < clip {
                 clip -= self.right + 1;
                 self.segments.pop_back();
                 if self.segments.is_empty() {

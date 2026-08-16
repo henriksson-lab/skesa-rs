@@ -19,6 +19,7 @@ include = [
     "/tests/data/**",
     "/Cargo.toml",
     "/Cargo.lock",
+    "/LICENSE",
     "/README.md",
 ]
 

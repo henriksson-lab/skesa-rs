@@ -1614,15 +1614,15 @@ pub struct GfaGraph {
     segment_free: Vec<usize>,
     segment_head: Option<GfaSegmentId>,
     segment_tail: Option<GfaSegmentId>,
-    pub target: String,
-    pub k_signature: Vec<usize>,
-    pub kmer_len: usize,
-    pub score: usize,
-    pub id: i32,
-    pub sentinel: u8,
-    pub size: usize,
-    pub is_aa: bool,
-    pub max_num: i32,
+    pub(crate) target: String,
+    pub(crate) k_signature: Vec<usize>,
+    pub(crate) kmer_len: usize,
+    pub(crate) score: usize,
+    pub(crate) id: i32,
+    pub(crate) sentinel: u8,
+    pub(crate) size: usize,
+    pub(crate) is_aa: bool,
+    pub(crate) max_num: i32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1761,6 +1761,22 @@ impl GfaGraph {
 
     pub fn is_empty(&self) -> bool {
         self.segment_head.is_none()
+    }
+
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn kmer_len(&self) -> usize {
+        self.kmer_len
+    }
+
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+
+    pub fn is_aa(&self) -> bool {
+        self.is_aa
     }
 
     pub fn storage_stats(&self) -> GfaGraphStorageStats {
@@ -2084,32 +2100,12 @@ impl GfaGraph {
         &self.k_signature
     }
 
-    pub fn k_signature_mut(&mut self) -> &mut Vec<usize> {
-        &mut self.k_signature
-    }
-
     pub fn score(&self) -> usize {
         self.score
     }
 
-    pub fn score_mut(&mut self) -> &mut usize {
-        &mut self.score
-    }
-
     pub fn sentinel(&self) -> u8 {
         self.sentinel
-    }
-
-    pub fn sentinel_mut(&mut self) -> &mut u8 {
-        &mut self.sentinel
-    }
-
-    pub fn id_mut(&mut self) -> &mut i32 {
-        &mut self.id
-    }
-
-    pub fn size(&mut self) -> &mut usize {
-        &mut self.size
     }
 
     pub fn max_num(&self) -> i32 {
@@ -3459,7 +3455,7 @@ impl GfaGraph {
     /// C++ tracks `GFASegment` copies by list iterator. Rust stores graph-order
     /// segment ids and keys the copy-info table by original segment identity:
     /// `(not_checked_copies, checked_copies)`.
-    pub fn recalculate_copy_info(
+    pub(crate) fn recalculate_copy_info(
         &mut self,
         copies: &mut GfaCopyInfo,
         erased: &BTreeSet<GfaSegmentId>,
@@ -3515,7 +3511,8 @@ impl GfaGraph {
     /// The path includes the first base after the future clip. Upstream splits
     /// off any copied subpath behind an internal inlet before `RemovePath`
     /// clips the original path.
-    pub fn split_inlets_before_clip(
+    #[allow(dead_code)]
+    pub(crate) fn split_inlets_before_clip(
         &mut self,
         path: &GfaPath,
         toright: bool,
@@ -3751,7 +3748,13 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RemovePath`.
-    pub fn remove_path(&mut self, path: &mut GfaPath, toright: bool, copies: &mut GfaCopyInfo) {
+    #[allow(dead_code)]
+    pub(crate) fn remove_path(
+        &mut self,
+        path: &mut GfaPath,
+        toright: bool,
+        copies: &mut GfaCopyInfo,
+    ) {
         let Some(mut id_path) = self.ref_path_to_id_path(path) else {
             return;
         };
@@ -3761,7 +3764,7 @@ impl GfaGraph {
         }
     }
 
-    pub fn remove_id_path(
+    pub(crate) fn remove_id_path(
         &mut self,
         path: &mut GfaIdPath,
         toright: bool,
@@ -4286,7 +4289,7 @@ impl GfaGraph {
     /// independently extended ends collide. This Rust port covers terminal
     /// k-mers contained within one segment; path-spanning terminal k-mers are
     /// still tracked by the fixture-level SAUTE parity rows.
-    pub fn extend_to_first_fork(
+    pub(crate) fn extend_to_first_fork(
         &mut self,
         graph: &KmerCount,
         fraction: f64,
@@ -4442,7 +4445,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RemoveRedundantPaths`.
-    pub fn remove_redundant_paths(&mut self, maxp: usize) {
+    pub(crate) fn remove_redundant_paths(&mut self, maxp: usize) {
         for start_id in self.segment_ids_in_order() {
             if self.segment_slots[start_id.index]
                 .left_connections
@@ -4715,7 +4718,7 @@ impl GfaGraph {
         }
     }
 
-    pub fn remove_links_to_segment_id(&mut self, segment: GfaSegmentId) -> bool {
+    pub(crate) fn remove_links_to_segment_id(&mut self, segment: GfaSegmentId) -> bool {
         if !self.segment_is_live(segment) {
             return false;
         };
@@ -4742,7 +4745,8 @@ impl GfaGraph {
         true
     }
 
-    pub fn remove_links_to_segment_ref(&mut self, segment: &GfaSegmentRef) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn remove_links_to_segment_ref(&mut self, segment: &GfaSegmentRef) -> bool {
         match self.gfa_segment_id(segment) {
             Some(segment_id) => {
                 let mut touched = BTreeSet::from([segment_id]);
@@ -4928,7 +4932,11 @@ impl GfaGraph {
         true
     }
 
-    pub fn transfer_right_links_ids(&mut self, from: GfaSegmentId, to: GfaSegmentId) -> bool {
+    pub(crate) fn transfer_right_links_ids(
+        &mut self,
+        from: GfaSegmentId,
+        to: GfaSegmentId,
+    ) -> bool {
         if !self.segment_is_live(from) || !self.segment_is_live(to) {
             return false;
         };
@@ -4959,7 +4967,12 @@ impl GfaGraph {
         true
     }
 
-    pub fn transfer_right_links_refs(&mut self, from: &GfaSegmentRef, to: &GfaSegmentRef) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn transfer_right_links_refs(
+        &mut self,
+        from: &GfaSegmentRef,
+        to: &GfaSegmentRef,
+    ) -> bool {
         match (self.gfa_segment_id(from), self.gfa_segment_id(to)) {
             (Some(from_id), Some(to_id)) => {
                 let mut touched = BTreeSet::from([from_id, to_id]);
@@ -4976,7 +4989,7 @@ impl GfaGraph {
         }
     }
 
-    pub fn transfer_left_links_ids(&mut self, from: GfaSegmentId, to: GfaSegmentId) -> bool {
+    pub(crate) fn transfer_left_links_ids(&mut self, from: GfaSegmentId, to: GfaSegmentId) -> bool {
         if !self.segment_is_live(from) || !self.segment_is_live(to) {
             return false;
         };
@@ -5006,7 +5019,12 @@ impl GfaGraph {
         true
     }
 
-    pub fn transfer_left_links_refs(&mut self, from: &GfaSegmentRef, to: &GfaSegmentRef) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn transfer_left_links_refs(
+        &mut self,
+        from: &GfaSegmentRef,
+        to: &GfaSegmentRef,
+    ) -> bool {
         match (self.gfa_segment_id(from), self.gfa_segment_id(to)) {
             (Some(from_id), Some(to_id)) => {
                 let mut touched = BTreeSet::from([from_id, to_id]);
@@ -5098,7 +5116,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::CutToChunks`.
-    pub fn cut_to_chunks(&mut self) {
+    pub(crate) fn cut_to_chunks(&mut self) {
         for segment_id in self.segment_ids_in_order() {
             let Some(slot) = self.segment_slots.get_mut(segment_id.index) else {
                 continue;
@@ -5263,7 +5281,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::CalculateChainLength`.
-    pub fn calculate_chain_length(&mut self) {
+    pub(crate) fn calculate_chain_length(&mut self) {
         let mut left_frontier = Vec::new();
         let mut right_frontier = Vec::new();
         for segment_id in self.segment_ids_in_order() {
@@ -5349,7 +5367,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::GenerateKmers`.
-    pub fn generate_kmers<G: DBGraph>(&mut self, dbg_graph: &G) {
+    pub(crate) fn generate_kmers<G: DBGraph>(&mut self, dbg_graph: &G) {
         let kmer_len = dbg_graph.kmer_len();
         crate::dispatch_kmer_precision!(kmer_len, |N| {
             self.generate_kmers_n::<G, N>(dbg_graph, kmer_len)
@@ -5482,7 +5500,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::GenerateKmersAndScores`.
-    pub fn generate_kmers_and_scores<G: DBGraph>(&mut self, dbg_graph: &G) {
+    pub(crate) fn generate_kmers_and_scores<G: DBGraph>(&mut self, dbg_graph: &G) {
         self.generate_kmers(dbg_graph);
         self.calculate_chain_length();
         self.calculate_coverage_and_enumerate_segments();
@@ -6029,7 +6047,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::CalculateCoverageAndEnumerateSegments`.
-    pub fn calculate_coverage_and_enumerate_segments(&mut self) {
+    pub(crate) fn calculate_coverage_and_enumerate_segments(&mut self) {
         let mut left_frontier = Vec::new();
         let mut right_frontier = Vec::new();
         for segment_id in self.segment_ids_in_order() {
@@ -6112,7 +6130,7 @@ impl GfaGraph {
         self.enumerate_segments();
     }
 
-    pub fn enumerate_segments(&mut self) {
+    pub(crate) fn enumerate_segments(&mut self) {
         self.max_num = 0;
         let ids = self.segment_ids_in_order();
         for segment_id in ids.iter().copied() {
@@ -6132,7 +6150,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::AssignGroupNumber`.
-    pub fn assign_group_number(&mut self) -> i32 {
+    pub(crate) fn assign_group_number(&mut self) -> i32 {
         for segment_id in self.segment_ids_in_order() {
             let Some(slot) = self.segment_slots.get_mut(segment_id.index) else {
                 continue;
@@ -6190,7 +6208,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::TrimGroups`.
-    pub fn trim_groups(&mut self, fraction: f64, min_len: usize) {
+    pub(crate) fn trim_groups(&mut self, fraction: f64, min_len: usize) {
         let mut group_len: BTreeMap<i32, i32> = BTreeMap::new();
         for segment_id in self.segment_ids_in_order() {
             let Some(group) = self.segment_group(segment_id) else {
@@ -6222,7 +6240,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RemoveShortChains`.
-    pub fn remove_short_chains(&mut self, min_len: i32, mark_only: bool) -> i32 {
+    pub(crate) fn remove_short_chains(&mut self, min_len: i32, mark_only: bool) -> i32 {
         let mut max_len = 0_i32;
         let mut remove = BTreeSet::new();
         let segments = self.segment_ids_in_order();
@@ -6256,7 +6274,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::MergeRedundantLinks`.
-    pub fn merge_redundant_links(&mut self) {
+    pub(crate) fn merge_redundant_links(&mut self) {
         self.merge_forks();
         self.calculate_chain_length();
     }
@@ -6287,7 +6305,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::MergeRedundantDuplicates`.
-    pub fn merge_redundant_duplicates(&mut self) {
+    pub(crate) fn merge_redundant_duplicates(&mut self) {
         let mut keep_doing = true;
         while keep_doing {
             keep_doing = false;
@@ -6409,7 +6427,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::MergeForks`.
-    pub fn merge_forks(&mut self) {
+    pub(crate) fn merge_forks(&mut self) {
         self.merge_simple_links();
 
         let mut keep_doing = true;
@@ -6949,7 +6967,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::SnpsToAmbig`.
-    pub fn snps_to_ambig(&mut self) {
+    pub(crate) fn snps_to_ambig(&mut self) {
         while self.snps_to_ambig_one_premerge_pass() {}
         self.merge_forks();
         while self.collapse_one_single_base_snp_bubble() {}
@@ -7209,7 +7227,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RemoveSinglReadSnps`.
-    pub fn remove_singl_read_snps<G: DBGraph>(&mut self, dbg_graph: &G) -> i32 {
+    pub(crate) fn remove_singl_read_snps<G: DBGraph>(&mut self, dbg_graph: &G) -> i32 {
         let kmer_len = dbg_graph.kmer_len() as i32;
         let expand = 150_i32;
         let mut removed = 0_i32;
@@ -7376,7 +7394,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RemoveHomopolymerIndels`.
-    pub fn remove_homopolymer_indels<G: DBGraph>(
+    pub(crate) fn remove_homopolymer_indels<G: DBGraph>(
         &mut self,
         dbg_graph: &G,
         threshold: f64,
@@ -7710,7 +7728,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::MergeSimpleLinks`.
-    pub fn merge_simple_links(&mut self) {
+    pub(crate) fn merge_simple_links(&mut self) {
         let mut cursor = self.segment_head;
         while let Some(segment_id) = cursor {
             cursor = self.segment_slots[segment_id.index].next;
@@ -7846,7 +7864,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::ClipToCodons` for terminal codon-boundary clipping.
-    pub fn clip_to_codons(&mut self) -> Result<(), String> {
+    pub(crate) fn clip_to_codons(&mut self) -> Result<(), String> {
         loop {
             let mut remove = BTreeSet::new();
             for segment_id in self.segment_ids_in_order() {
@@ -7902,7 +7920,11 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::TranslateToAA`.
-    pub fn translate_to_aa<G: DBGraph>(&mut self, genetic_code: &GeneticCode, dbg_graph: &G) {
+    pub(crate) fn translate_to_aa<G: DBGraph>(
+        &mut self,
+        genetic_code: &GeneticCode,
+        dbg_graph: &G,
+    ) {
         if self.is_aa {
             return;
         }
@@ -8144,7 +8166,7 @@ impl GfaGraph {
     /// Consuming variant of `split_groups`, closer to C++ `SplitGroups()`
     /// which destroys the source graph and splices segment list nodes into the
     /// destination collection.
-    pub fn split_groups_into(self) -> Vec<GfaGraph> {
+    pub(crate) fn split_groups_into(self) -> Vec<GfaGraph> {
         let target = self.target.clone();
         let kmer_len = self.kmer_len;
         let ordered_ids = self.segment_ids_in_order();
@@ -8221,7 +8243,7 @@ impl GfaGraph {
 
     /// Port of `GFAGraph::ScoreGraph` over the best left-end path available in
     /// the simplified graph.
-    pub fn score_graph(&mut self, target_words: &HashSet<u32>, word_size: usize) {
+    pub(crate) fn score_graph(&mut self, target_words: &HashSet<u32>, word_size: usize) {
         self.score = 0;
         if word_size == 0 || self.is_empty() {
             return;
@@ -8398,13 +8420,13 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::RemoveHair`.
-    pub fn remove_hair<G: DBGraph>(&mut self, dbg_graph: &G, eps: f64) -> bool {
+    pub(crate) fn remove_hair<G: DBGraph>(&mut self, dbg_graph: &G, eps: f64) -> bool {
         self.remove_hair_with_successors(dbg_graph, eps, |_kmer, _left_side| Vec::new())
     }
 
     /// `RemoveHair` with an explicit reversible-successor callback for the
     /// secondary graph evidence check.
-    pub fn remove_hair_with_successors<G, F>(
+    pub(crate) fn remove_hair_with_successors<G, F>(
         &mut self,
         dbg_graph: &G,
         eps: f64,
@@ -8630,7 +8652,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::CollapsFreeEnds`.
-    pub fn collaps_free_ends(&mut self) -> i32 {
+    pub(crate) fn collaps_free_ends(&mut self) -> i32 {
         if self.kmer_len == 0 {
             return 0;
         }
@@ -8770,7 +8792,7 @@ impl GfaGraph {
     }
 
     /// Port of `GFAGraph::ReduceGraph`.
-    pub fn reduce_graph(&mut self, min_len: i32, copies: &mut GfaCopyInfo) {
+    pub(crate) fn reduce_graph(&mut self, min_len: i32, copies: &mut GfaCopyInfo) {
         self.merge_redundant_duplicates();
         if min_len > 0 {
             self.calculate_chain_length();
@@ -8791,23 +8813,26 @@ impl GfaGraph {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GraphCleanerSelectedRead {
-    pub holder: usize,
-    pub side: usize,
-    pub read: usize,
-    pub read_len: usize,
-    pub pair_type: u8,
+#[allow(dead_code)]
+pub(crate) struct GraphCleanerSelectedRead {
+    pub(crate) holder: usize,
+    pub(crate) side: usize,
+    pub(crate) read: usize,
+    pub(crate) read_len: usize,
+    pub(crate) pair_type: u8,
 }
 
 #[derive(Clone, Debug)]
-pub struct GraphCleanerBlockedIndex<T> {
+#[allow(dead_code)]
+pub(crate) struct GraphCleanerBlockedIndex<T> {
     block_size: usize,
     storage: Vec<Vec<T>>,
     len: usize,
 }
 
+#[allow(dead_code)]
 impl<T> GraphCleanerBlockedIndex<T> {
-    pub fn new(block_size: usize) -> Self {
+    pub(crate) fn new(block_size: usize) -> Self {
         Self {
             block_size,
             storage: Vec::new(),
@@ -8815,13 +8840,13 @@ impl<T> GraphCleanerBlockedIndex<T> {
         }
     }
 
-    pub fn reset(&mut self, block_size: usize) {
+    pub(crate) fn reset(&mut self, block_size: usize) {
         self.storage.clear();
         self.block_size = block_size;
         self.len = 0;
     }
 
-    pub fn push(&mut self, value: T) -> usize {
+    pub(crate) fn push(&mut self, value: T) -> usize {
         let index = self.len;
         if self
             .storage
@@ -8835,7 +8860,7 @@ impl<T> GraphCleanerBlockedIndex<T> {
         index
     }
 
-    pub fn get(&self, index: usize) -> Option<&T> {
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
         if self.block_size == 0 {
             return None;
         }
@@ -8844,11 +8869,11 @@ impl<T> GraphCleanerBlockedIndex<T> {
             .and_then(|block| block.get(index % self.block_size))
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 
-    pub fn block_count(&self) -> usize {
+    pub(crate) fn block_count(&self) -> usize {
         self.storage.len()
     }
 }
@@ -8860,29 +8885,32 @@ impl<T> Default for GraphCleanerBlockedIndex<T> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GraphCleanerDecodedReadIndex {
-    pub reversed: bool,
-    pub pos: usize,
-    pub selected_read_index: usize,
-    pub holder: usize,
-    pub side: usize,
-    pub read: usize,
-    pub sequence: String,
-    pub pair_type: u8,
-    pub mate_sequence: Option<String>,
+#[allow(dead_code)]
+pub(crate) struct GraphCleanerDecodedReadIndex {
+    pub(crate) reversed: bool,
+    pub(crate) pos: usize,
+    pub(crate) selected_read_index: usize,
+    pub(crate) holder: usize,
+    pub(crate) side: usize,
+    pub(crate) read: usize,
+    pub(crate) sequence: String,
+    pub(crate) pair_type: u8,
+    pub(crate) mate_sequence: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct GraphCleanerReadPos {
+#[allow(dead_code)]
+pub(crate) struct GraphCleanerReadPos {
     // C++ stores a third `SAtomic<uint8_t>` tuple member as a per-entry lock
     // because worker threads push directly into the deques. Rust workers collect
     // `GraphCleanerPendingReadHit`s locally and the owner thread appends here.
-    pub hits: Vec<u64>,
-    pub terminal_hits: Vec<u64>,
+    pub(crate) hits: Vec<u64>,
+    pub(crate) terminal_hits: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]
-pub enum GraphCleanerKmerMap<V> {
+#[allow(dead_code)]
+pub(crate) enum GraphCleanerKmerMap<V> {
     Words1(KmerNHashMap<1, V>),
     Words2(KmerNHashMap<2, V>),
     Words3(KmerNHashMap<3, V>),
@@ -8901,8 +8929,9 @@ pub enum GraphCleanerKmerMap<V> {
     Words16(KmerNHashMap<16, V>),
 }
 
+#[allow(dead_code)]
 impl<V> GraphCleanerKmerMap<V> {
-    pub fn new(kmer_len: usize) -> Self {
+    pub(crate) fn new(kmer_len: usize) -> Self {
         crate::dispatch_kmer_precision!(kmer_len, |N| { Self::new_n::<N>() })
     }
 
@@ -8935,7 +8964,7 @@ impl<V> GraphCleanerKmerMap<V> {
         )
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         match self {
             Self::Words1(map) => map.clear(),
             Self::Words2(map) => map.clear(),
@@ -8956,7 +8985,7 @@ impl<V> GraphCleanerKmerMap<V> {
         }
     }
 
-    pub fn get(&self, kmer: &Kmer) -> Option<&V> {
+    pub(crate) fn get(&self, kmer: &Kmer) -> Option<&V> {
         macro_rules! get {
             ($map:expr, $n:literal) => {
                 $map.get(&KmerN::<$n>::from_runtime(kmer))
@@ -8982,7 +9011,7 @@ impl<V> GraphCleanerKmerMap<V> {
         }
     }
 
-    pub fn get_mut(&mut self, kmer: &Kmer) -> Option<&mut V> {
+    pub(crate) fn get_mut(&mut self, kmer: &Kmer) -> Option<&mut V> {
         macro_rules! get_mut {
             ($map:expr, $n:literal) => {
                 $map.get_mut(&KmerN::<$n>::from_runtime(kmer))
@@ -9008,7 +9037,7 @@ impl<V> GraphCleanerKmerMap<V> {
         }
     }
 
-    pub fn contains_key(&self, kmer: &Kmer) -> bool {
+    pub(crate) fn contains_key(&self, kmer: &Kmer) -> bool {
         self.get(kmer).is_some()
     }
 
@@ -9206,7 +9235,7 @@ impl<V> GraphCleanerKmerMap<V> {
         }
     }
 
-    pub fn entry_or_default(&mut self, kmer: Kmer) -> &mut V
+    pub(crate) fn entry_or_default(&mut self, kmer: Kmer) -> &mut V
     where
         V: Default,
     {
@@ -9235,7 +9264,7 @@ impl<V> GraphCleanerKmerMap<V> {
         }
     }
 
-    pub fn entry_update_or_insert<F>(&mut self, kmer: Kmer, update: F, default: V)
+    pub(crate) fn entry_update_or_insert<F>(&mut self, kmer: Kmer, update: F, default: V)
     where
         F: FnOnce(&mut V),
     {
@@ -9477,10 +9506,12 @@ impl<const N: usize> GraphCleanerBlockedBucket<N> {
 }
 
 #[derive(Clone, Debug)]
-pub struct GraphCleanerBlockedReadPosMap<const N: usize> {
+#[allow(dead_code)]
+pub(crate) struct GraphCleanerBlockedReadPosMap<const N: usize> {
     buckets: Vec<GraphCleanerBlockedBucket<N>>,
 }
 
+#[allow(dead_code)]
 impl<const N: usize> GraphCleanerBlockedReadPosMap<N> {
     fn new() -> Self {
         Self {
@@ -9541,7 +9572,8 @@ impl<const N: usize> GraphCleanerBlockedReadPosMap<N> {
 }
 
 #[derive(Clone, Debug)]
-pub enum GraphCleanerReadPosMap {
+#[allow(dead_code)]
+pub(crate) enum GraphCleanerReadPosMap {
     Words1(GraphCleanerBlockedReadPosMap<1>),
     Words2(GraphCleanerBlockedReadPosMap<2>),
     Words3(GraphCleanerBlockedReadPosMap<3>),
@@ -9560,8 +9592,9 @@ pub enum GraphCleanerReadPosMap {
     Words16(GraphCleanerBlockedReadPosMap<16>),
 }
 
+#[allow(dead_code)]
 impl GraphCleanerReadPosMap {
-    pub fn new(kmer_len: usize) -> Self {
+    pub(crate) fn new(kmer_len: usize) -> Self {
         crate::dispatch_kmer_precision!(kmer_len, |N| { Self::new_n::<N>() })
     }
 
@@ -9615,7 +9648,7 @@ impl GraphCleanerReadPosMap {
         }
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         match self {
             Self::Words1(map) => map.clear(),
             Self::Words2(map) => map.clear(),
@@ -9636,7 +9669,7 @@ impl GraphCleanerReadPosMap {
         }
     }
 
-    pub fn get(&self, kmer: &Kmer) -> Option<&GraphCleanerReadPos> {
+    pub(crate) fn get(&self, kmer: &Kmer) -> Option<&GraphCleanerReadPos> {
         macro_rules! get {
             ($map:expr, $n:literal) => {
                 $map.get(&KmerN::<$n>::from_runtime(kmer))
@@ -9842,7 +9875,7 @@ impl<V> std::ops::Index<&Kmer> for GraphCleanerKmerMap<V> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GraphCleanerReadSupport {
+pub(crate) enum GraphCleanerReadSupport {
     Supported,
     NotSupported,
     LowCoverage,
@@ -9885,24 +9918,26 @@ struct GraphCleanerIndexJobResult<const N: usize> {
 }
 
 #[derive(Clone)]
-pub struct GraphCleaner<'a> {
-    pub kmer_len: usize,
-    pub entropy_level: f64,
-    pub no_reads: bool,
-    pub no_pairs: bool,
+#[allow(dead_code)]
+pub(crate) struct GraphCleaner<'a> {
+    pub(crate) kmer_len: usize,
+    pub(crate) entropy_level: f64,
+    pub(crate) no_reads: bool,
+    pub(crate) no_pairs: bool,
     graph: Option<&'a KmerCount>,
     graph_kmers: Option<GraphCleanerKmerMap<()>>,
-    pub read_length: usize,
-    pub insert_length: usize,
-    pub insert_min: usize,
-    pub insert_max: usize,
-    pub graph_colors: GraphCleanerKmerMap<u8>,
-    pub read_colors: Vec<[Vec<u8>; 2]>,
-    pub read_pos: GraphCleanerReadPosMap,
+    pub(crate) read_length: usize,
+    pub(crate) insert_length: usize,
+    pub(crate) insert_min: usize,
+    pub(crate) insert_max: usize,
+    pub(crate) graph_colors: GraphCleanerKmerMap<u8>,
+    pub(crate) read_colors: Vec<[Vec<u8>; 2]>,
+    pub(crate) read_pos: GraphCleanerReadPosMap,
     selected_read_blocks: GraphCleanerBlockedIndex<GraphCleanerSelectedRead>,
-    pub kmers_in_assembly: usize,
+    pub(crate) kmers_in_assembly: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> GraphCleaner<'a> {
     /// First-pass port of `GraphCleaner` construction through read indexing.
     ///
@@ -9910,7 +9945,7 @@ impl<'a> GraphCleaner<'a> {
     /// bottom-up prefiltering state used by the later read/pair support checks:
     /// read-length estimation, graph color assignment, graph-kmer hash setup,
     /// read color selection, and read-position indexing.
-    pub fn new(
+    pub(crate) fn new(
         graphs: &mut [GfaGraph],
         raw_reads: &mut [ReadPair],
         kmer_len: usize,
@@ -9931,7 +9966,7 @@ impl<'a> GraphCleaner<'a> {
         cleaner
     }
 
-    pub fn new_with_graph(
+    pub(crate) fn new_with_graph(
         graphs: &mut [GfaGraph],
         graph: &'a KmerCount,
         raw_reads: &mut [ReadPair],
@@ -9982,7 +10017,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::EstimateReads` without mate-connection sampling.
-    pub fn estimate_reads(
+    pub(crate) fn estimate_reads(
         &mut self,
         raw_reads: &[ReadPair],
         graph: &KmerCount,
@@ -10076,7 +10111,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::ColorKmers` using an external k-mer color map.
-    pub fn color_kmers(&mut self, graphs: &mut [GfaGraph], ncores: usize) {
+    pub(crate) fn color_kmers(&mut self, graphs: &mut [GfaGraph], ncores: usize) {
         crate::dispatch_kmer_precision!(self.kmer_len, |N| {
             self.color_kmers_n::<N>(graphs, ncores)
         })
@@ -10120,7 +10155,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::ColorKmersJob` over typed GFA k-mer evidence.
-    pub fn color_kmers_job(&mut self, graph: &GfaGraph) {
+    pub(crate) fn color_kmers_job(&mut self, graph: &GfaGraph) {
         crate::dispatch_kmer_precision!(self.kmer_len, |N| { self.color_kmers_job_n::<N>(graph) })
     }
 
@@ -10139,7 +10174,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::InitKmerHash`.
-    pub fn init_kmer_hash(&mut self, graphs: &[GfaGraph]) {
+    pub(crate) fn init_kmer_hash(&mut self, graphs: &[GfaGraph]) {
         crate::dispatch_kmer_precision!(self.kmer_len, |N| { self.init_kmer_hash_n::<N>(graphs) })
     }
 
@@ -10171,7 +10206,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::KmerHashJob` over one GFA graph.
-    pub fn kmer_hash_job(&mut self, graph: &GfaGraph) {
+    pub(crate) fn kmer_hash_job(&mut self, graph: &GfaGraph) {
         crate::dispatch_kmer_precision!(self.kmer_len, |N| { self.kmer_hash_job_n::<N>(graph) })
     }
 
@@ -10209,7 +10244,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::ClipReads`.
-    pub fn clip_reads(&mut self, raw_reads: &mut [ReadPair]) {
+    pub(crate) fn clip_reads(&mut self, raw_reads: &mut [ReadPair]) {
         let total_reads: usize = raw_reads
             .iter()
             .map(|reads| reads[0].read_num() + reads[1].read_num())
@@ -10246,7 +10281,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::ClipReadsJob`.
-    pub fn clip_reads_job(&self, reads: &mut ReadPair, colors: &mut [Vec<u8>; 2]) {
+    pub(crate) fn clip_reads_job(&self, reads: &mut ReadPair, colors: &mut [Vec<u8>; 2]) {
         let mut clipped_paired = ReadHolder::new(true);
         let mut clipped_unpaired = ReadHolder::new(false);
 
@@ -10286,7 +10321,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::IndexReads`.
-    pub fn index_reads(&mut self, clipped_reads: &[ReadPair], graph_id: i32) -> usize {
+    pub(crate) fn index_reads(&mut self, clipped_reads: &[ReadPair], graph_id: i32) -> usize {
         crate::dispatch_kmer_precision!(self.kmer_len, |N| {
             self.index_reads_n::<N>(clipped_reads, graph_id)
         })
@@ -10337,7 +10372,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// Port of `GraphCleaner::IndexReadsJob`.
-    pub fn index_reads_job(
+    pub(crate) fn index_reads_job(
         &mut self,
         holder_idx: usize,
         clipped_reads: &ReadPair,
@@ -10404,7 +10439,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// First-pass port of `GraphCleaner::LengthSupportedByReads`.
-    pub fn length_supported_by_reads(
+    pub(crate) fn length_supported_by_reads(
         &self,
         clipped_reads: &[ReadPair],
         graph: &GfaGraph,
@@ -10431,7 +10466,7 @@ impl<'a> GraphCleaner<'a> {
         )
     }
 
-    pub fn length_supported_by_reads_id(
+    pub(crate) fn length_supported_by_reads_id(
         &self,
         clipped_reads: &[ReadPair],
         graph: &GfaGraph,
@@ -10573,7 +10608,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// First-pass port of `GraphCleaner::LengthSupportedByPairs`.
-    pub fn length_supported_by_pairs(
+    pub(crate) fn length_supported_by_pairs(
         &self,
         clipped_reads: &[ReadPair],
         graph: &GfaGraph,
@@ -10600,7 +10635,7 @@ impl<'a> GraphCleaner<'a> {
         )
     }
 
-    pub fn length_supported_by_pairs_id(
+    pub(crate) fn length_supported_by_pairs_id(
         &self,
         clipped_reads: &[ReadPair],
         graph: &GfaGraph,
@@ -10813,7 +10848,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// First-pass port of `GraphCleaner::AlignReads`.
-    pub fn align_reads(
+    pub(crate) fn align_reads(
         &self,
         clipped_reads: &[ReadPair],
         collection: Vec<GfaGraph>,
@@ -10873,7 +10908,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// First-pass colored-graph cleanup loop from the `GraphCleaner` constructor.
-    pub fn align_colored_graphs(
+    pub(crate) fn align_colored_graphs(
         &mut self,
         graphs: Vec<GfaGraph>,
         clipped_reads: &[ReadPair],
@@ -10915,7 +10950,7 @@ impl<'a> GraphCleaner<'a> {
     }
 
     /// First-pass port of `GraphCleaner::AlignReadsJob`.
-    pub fn align_reads_job(
+    pub(crate) fn align_reads_job(
         &self,
         clipped_reads: &[ReadPair],
         mut graph: GfaGraph,
@@ -11762,7 +11797,7 @@ impl<'a> GraphCleaner<'a> {
         true
     }
 
-    pub fn encode_read_index(
+    pub(crate) fn encode_read_index(
         reversed: bool,
         pos: usize,
         selected_read_index: usize,
@@ -11780,14 +11815,14 @@ impl<'a> GraphCleaner<'a> {
     /// Deprecated compatibility wrapper. Coordinate-only selected reads require
     /// `index_to_read_with_reads` to reconstruct sequence text.
     #[deprecated(note = "use index_to_read_with_reads with the same clipped ReadPair slice")]
-    pub fn index_to_read(&self, index: u64) -> Option<GraphCleanerDecodedReadIndex> {
+    pub(crate) fn index_to_read(&self, index: u64) -> Option<GraphCleanerDecodedReadIndex> {
         self.index_to_read_with_reads(index, &[])
     }
 
     /// Decode an upstream-style packed read hit and reconstruct read text from
     /// the same post-clip read holders that were used by `index_reads`.
     /// Selected-read blocks store coordinates only.
-    pub fn index_to_read_with_reads(
+    pub(crate) fn index_to_read_with_reads(
         &self,
         index: u64,
         clipped_reads: &[ReadPair],
@@ -11854,7 +11889,7 @@ impl<'a> GraphCleaner<'a> {
         (!mate.at_end()).then(|| mate.get())
     }
 
-    pub fn check_and_clip_read_lite(&self, read: &str) -> (String, u8) {
+    pub(crate) fn check_and_clip_read_lite(&self, read: &str) -> (String, u8) {
         crate::dispatch_kmer_precision!(self.kmer_len, |N| {
             self.check_and_clip_read_lite_n::<N>(read)
         })
@@ -14431,11 +14466,11 @@ mod tests {
         assert_eq!(graph.target, "target1");
         assert_eq!(graph.kmer_len, 21);
 
-        graph.k_signature_mut().extend([2, 5, 5, 9]);
-        *graph.score_mut() = 7;
-        *graph.id_mut() = 11;
-        *graph.sentinel_mut() = 1;
-        *graph.size() = 3;
+        graph.k_signature.extend([2, 5, 5, 9]);
+        graph.score = 7;
+        graph.id = 11;
+        graph.sentinel = 1;
+        graph.size = 3;
         graph.max_num = 42;
 
         assert_eq!(graph.k_signature(), &[2, 5, 5, 9]);

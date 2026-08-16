@@ -4,6 +4,7 @@ Pure Rust port of NCBI's [SKESA](https://github.com/ncbi/SKESA) (Strategic K-mer
 
 Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi/SKESA/commit/27caba2ed075c7f44dd5bd4a24332c23b5b2bdaa), 2024-10-11)
 
+* 2027-08-16: New Rust API, exposing less of the internals (let me know if you need more access). Rust crate version bumped
 * 2027-08-16: Performance and parity now back
 * 2026-08-14: SAUTE parity but more testing needed. Changing data structures to be closer to original, improving performance
 * 2026-08-13: Initial SAUTE translation
@@ -79,6 +80,119 @@ skesa-rs skesa --reads input.fasta --contigs-out contigs.fasta --gfa-out graph.g
 ```
 
 ### Library usage
+
+Use `api::Assembler` for the full SKESA-style iterative assembly pipeline. Reads
+can come from your own parser or data source; `ReadSet` just accumulates them in
+the paired/unpaired holder shape expected by the assembler.
+
+```rust
+use skesa_rs::api::{Assembler, ReadSet};
+
+let mut reads = ReadSet::new();
+reads.add_pair("ACGTACGTACGTACGTACGTACGTACGT", "TGCATGCATGCATGCATGCATGCATGCA");
+reads.add_single("ACGTACGTACGTACGTACGTACGTACGT");
+
+let result = Assembler::new()
+    .min_kmer(21)
+    .max_kmer(0)              // 0 lets the assembler choose from read length
+    .steps(11)
+    .min_count(2)
+    .estimate_min_count(true)
+    .allow_snps(false)
+    .ncores(4)
+    .assemble(reads.into_pairs(), &[]);
+
+for contig in &result.contigs {
+    println!("{}", contig.primary_sequence());
+}
+```
+
+For nucleotide SAUTE-style guided assembly, use `api::SauteAssembler` to run the
+guided assembler and collect GFA plus variant outputs as owned buffers:
+
+```rust
+use skesa_rs::api::{ReadSet, SauteAssembler};
+
+let mut reads = ReadSet::new();
+reads.add_pair("ACGTACGTACGTACGTACGTACGTACGT", "TGCATGCATGCATGCATGCATGCATGCA");
+
+let targets = ">target1\nACGTACGTACGTACGTACGTACGTACGT\n";
+let result = SauteAssembler::new()
+    .kmer_len(21)
+    .secondary_kmer_len(21)
+    .min_count(2)
+    .ncores(4)
+    .estimated_kmers(10_000_000)
+    .max_variants(10_000)
+    .assemble_nucleotide(reads.into_pairs(), targets, 0, 1, 1)
+    .unwrap();
+
+println!("{}", result.gfa_text().unwrap());
+```
+
+For SAUTE-prot, use the same facade with a genetic-code table:
+
+```rust
+use skesa_rs::api::{ReadSet, SauteAssembler};
+use skesa_rs::genetic_code::GeneticCode;
+
+let mut reads = ReadSet::new();
+reads.add_pair("ATGGCTGCTGCTGCTGCTGCTGCTGCT", "AGCAGCAGCAGCAGCAGCAGCAGCCAT");
+
+let protein_targets = ">target1\nMAAA\n";
+let result = SauteAssembler::new()
+    .kmer_len(21)
+    .secondary_kmer_len(21)
+    .assemble_protein(
+        reads.into_pairs(),
+        protein_targets,
+        GeneticCode::new(1).unwrap(),
+        false,
+        -25,
+        false,
+    )
+    .unwrap();
+
+println!("{}", result.gfa_text().unwrap());
+```
+
+### Library API boundary
+
+The stable library entry points live in `api`: `ReadSet`, `Assembler`, and
+`SauteAssembler`. Lower-level modules such as `kmer`, `large_int`,
+`read_holder`, `reads_getter`, `genetic_code`, and alignment utilities remain
+public for advanced users who need direct data-structure access. Translation
+scaffolding and audit-only internals are not part of the default public API.
+Graph-query primitives in `db_graph`, the counter lookup trait in
+`kmer_lookup`, and histogram utilities remain public for advanced workflows.
+Advanced k-mer counting modules remain public, including
+`sorted_counter`, `kmer_counter`, and `concurrent_hash::KmerHashCount`; packed
+atomic counter cells, unfinished orchestration wrappers, and CLI-only counting
+switches are internal. The legacy single-pass sorted-counter fast path is
+available per assembly through `Assembler::single_pass_counter`,
+`AssemblerParams::single_pass_counter`, or `SortedCounterOptions::single_pass`;
+it is not process-global state.
+For graph-level assembly experiments, `graph_digger::DiggerParams` and
+`graph_digger::assemble_contigs` remain public; extension, connection,
+visited-state, and repeat-trimming substeps are crate-internal translation
+details. Read-cleaning pipeline entry points remain public, while the
+single-read clipping helper is internal.
+Paired-read connection/insert-size functions and SNP-discovery functions remain
+public advanced APIs. Output modules expose artifact readers/writers and
+`RunOutput` implementations for embedding; crate-local formatting shims are
+internal.
+The translated `guided_graph`, `guided_path`, `linked_contig`, and
+`untranslated` modules are available with the `unstable-internals` feature only
+for parity work or experiments that can tolerate breaking changes. The
+resource-limit helper is CLI-only. Within `gfa`, graph and segment inspection,
+builder-style segment/link mutation, path queries, and output methods remain
+public. Raw `GfaGraph` metadata fields, SAUTE `GraphCleaner` implementation
+types, direct link-transfer plumbing, and SAUTE cleanup/reduction
+postprocessing methods are internal; use `GfaGraph` accessors for metadata
+inspection.
+
+For lower-level experiments, the k-mer counter and graph digger can be used
+directly:
 
 ```rust
 use skesa_rs::reads_getter::ReadsGetter;
@@ -225,12 +339,12 @@ probes, not performance benchmarks.
 | `counter`, `sorted_counter`, `flat_counter` | Sorted k-mer counting pipeline |
 | `graph_digger` | De Bruijn graph traversal with fork resolution |
 | `assembler` | Iterative multi-k assembly orchestration |
-| `linked_contig` | ConnectFragments link chain walking |
+| `linked_contig` | ConnectFragments link chain walking; `unstable-internals` only |
 | `snp_discovery` | SNP/indel detection at fork points |
 | `clean_reads` | Read-to-contig mapping and filtering |
 | `paired_reads` | Paired-end connection + insert size estimation |
-| `guided_path`, `guided_graph` | Target-guided SAUTE assembly translation |
-| `spider_graph` | Simplified connector-path helper; full `gfa-connector` parity is not yet implemented |
+| `guided_path`, `guided_graph` | Target-guided SAUTE assembly translation internals; `unstable-internals` only |
+| `spider_graph` | Simplified experimental connector-path helper; full `gfa-connector` parity is not yet implemented |
 | `glb_align` | Needleman-Wunsch, Smith-Waterman, BLOSUM62 |
 | `genetic_code` | 25 NCBI genetic code tables |
 | `gfa` | GFA 1.0 format output |

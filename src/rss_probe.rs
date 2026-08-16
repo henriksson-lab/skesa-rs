@@ -2,11 +2,11 @@ use std::sync::OnceLock;
 
 static RSS_PROBE_ENABLED: OnceLock<bool> = OnceLock::new();
 
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     *RSS_PROBE_ENABLED.get_or_init(|| std::env::var_os("SKESA_RS_RSS_PROBE").is_some())
 }
 
-pub fn log(label: &str) {
+pub(crate) fn log(label: &str) {
     if !enabled() {
         return;
     }
@@ -19,7 +19,7 @@ pub fn log(label: &str) {
     eprintln!("rss_probe\t{label}\t{current}\thwm={peak}");
 }
 
-pub fn log_values(label: &str, values: &[(&str, usize)]) {
+pub(crate) fn log_values(label: &str, values: &[(&str, usize)]) {
     if !enabled() {
         return;
     }

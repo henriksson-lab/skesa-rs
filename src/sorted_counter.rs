@@ -31,6 +31,11 @@ pub struct SortedCounterPlan {
     pub kmer_buckets: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SortedCounterOptions {
+    pub single_pass: bool,
+}
+
 pub fn sorted_counter_plan(
     raw_kmer_num: usize,
     read_pair_count: usize,
@@ -99,6 +104,24 @@ pub fn count_kmers_sorted_with_output(
     mem_available_gb: usize,
     output: &dyn RunOutput,
 ) -> KmerCount {
+    count_kmers_sorted_with_options(
+        reads,
+        kmer_len,
+        min_count,
+        mem_available_gb,
+        SortedCounterOptions::default(),
+        output,
+    )
+}
+
+pub fn count_kmers_sorted_with_options(
+    reads: &[ReadPair],
+    kmer_len: usize,
+    min_count: usize,
+    mem_available_gb: usize,
+    options: SortedCounterOptions,
+    output: &dyn RunOutput,
+) -> KmerCount {
     macro_rules! eprintln {
         ($($arg:tt)*) => {
             crate::output::err(output, format_args!($($arg)*))
@@ -126,24 +149,10 @@ pub fn count_kmers_sorted_with_output(
     // into hash buckets even when only one cycle is needed. Per bucket peak
     // is bounded; the over-reservation issue of `count_single_pass` is
     // avoided. Use `--single-pass-counter` to opt into the legacy fast path.
-    if single_pass_counter_enabled() {
+    if options.single_pass {
         return count_single_pass(reads, kmer_len, min_count, raw_kmer_num, output);
     }
     count_chunked(reads, kmer_len, min_count, &plan, output)
-}
-
-fn single_pass_counter_enabled() -> bool {
-    SINGLE_PASS_COUNTER.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-static SINGLE_PASS_COUNTER: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Enable the legacy single-pass counter (collects all raw k-mers in one Vec
-/// before dedup). Faster for small workloads but inflates peak RSS by the
-/// raw kmer total — opt-in only.
-pub fn set_single_pass_counter(enabled: bool) {
-    SINGLE_PASS_COUNTER.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Single-pass counting (former default path). Used when memory is plentiful.

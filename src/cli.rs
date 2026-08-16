@@ -1573,8 +1573,6 @@ fn run_skesa(args: &SkesaArgs, explicit_max_kmer: bool, no_subcommand_options: b
     let max_kmer_count = args.max_kmer_count.unwrap_or(10) as usize;
     let estimate_min_count = args.min_count.is_none() && args.max_kmer_count.is_none();
 
-    crate::sorted_counter::set_single_pass_counter(args.single_pass_counter);
-
     let params = AssemblerParams {
         min_kmer: args.kmer as usize,
         max_kmer: args.max_kmer as usize,
@@ -1589,6 +1587,7 @@ fn run_skesa(args: &SkesaArgs, explicit_max_kmer: bool, no_subcommand_options: b
         allow_snps: args.allow_snps,
         ncores,
         memory_gb: args.memory as usize,
+        single_pass_counter: args.single_pass_counter,
         retain_all_iterations: args.all.is_some(),
         retain_all_graphs: args.hist.is_some()
             || args.dbg_out.is_some()

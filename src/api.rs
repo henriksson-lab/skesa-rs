@@ -62,6 +62,11 @@
 //! ```
 
 use crate::assembler::{run_assembly, run_assembly_with_output, AssemblerParams, AssemblyResult};
+use crate::genetic_code::GeneticCode;
+use crate::guided_assembly::{
+    GuidedAssembleSummary, GuidedAssembler, GuidedAssemblerAa, GuidedAssemblerConfig,
+    GuidedAssemblerNa,
+};
 use crate::output::RunOutput;
 use crate::read_holder::ReadHolder;
 use crate::reads_getter::ReadPair;
@@ -171,6 +176,15 @@ impl Assembler {
         self
     }
 
+    /// Use the legacy single-pass sorted counter for this assembly only.
+    ///
+    /// This can be faster for small workloads, but it collects all raw k-mers
+    /// before deduplication and can use substantially more peak memory.
+    pub fn single_pass_counter(mut self, on: bool) -> Self {
+        self.params.single_pass_counter = on;
+        self
+    }
+
     /// Borrow the underlying parameter struct.
     pub fn params(&self) -> &AssemblerParams {
         &self.params
@@ -267,6 +281,221 @@ impl ReadSet {
     }
 }
 
+/// High-level SAUTE and SAUTE-prot library entry point.
+///
+/// This facade owns the common guided-assembly settings and returns owned
+/// output buffers. Lower-level translated modules remain available for advanced
+/// users while this type provides the stable API shape for normal library use.
+#[derive(Clone, Debug)]
+pub struct SauteAssembler {
+    config: GuidedAssemblerConfig,
+    estimated_kmers: usize,
+    low_memory: bool,
+    max_variants: usize,
+    use_ambiguous: bool,
+}
+
+impl Default for SauteAssembler {
+    fn default() -> Self {
+        Self {
+            config: GuidedAssemblerConfig::default(),
+            estimated_kmers: 10_000_000,
+            low_memory: false,
+            max_variants: 1_000,
+            use_ambiguous: false,
+        }
+    }
+}
+
+impl SauteAssembler {
+    /// Construct a SAUTE builder with guided-assembly defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the full translated guided assembler configuration.
+    pub fn config(mut self, config: GuidedAssemblerConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Borrow the translated guided assembler configuration.
+    pub fn guided_config(&self) -> &GuidedAssemblerConfig {
+        &self.config
+    }
+
+    /// Primary k-mer length.
+    pub fn kmer_len(mut self, kmer_len: usize) -> Self {
+        self.config.kmer_len = kmer_len;
+        self
+    }
+
+    /// Secondary k-mer length used by SAUTE guided traversal.
+    pub fn secondary_kmer_len(mut self, secondary_kmer_len: usize) -> Self {
+        self.config.secondary_kmer_len = secondary_kmer_len;
+        self
+    }
+
+    /// Minimum k-mer count to keep in the guided graph.
+    pub fn min_count(mut self, min_count: u32) -> Self {
+        self.config.min_count = min_count;
+        self
+    }
+
+    /// Worker thread count.
+    pub fn ncores(mut self, ncores: usize) -> Self {
+        self.config.ncores = ncores;
+        self
+    }
+
+    /// Approximate expected k-mer count used to size read-backed graph creation.
+    pub fn estimated_kmers(mut self, estimated_kmers: usize) -> Self {
+        self.estimated_kmers = estimated_kmers;
+        self
+    }
+
+    /// Maximum variants to print into all-variant output.
+    pub fn max_variants(mut self, max_variants: usize) -> Self {
+        self.max_variants = max_variants;
+        self
+    }
+
+    /// Fraction of a target that must be covered before read/pair filtering keeps it.
+    pub fn target_coverage(mut self, target_coverage: f64) -> Self {
+        self.config.target_coverage = target_coverage;
+        self
+    }
+
+    /// Minimum target hit length used by guided target filtering.
+    pub fn min_hit_len(mut self, min_hit_len: usize) -> Self {
+        self.config.min_hit_len = min_hit_len;
+        self
+    }
+
+    /// Collapse SNPs to ambiguous nucleotide output before printing GFA.
+    pub fn use_ambiguous(mut self, use_ambiguous: bool) -> Self {
+        self.use_ambiguous = use_ambiguous;
+        self
+    }
+
+    /// Use the translated lower-memory graph construction path.
+    pub fn low_memory(mut self, low_memory: bool) -> Self {
+        self.low_memory = low_memory;
+        self
+    }
+
+    /// Run nucleotide SAUTE-style guided assembly and return owned outputs.
+    pub fn assemble_nucleotide(
+        &self,
+        mut reads: Vec<ReadPair>,
+        targets_fasta: &str,
+        seed_prec: i32,
+        match_score: i32,
+        mismatch: i32,
+    ) -> Result<SauteResult, String> {
+        let base = GuidedAssembler::from_reads_with_estimated_kmers(
+            self.config.clone(),
+            &mut reads,
+            self.estimated_kmers,
+            self.low_memory,
+        )?;
+        let mut assembler =
+            GuidedAssemblerNa::new(base, targets_fasta, seed_prec, match_score, mismatch)?;
+        let summary = assembler.assemble()?;
+        print_saute_result(
+            &mut assembler.base,
+            summary,
+            self.max_variants,
+            self.use_ambiguous,
+        )
+    }
+
+    /// Run SAUTE-prot guided assembly and return owned outputs.
+    pub fn assemble_protein(
+        &self,
+        mut reads: Vec<ReadPair>,
+        targets_fasta: &str,
+        genetic_code: GeneticCode,
+        translate_na: bool,
+        fs_open: i32,
+        allow_frameshifts: bool,
+    ) -> Result<SauteResult, String> {
+        let base = GuidedAssembler::from_reads_with_estimated_kmers(
+            self.config.clone(),
+            &mut reads,
+            self.estimated_kmers,
+            self.low_memory,
+        )?;
+        let mut assembler = GuidedAssemblerAa::new(
+            base,
+            targets_fasta,
+            genetic_code,
+            translate_na,
+            fs_open,
+            allow_frameshifts,
+        )?;
+        let summary = assembler.assemble()?;
+        print_saute_result(
+            &mut assembler.base,
+            summary,
+            self.max_variants,
+            self.use_ambiguous,
+        )
+    }
+}
+
+/// Owned SAUTE outputs returned by [`SauteAssembler`].
+#[derive(Clone, Debug)]
+pub struct SauteResult {
+    pub summary: GuidedAssembleSummary,
+    pub gfa: Vec<u8>,
+    pub all_variants: Vec<u8>,
+    pub selected_variants: Vec<u8>,
+}
+
+impl SauteResult {
+    /// GFA output as UTF-8 text when generated output is valid UTF-8.
+    pub fn gfa_text(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.gfa)
+    }
+
+    /// All-variant output as UTF-8 text when generated output is valid UTF-8.
+    pub fn all_variants_text(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.all_variants)
+    }
+
+    /// Selected-variant output as UTF-8 text when generated output is valid UTF-8.
+    pub fn selected_variants_text(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.selected_variants)
+    }
+}
+
+fn print_saute_result(
+    assembler: &mut GuidedAssembler<'_>,
+    summary: GuidedAssembleSummary,
+    max_variants: usize,
+    use_ambiguous: bool,
+) -> Result<SauteResult, String> {
+    let mut gfa = Vec::new();
+    let mut all_variants = Vec::new();
+    let mut selected_variants = Vec::new();
+    assembler
+        .print_rslt(
+            &mut gfa,
+            Some(&mut all_variants),
+            max_variants,
+            Some(&mut selected_variants),
+            use_ambiguous,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(SauteResult {
+        summary,
+        gfa,
+        all_variants,
+        selected_variants,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +568,88 @@ mod tests {
         reads.add_pair_bytes(b"AAACCCGGGTTT", b"AAACCCGGGTTT");
         reads.add_single_bytes(b"GGGGCCCC");
         assert_eq!(reads.read_count(), 5); // 2 pairs (4 reads) + 1 single
+    }
+
+    #[test]
+    fn saute_builder_chaining_threads_through_to_config() {
+        let saute = SauteAssembler::new()
+            .kmer_len(31)
+            .secondary_kmer_len(25)
+            .min_count(4)
+            .ncores(3)
+            .estimated_kmers(123_456)
+            .max_variants(77)
+            .target_coverage(0.25)
+            .min_hit_len(42)
+            .use_ambiguous(true)
+            .low_memory(true);
+
+        let config = saute.guided_config();
+        assert_eq!(config.kmer_len, 31);
+        assert_eq!(config.secondary_kmer_len, 25);
+        assert_eq!(config.min_count, 4);
+        assert_eq!(config.ncores, 3);
+        assert_eq!(config.target_coverage, 0.25);
+        assert_eq!(config.min_hit_len, 42);
+        assert_eq!(saute.estimated_kmers, 123_456);
+        assert_eq!(saute.max_variants, 77);
+        assert!(saute.use_ambiguous);
+        assert!(saute.low_memory);
+    }
+
+    #[test]
+    fn saute_facade_reports_empty_read_error() {
+        let err = SauteAssembler::new()
+            .kmer_len(21)
+            .secondary_kmer_len(21)
+            .assemble_nucleotide(Vec::new(), ">target1\nACGTACGTACGTACGTACGTACGT\n", 0, 1, 1)
+            .unwrap_err();
+        assert!(
+            err.contains("No input reads") || err.contains("Not enough quality reads"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn saute_facade_runs_exact_nucleotide_fixture() {
+        fn add_fasta_reads(reads: &mut ReadSet, fasta: &str) {
+            let mut seq = String::new();
+            for line in fasta.lines() {
+                if line.starts_with('>') {
+                    if !seq.is_empty() {
+                        reads.add_single(&seq);
+                        seq.clear();
+                    }
+                } else {
+                    seq.push_str(line.trim());
+                }
+            }
+            if !seq.is_empty() {
+                reads.add_single(&seq);
+            }
+        }
+
+        let mut reads = ReadSet::new();
+        add_fasta_reads(
+            &mut reads,
+            include_str!("../tests/data/saute_exact_reads.fasta"),
+        );
+        let targets = include_str!("../tests/data/saute_exact_targets.fasta");
+
+        let result = SauteAssembler::new()
+            .kmer_len(21)
+            .secondary_kmer_len(21)
+            .min_count(2)
+            .ncores(1)
+            .estimated_kmers(100_000_000)
+            .target_coverage(0.5)
+            .assemble_nucleotide(reads.into_pairs(), targets, 0, 1, 1)
+            .unwrap();
+
+        assert!(!result.gfa.is_empty());
+        assert_eq!(
+            result.gfa_text().unwrap(),
+            include_str!("../tests/data/expected_saute_exact.gfa")
+        );
     }
 }

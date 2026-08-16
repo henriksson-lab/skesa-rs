@@ -113,10 +113,10 @@ pub struct DiggerParams {
 }
 
 #[derive(Clone, Copy)]
-pub struct SeedTestGraph<'a> {
-    pub kmers: &'a KmerCount,
-    pub kmer_len: usize,
-    pub hist_min: usize,
+pub(crate) struct SeedTestGraph<'a> {
+    pub(crate) kmers: &'a KmerCount,
+    pub(crate) kmer_len: usize,
+    pub(crate) hist_min: usize,
 }
 
 impl Default for DiggerParams {
@@ -152,7 +152,7 @@ pub fn assemble_contigs(
 
 /// Assemble contigs with pre-visited k-mers (for iterative assembly).
 /// pre_visited: k-mers already covered by previous iteration's contigs.
-pub fn assemble_contigs_with_visited(
+pub(crate) fn assemble_contigs_with_visited(
     kmers: &mut KmerCount,
     kmer_len: usize,
     params: &DiggerParams,
@@ -1446,6 +1446,7 @@ fn validate_reverse_snp_variants(
 /// Extend a k-mer to the right, following successors with fork resolution
 /// and backward reachability checking.
 /// Returns the extension sequence (NOT including the seed k-mer).
+#[allow(dead_code)]
 fn extend_right(
     kmers: &KmerCount,
     start_kmer: &Kmer,
@@ -1461,6 +1462,7 @@ fn extend_right(
     })
 }
 
+#[allow(dead_code)]
 fn extend_right_n<const N: usize>(
     kmers: &KmerCount,
     start_kmer: &KmerN<N>,
@@ -1529,21 +1531,22 @@ fn extend_right_n<const N: usize>(
 }
 
 /// A fork detected during extension
-pub struct ForkInfo {
+pub(crate) struct ForkInfo {
     /// Position in the extension sequence where the fork occurs
-    pub position: usize,
+    pub(crate) position: usize,
     /// Variant paths at this fork, with the primary/highest-abundance path first.
-    pub variants: Vec<Vec<char>>,
+    pub(crate) variants: Vec<Vec<char>>,
 }
 
 /// Result of extending a contig in one direction
-pub struct ExtensionResult {
+#[allow(dead_code)]
+pub(crate) struct ExtensionResult {
     /// The nucleotides added during extension
-    pub sequence: Vec<char>,
+    pub(crate) sequence: Vec<char>,
     /// The last k-mer reached (the oriented k-mer at the end of extension)
-    pub last_kmer: Option<Kmer>,
+    pub(crate) last_kmer: Option<Kmer>,
     /// Forks detected during extension (for SNP encoding)
-    pub forks: Vec<ForkInfo>,
+    pub(crate) forks: Vec<ForkInfo>,
 }
 
 struct ExtensionResultN<const N: usize> {
@@ -1553,10 +1556,11 @@ struct ExtensionResultN<const N: usize> {
 }
 
 /// Connect/extend-only result that also carries C++ `initial_node_intrusion`.
-pub struct ConnectExtensionResult {
-    pub sequence: crate::contig::ContigSequence,
-    pub last_kmer: Option<Kmer>,
-    pub intrusion: usize,
+#[allow(dead_code)]
+pub(crate) struct ConnectExtensionResult {
+    pub(crate) sequence: crate::contig::ContigSequence,
+    pub(crate) last_kmer: Option<Kmer>,
+    pub(crate) intrusion: usize,
 }
 
 pub(crate) struct ConnectExtensionResultN<const N: usize> {
@@ -1566,7 +1570,8 @@ pub(crate) struct ConnectExtensionResultN<const N: usize> {
 }
 
 /// Extend right and return both the sequence and endpoint k-mer
-pub fn extend_right_with_endpoint(
+#[allow(dead_code)]
+pub(crate) fn extend_right_with_endpoint(
     kmers: &KmerCount,
     start_kmer: &Kmer,
     kmer_len: usize,
@@ -1905,7 +1910,8 @@ fn extend_right_with_endpoint_n<const N: usize>(
 }
 
 /// Extend left and return both added bases and the denied endpoint k-mer.
-pub fn extend_left_with_endpoint(
+#[allow(dead_code)]
+pub(crate) fn extend_left_with_endpoint(
     kmers: &KmerCount,
     start_kmer: &Kmer,
     kmer_len: usize,
@@ -1930,7 +1936,8 @@ pub fn extend_left_with_endpoint(
 /// C++ `ExtendContigsJob` uses `ExtendToRight(initial_node, allowed_intrusion)`
 /// rather than the general seed-extension helper. This variant keeps the
 /// intrusion bookkeeping isolated to connect/extend parity work.
-pub fn extend_right_for_connect(
+#[allow(dead_code)]
+pub(crate) fn extend_right_for_connect(
     kmers: &KmerCount,
     start_kmer: &Kmer,
     kmer_len: usize,
@@ -2349,7 +2356,8 @@ pub(crate) fn extend_left_for_connect_n<const N: usize>(
     }
 }
 
-pub fn extend_left_for_connect(
+#[allow(dead_code)]
+pub(crate) fn extend_left_for_connect(
     kmers: &KmerCount,
     start_kmer: &Kmer,
     kmer_len: usize,
@@ -2378,7 +2386,8 @@ pub fn extend_left_for_connect(
 }
 
 /// Public wrapper for right extension (used by assembler for contig extension).
-pub fn extend_right_simple(
+#[allow(dead_code)]
+pub(crate) fn extend_right_simple(
     kmers: &KmerCount,
     start_kmer: &Kmer,
     kmer_len: usize,
@@ -2390,7 +2399,8 @@ pub fn extend_right_simple(
 }
 
 /// Public wrapper for left extension (used by assembler for contig extension).
-pub fn extend_left_simple(
+#[allow(dead_code)]
+pub(crate) fn extend_left_simple(
     kmers: &KmerCount,
     start_kmer: &Kmer,
     kmer_len: usize,
@@ -2821,6 +2831,7 @@ fn clip_new_seed_flanks(contig: &mut ContigSequence, kmers: &KmerCount, kmer_len
 
 /// Extend a k-mer to the left (by extending revcomp to the right).
 /// Returns the extension in left-to-right order of the EXTENSION ONLY.
+#[allow(dead_code)]
 fn extend_left(
     kmers: &KmerCount,
     start_kmer: &Kmer,
@@ -2836,6 +2847,7 @@ fn extend_left(
     })
 }
 
+#[allow(dead_code)]
 fn extend_left_n<const N: usize>(
     kmers: &KmerCount,
     start_kmer: &KmerN<N>,
@@ -2866,7 +2878,7 @@ fn extend_left_n<const N: usize>(
 /// over-extends through graph paths C++ would not bridge. Retained for
 /// future fixtures that may need it explicitly.
 #[allow(dead_code)]
-pub fn connect_contigs_through_graph(
+pub(crate) fn connect_contigs_through_graph(
     contigs: &mut ContigSequenceList,
     kmers: &KmerCount,
     kmer_len: usize,
@@ -3192,7 +3204,7 @@ fn build_right_repeat_kmer_sets_n<const N: usize>(
     kmers_by_pos
 }
 
-pub fn check_repeats(
+pub(crate) fn check_repeats(
     contigs: &mut ContigSequenceList,
     kmers: &KmerCount,
     kmer_len: usize,
@@ -3321,7 +3333,8 @@ fn check_repeats_n<const N: usize>(
 /// Join contigs that share k-1 suffix/prefix overlaps. Walks chains in a
 /// single pass with pre-built prefix/suffix maps (was O(N² log N) per
 /// loop+sort+remove pair; now O(N) total).
-pub fn join_overlapping_contigs(contigs: &mut ContigSequenceList, kmer_len: usize) {
+#[allow(dead_code)]
+pub(crate) fn join_overlapping_contigs(contigs: &mut ContigSequenceList, kmer_len: usize) {
     use std::collections::HashMap;
 
     if contigs.len() < 2 || kmer_len < 2 {

@@ -82,11 +82,12 @@ impl<W: Write + Send> RunOutput for SharedWriterOutput<W> {
     }
 }
 
-pub fn out(output: &dyn RunOutput, args: fmt::Arguments<'_>) {
+#[allow(dead_code)]
+pub(crate) fn out(output: &dyn RunOutput, args: fmt::Arguments<'_>) {
     let _ = output.stdout(args);
 }
 
-pub fn err(output: &dyn RunOutput, args: fmt::Arguments<'_>) {
+pub(crate) fn err(output: &dyn RunOutput, args: fmt::Arguments<'_>) {
     let _ = output.stderr(args);
 }
 

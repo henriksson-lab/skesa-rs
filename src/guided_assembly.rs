@@ -115,18 +115,19 @@ impl Default for GuidedAssemblerConfig {
 /// First-pass shared base for upstream `CGuidedAssembler`.
 pub struct GuidedAssembler<'a> {
     pub config: GuidedAssemblerConfig,
-    pub graph_uniformity: f64,
-    pub min_bases_per_fork: f64,
-    pub graph: KmerCount,
-    pub secondary_graph: Option<KmerCount>,
-    pub secondary_graph_shares_primary: bool,
-    pub raw_reads: Option<&'a mut [ReadPair]>,
-    pub kmer_hash: GraphHashBuckets,
-    pub gfa_collection: Vec<GfaGraph>,
+    pub(crate) graph_uniformity: f64,
+    pub(crate) min_bases_per_fork: f64,
+    pub(crate) graph: KmerCount,
+    pub(crate) secondary_graph: Option<KmerCount>,
+    pub(crate) secondary_graph_shares_primary: bool,
+    pub(crate) raw_reads: Option<&'a mut [ReadPair]>,
+    pub(crate) kmer_hash: GraphHashBuckets,
+    pub(crate) gfa_collection: Vec<GfaGraph>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GraphHashEntry {
+#[allow(dead_code)]
+pub(crate) struct GraphHashEntry {
     pub node_id: usize,
     pub count: u32,
 }
@@ -158,81 +159,83 @@ impl GraphHashEntry {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GraphHashBuckets {
+#[allow(dead_code)]
+pub(crate) struct GraphHashBuckets {
     buckets: Vec<Vec<GraphHashEntry>>,
 }
 
+#[allow(dead_code)]
 impl GraphHashBuckets {
-    pub fn new(bucket_count: usize) -> Self {
+    pub(crate) fn new(bucket_count: usize) -> Self {
         Self {
             buckets: vec![Vec::new(); bucket_count],
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.buckets.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.buckets.is_empty()
     }
 
-    pub fn push(&mut self, bucket: usize, entry: GraphHashEntry) {
+    pub(crate) fn push(&mut self, bucket: usize, entry: GraphHashEntry) {
         if let Some(entries) = self.buckets.get_mut(bucket) {
             entries.push(entry);
         }
     }
 
-    pub fn extend_bucket(&mut self, bucket: usize, entries: Vec<GraphHashEntry>) {
+    pub(crate) fn extend_bucket(&mut self, bucket: usize, entries: Vec<GraphHashEntry>) {
         if let Some(dst) = self.buckets.get_mut(bucket) {
             dst.extend(entries);
         }
     }
 
-    pub fn bucket(&self, bucket: usize) -> &[GraphHashEntry] {
+    pub(crate) fn bucket(&self, bucket: usize) -> &[GraphHashEntry] {
         self.buckets.get(bucket).map_or(&[], Vec::as_slice)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &[GraphHashEntry]> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[GraphHashEntry]> {
         self.buckets.iter().map(Vec::as_slice)
     }
 
-    pub fn entries_iter(&self) -> impl Iterator<Item = &GraphHashEntry> {
+    pub(crate) fn entries_iter(&self) -> impl Iterator<Item = &GraphHashEntry> {
         self.buckets.iter().flat_map(|bucket| bucket.iter())
     }
 
-    pub fn entry_count(&self) -> usize {
+    pub(crate) fn entry_count(&self) -> usize {
         self.buckets.iter().map(Vec::len).sum()
     }
 
-    pub fn entry_capacity(&self) -> usize {
+    pub(crate) fn entry_capacity(&self) -> usize {
         self.buckets.iter().map(Vec::capacity).sum()
     }
 
-    pub fn occupied_bucket_count(&self) -> usize {
+    pub(crate) fn occupied_bucket_count(&self) -> usize {
         self.buckets
             .iter()
             .filter(|bucket| !bucket.is_empty())
             .count()
     }
 
-    pub fn memory_footprint(&self) -> usize {
+    pub(crate) fn memory_footprint(&self) -> usize {
         self.buckets.capacity() * std::mem::size_of::<Vec<GraphHashEntry>>()
             + self.entry_capacity() * std::mem::size_of::<GraphHashEntry>()
     }
 
-    pub fn sort_buckets_by_count(&mut self) {
+    pub(crate) fn sort_buckets_by_count(&mut self) {
         self.buckets
             .par_iter_mut()
             .for_each(|bucket| bucket.sort_unstable_by(|a, b| b.count.cmp(&a.count)));
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.buckets.par_iter_mut().for_each(Vec::clear);
         self.buckets.clear();
     }
 
-    pub fn clear_range(&mut self, from: usize, step: usize) {
+    pub(crate) fn clear_range(&mut self, from: usize, step: usize) {
         let to = from.saturating_add(step).min(self.buckets.len());
         if from >= to {
             return;
@@ -243,7 +246,7 @@ impl GraphHashBuckets {
 
 /// Upstream-shaped target entry from `TTargets`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GuidedTarget {
+pub(crate) struct GuidedTarget {
     pub sequence: String,
     pub min_len: usize,
     pub words: HashSet<u32>,
@@ -251,13 +254,15 @@ pub struct GuidedTarget {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NaSeedDiscovery {
+#[allow(dead_code)]
+pub(crate) struct NaSeedDiscovery {
     pub target_kmers: BTreeMap<Kmer, usize>,
     pub periodic_points: BTreeSet<usize>,
     pub simplified_bases: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 struct NaSeedDiscoveryN<const N: usize> {
     target_kmers: KmerNHashMap<N, usize>,
     periodic_points: BTreeSet<usize>,
@@ -289,7 +294,8 @@ impl<const N: usize> NaSeedDiscoveryN<N> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AaSeedDiscovery {
+#[allow(dead_code)]
+pub(crate) struct AaSeedDiscovery {
     pub target_kmers: BTreeMap<Kmer, usize>,
     pub periodic_points: BTreeSet<usize>,
     pub simplified_bases: usize,
@@ -298,6 +304,7 @@ pub struct AaSeedDiscovery {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 struct AaSeedDiscoveryN<const N: usize> {
     target_kmers: KmerNHashMap<N, usize>,
     periodic_points: BTreeSet<usize>,
@@ -335,7 +342,7 @@ impl<const N: usize> AaSeedDiscoveryN<N> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SeedBoundary {
+pub(crate) struct SeedBoundary {
     pub left_not_aligned: usize,
     pub right_not_aligned: usize,
     pub left_penalty: i32,
@@ -343,7 +350,7 @@ pub struct SeedBoundary {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SeedExtensionPlan {
+pub(crate) struct SeedExtensionPlan {
     pub boundary: SeedBoundary,
     pub left_target: String,
     pub right_target: String,
@@ -352,7 +359,7 @@ pub struct SeedExtensionPlan {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GuidedSeedExtensionStats {
+pub(crate) struct GuidedSeedExtensionStats {
     pub assembled_len: usize,
     pub collapsed_left: usize,
     pub collapsed_right: usize,
@@ -364,11 +371,12 @@ pub struct GuidedSeedExtensionStats {
 }
 
 #[derive(Clone, Debug)]
-pub struct GuidedAssemblyResult {
+#[allow(dead_code)]
+pub(crate) struct GuidedAssemblyResult {
     pub accession: String,
     pub graph: GfaGraph,
     pub seed_count: usize,
-    pub stats: GuidedSeedExtensionStats,
+    pub(crate) stats: GuidedSeedExtensionStats,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -420,23 +428,25 @@ impl GuidedTarget {
 
 /// First-pass nucleotide guided assembler wrapper for `CGuidedAssemblerNA`.
 pub struct GuidedAssemblerNa<'a> {
-    pub base: GuidedAssembler<'a>,
-    pub seed_prec: i32,
-    pub match_score: i32,
-    pub mismatch: i32,
-    pub targets: BTreeMap<String, GuidedTarget>,
+    pub(crate) base: GuidedAssembler<'a>,
+    pub(crate) seed_prec: i32,
+    pub(crate) match_score: i32,
+    pub(crate) mismatch: i32,
+    pub(crate) targets: BTreeMap<String, GuidedTarget>,
 }
 
 /// First-pass protein guided assembler wrapper for `CGuidedAssemblerAA`.
 pub struct GuidedAssemblerAa<'a> {
-    pub base: GuidedAssembler<'a>,
-    pub genetic_code: GeneticCode,
-    pub translate_na: bool,
-    pub fs_open: i32,
-    pub allow_frameshifts: bool,
-    pub targets: BTreeMap<String, GuidedTarget>,
+    pub(crate) base: GuidedAssembler<'a>,
+    pub(crate) genetic_code: GeneticCode,
+    #[allow(dead_code)]
+    pub(crate) translate_na: bool,
+    pub(crate) fs_open: i32,
+    pub(crate) allow_frameshifts: bool,
+    pub(crate) targets: BTreeMap<String, GuidedTarget>,
 }
 
+#[allow(dead_code)]
 impl<'a> GuidedAssemblerNa<'a> {
     /// Constructor-state portion of `CGuidedAssemblerNA`.
     pub fn new(
@@ -494,7 +504,7 @@ impl<'a> GuidedAssemblerNa<'a> {
     }
 
     /// Port of `CGuidedAssemblerNA::ReadTargets`.
-    pub fn read_targets_na_from_str(
+    pub(crate) fn read_targets_na_from_str(
         targets_fasta: &str,
         target_coverage: f64,
         min_hit_len: usize,
@@ -527,7 +537,7 @@ impl<'a> GuidedAssemblerNa<'a> {
 
     /// Port of the nucleotide target-word setup loop at the start of
     /// `CGuidedAssemblerNA::AssemblerJob`.
-    pub fn populate_target_words(&mut self) {
+    pub(crate) fn populate_target_words(&mut self) {
         for target in self.targets.values_mut() {
             populate_na_target_words(target, self.base.config.word_size);
         }
@@ -536,7 +546,7 @@ impl<'a> GuidedAssemblerNa<'a> {
     /// First-pass port of the nucleotide seed-discovery phase inside
     /// `CGuidedAssemblerNA::AssemblerJob`, returning C++'s `target_kmers`
     /// equivalent plus diagnostic counters.
-    pub fn find_target_kmers_na(&self, target: &mut GuidedTarget) -> NaSeedDiscovery {
+    pub(crate) fn find_target_kmers_na(&self, target: &mut GuidedTarget) -> NaSeedDiscovery {
         find_target_kmers_na(
             target,
             &self.base.graph,
@@ -553,7 +563,7 @@ impl<'a> GuidedAssemblerNa<'a> {
 
     /// Port of the nucleotide `min_element` seed ordering in
     /// `CGuidedAssemblerNA::AssemblerJob`.
-    pub fn select_next_seed_na(&self, discovery: &NaSeedDiscovery) -> Option<(Kmer, usize)> {
+    pub(crate) fn select_next_seed_na(&self, discovery: &NaSeedDiscovery) -> Option<(Kmer, usize)> {
         select_next_seed_na(
             &discovery.target_kmers,
             &self.base.graph,
@@ -563,7 +573,7 @@ impl<'a> GuidedAssemblerNa<'a> {
 
     /// Port of the nucleotide seed boundary penalty block before
     /// `CGuidedGraph::StartNewAssembly`.
-    pub fn score_seed_boundary_na(
+    pub(crate) fn score_seed_boundary_na(
         &self,
         kmer_seq: &str,
         target: &str,
@@ -581,7 +591,7 @@ impl<'a> GuidedAssemblerNa<'a> {
 
     /// Port of selected-seed extension target setup in
     /// `CGuidedAssemblerNA::AssemblerJob`.
-    pub fn prepare_seed_extension_na(
+    pub(crate) fn prepare_seed_extension_na(
         &self,
         kmer_seq: &str,
         target: &str,
@@ -599,7 +609,7 @@ impl<'a> GuidedAssemblerNa<'a> {
 
     /// Port of the selected-seed extension block in
     /// `CGuidedAssemblerNA::AssemblerJob`.
-    pub fn assemble_seed_na(
+    pub(crate) fn assemble_seed_na(
         &self,
         guided_graph: &mut GuidedGraph,
         target_kmers: &mut BTreeMap<Kmer, usize>,
@@ -624,7 +634,7 @@ impl<'a> GuidedAssemblerNa<'a> {
     /// This drives the already translated target-word setup, seed discovery,
     /// selected-seed extension, and `CGuidedGraph::GetGFAGraph` conversion.
     /// Upstream GFA cleanup/scoring/output phases remain tracked separately.
-    pub fn assemble_targets_na(&mut self) -> Vec<GuidedAssemblyResult> {
+    pub(crate) fn assemble_targets_na(&mut self) -> Vec<GuidedAssemblyResult> {
         crate::dispatch_kmer_precision!(self.base.config.kmer_len, |N| {
             self.assemble_targets_na_n::<N>()
         })
@@ -719,6 +729,7 @@ impl<'a> GuidedAssemblerNa<'a> {
     }
 }
 
+#[allow(dead_code)]
 impl<'a> GuidedAssemblerAa<'a> {
     /// Constructor-state portion of `CGuidedAssemblerAA`.
     pub fn new(
@@ -780,7 +791,7 @@ impl<'a> GuidedAssemblerAa<'a> {
     }
 
     /// Port of `CGuidedAssemblerAA::ReadTargets`.
-    pub fn read_targets_aa_from_str(
+    pub(crate) fn read_targets_aa_from_str(
         targets_fasta: &str,
         target_coverage: f64,
         min_hit_len: usize,
@@ -828,7 +839,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// Port of the protein target-word setup loop at the start of
     /// `CGuidedAssemblerAA::AssemblerJob`.
-    pub fn populate_target_words(&mut self) {
+    pub(crate) fn populate_target_words(&mut self) {
         for target in self.targets.values_mut() {
             populate_aa_target_words(target, self.base.config.word_size, &self.genetic_code);
         }
@@ -836,7 +847,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// First-pass port of the protein seed-discovery phase inside
     /// `CGuidedAssemblerAA::AssemblerJob`.
-    pub fn find_target_kmers_aa(&self, target: &mut GuidedTarget) -> AaSeedDiscovery {
+    pub(crate) fn find_target_kmers_aa(&self, target: &mut GuidedTarget) -> AaSeedDiscovery {
         let blosum = SMatrix::new_blosum62();
         find_target_kmers_aa(
             target,
@@ -853,7 +864,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// Port of the protein `min_element` seed ordering in
     /// `CGuidedAssemblerAA::AssemblerJob`.
-    pub fn select_next_seed_aa(&self, discovery: &AaSeedDiscovery) -> Option<(Kmer, usize)> {
+    pub(crate) fn select_next_seed_aa(&self, discovery: &AaSeedDiscovery) -> Option<(Kmer, usize)> {
         select_next_seed_aa(
             &discovery.target_kmers,
             &self.base.graph,
@@ -864,7 +875,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// Port of the protein seed boundary penalty block before
     /// `CGuidedGraph::StartNewAssembly`.
-    pub fn score_seed_boundary_aa(
+    pub(crate) fn score_seed_boundary_aa(
         &self,
         kmer_prot: &str,
         target: &str,
@@ -882,7 +893,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// Port of selected-seed extension target setup in
     /// `CGuidedAssemblerAA::AssemblerJob`.
-    pub fn prepare_seed_extension_aa(
+    pub(crate) fn prepare_seed_extension_aa(
         &self,
         kmer_prot: &str,
         target: &str,
@@ -900,7 +911,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// First-pass port of the selected-seed extension block in
     /// `CGuidedAssemblerAA::AssemblerJob`.
-    pub fn assemble_seed_aa(
+    pub(crate) fn assemble_seed_aa(
         &self,
         guided_graph: &mut GuidedGraph,
         target_kmers: &mut BTreeMap<Kmer, usize>,
@@ -927,7 +938,7 @@ impl<'a> GuidedAssemblerAa<'a> {
     /// extension, and `CGuidedGraph::GetGFAGraph` conversion. `TranslateToAA`
     /// and upstream GFA cleanup/scoring/output phases remain tracked
     /// separately.
-    pub fn assemble_targets_aa(&mut self) -> Vec<GuidedAssemblyResult> {
+    pub(crate) fn assemble_targets_aa(&mut self) -> Vec<GuidedAssemblyResult> {
         crate::dispatch_kmer_precision!(self.base.config.kmer_len, |N| {
             self.assemble_targets_aa_n::<N>()
         })
@@ -1035,7 +1046,7 @@ impl<'a> GuidedAssemblerAa<'a> {
 
     /// Port of `CGuidedAssemblerAA::TranslateToAA` for already collected GFA
     /// results.
-    pub fn translate_results_to_aa(&self, results: &mut [GuidedAssemblyResult]) {
+    pub(crate) fn translate_results_to_aa(&self, results: &mut [GuidedAssemblyResult]) {
         translate_results_to_aa_with_base(
             &self.base,
             &self.genetic_code,
@@ -2266,6 +2277,7 @@ fn count_kmer_matches_n<const N: usize>(a: &KmerN<N>, b: &KmerN<N>, kmer_len: us
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn find_target_kmers_na(
     target: &mut GuidedTarget,
     graph: &KmerCount,
@@ -2511,6 +2523,7 @@ fn oriented_graph_kmers_n<const N: usize>(
     kmers
 }
 
+#[allow(dead_code)]
 fn select_next_seed_na(
     target_kmers: &BTreeMap<Kmer, usize>,
     graph: &KmerCount,
@@ -2521,6 +2534,7 @@ fn select_next_seed_na(
     })
 }
 
+#[allow(dead_code)]
 fn select_next_seed_na_runtime_n<const N: usize>(
     target_kmers: &BTreeMap<Kmer, usize>,
     graph: &KmerCount,
@@ -4531,6 +4545,7 @@ fn prepare_seed_extension_aa(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn find_target_kmers_aa(
     target: &mut GuidedTarget,
     graph: &KmerCount,
@@ -4779,6 +4794,7 @@ fn find_target_kmers_aa_n<const N: usize>(
     }
 }
 
+#[allow(dead_code)]
 fn select_next_seed_aa(
     target_kmers: &BTreeMap<Kmer, usize>,
     graph: &KmerCount,
@@ -4790,6 +4806,7 @@ fn select_next_seed_aa(
     })
 }
 
+#[allow(dead_code)]
 fn select_next_seed_aa_runtime_n<const N: usize>(
     target_kmers: &BTreeMap<Kmer, usize>,
     graph: &KmerCount,
@@ -5074,7 +5091,7 @@ impl<'a> GuidedAssembler<'a> {
     }
 
     /// First-pass port of shared `CGuidedAssembler::Assemble` orchestration.
-    pub fn assemble_with<F, T>(
+    pub(crate) fn assemble_with<F, T>(
         &mut self,
         clip_to_codons: bool,
         mut target_meta: T,
@@ -5283,7 +5300,7 @@ impl<'a> GuidedAssembler<'a> {
     }
 
     /// Port of `CGuidedAssembler::CreateGraphHash` for the current graph.
-    pub fn create_graph_hash(&mut self) {
+    pub(crate) fn create_graph_hash(&mut self) {
         let buckets = 1_usize << (2 * self.config.word_size);
         self.kmer_hash = GraphHashBuckets::new(buckets);
         if buckets == 0 {
@@ -5336,7 +5353,7 @@ impl<'a> GuidedAssembler<'a> {
     }
 
     /// Port of `CGuidedAssembler::GraphHashJob`.
-    pub fn graph_hash_job(&mut self, from: usize, to: usize) {
+    pub(crate) fn graph_hash_job(&mut self, from: usize, to: usize) {
         if self.kmer_hash.is_empty() {
             return;
         }
@@ -5387,17 +5404,18 @@ impl<'a> GuidedAssembler<'a> {
     }
 
     /// Port of `CGuidedAssembler::GraphHashSortJob`.
-    pub fn graph_hash_sort_job(&mut self) {
+    pub(crate) fn graph_hash_sort_job(&mut self) {
         self.kmer_hash.sort_buckets_by_count();
     }
 
     /// Port of `CGuidedAssembler::ClearGraphHash`.
-    pub fn clear_graph_hash(&mut self) {
+    pub(crate) fn clear_graph_hash(&mut self) {
         self.kmer_hash.clear();
     }
 
     /// Port of `CGuidedAssembler::GraphHashClearJob`.
-    pub fn graph_hash_clear_job(&mut self, from: usize, step: usize) {
+    #[allow(dead_code)]
+    pub(crate) fn graph_hash_clear_job(&mut self, from: usize, step: usize) {
         self.kmer_hash.clear_range(from, step);
     }
 
@@ -5466,7 +5484,8 @@ impl<'a> GuidedAssembler<'a> {
     }
 
     /// Equivalent of `CGuidedAssembler::AssembleGraphs`.
-    pub fn assemble_graphs_with<F>(&mut self, assembler_job: F)
+    #[allow(dead_code)]
+    pub(crate) fn assemble_graphs_with<F>(&mut self, assembler_job: F)
     where
         F: Fn(usize, &mut Vec<GfaGraph>) + Sync,
     {
@@ -5481,7 +5500,7 @@ impl<'a> GuidedAssembler<'a> {
         }
     }
 
-    pub fn enumerate_collection(collection: &mut [GfaGraph]) {
+    pub(crate) fn enumerate_collection(collection: &mut [GfaGraph]) {
         let mut target_groups = BTreeMap::<String, i32>::new();
         for graph in collection {
             graph.enumerate_segments();
@@ -5491,7 +5510,7 @@ impl<'a> GuidedAssembler<'a> {
         }
     }
 
-    pub fn sort_collection(collection: &mut [GfaGraph]) {
+    pub(crate) fn sort_collection(collection: &mut [GfaGraph]) {
         collection.sort_by(|left, right| {
             left.target
                 .cmp(&right.target)
@@ -5503,7 +5522,7 @@ impl<'a> GuidedAssembler<'a> {
         });
     }
 
-    pub fn remove_redundant_graphs(collection: &mut Vec<GfaGraph>) {
+    pub(crate) fn remove_redundant_graphs(collection: &mut Vec<GfaGraph>) {
         Self::sort_collection(collection);
         let mut remove = BTreeSet::new();
         for idx in 0..collection.len() {
@@ -5553,7 +5572,12 @@ impl<'a> GuidedAssembler<'a> {
     }
 
     /// Port of `CGuidedAssembler::CheckSeed`.
-    pub fn check_seed(&self, seed: Kmer, left_target_len: usize, right_target_len: usize) -> bool {
+    pub(crate) fn check_seed(
+        &self,
+        seed: Kmer,
+        left_target_len: usize,
+        right_target_len: usize,
+    ) -> bool {
         crate::dispatch_kmer_precision!(self.config.kmer_len, |N| {
             self.check_seed_n::<N>(
                 KmerN::<N>::from_runtime(&seed),

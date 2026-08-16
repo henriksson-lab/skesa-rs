@@ -419,7 +419,8 @@ fn find_read_position_iter_n<const N: usize>(
 /// in the retained range), used by GFA Connector's read-tagging. The Rust
 /// port doesn't track per-node colors yet, so this returns just the
 /// clipped read.
-pub fn check_and_clip_read_lite(
+#[allow(dead_code)]
+pub(crate) fn check_and_clip_read_lite(
     read: &str,
     kmers: &KmerCount,
     kmer_len: usize,
@@ -430,6 +431,7 @@ pub fn check_and_clip_read_lite(
     })
 }
 
+#[allow(dead_code)]
 fn check_and_clip_read_lite_n<const N: usize>(
     read: &str,
     kmers: &KmerCount,

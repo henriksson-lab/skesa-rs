@@ -47,6 +47,7 @@ pub struct AssemblerParams {
     pub allow_snps: bool,
     pub ncores: usize,
     pub memory_gb: usize,
+    pub single_pass_counter: bool,
     pub retain_all_iterations: bool,
     pub retain_all_graphs: bool,
 }
@@ -67,6 +68,7 @@ impl Clone for AssemblerParams {
             allow_snps: self.allow_snps,
             ncores: self.ncores,
             memory_gb: self.memory_gb,
+            single_pass_counter: self.single_pass_counter,
             retain_all_iterations: self.retain_all_iterations,
             retain_all_graphs: self.retain_all_graphs,
         }
@@ -89,6 +91,7 @@ impl Default for AssemblerParams {
             allow_snps: false,
             ncores: 1,
             memory_gb: 32,
+            single_pass_counter: false,
             retain_all_iterations: true,
             retain_all_graphs: true,
         }
@@ -163,6 +166,7 @@ pub fn run_assembly_with_output(
         params.min_kmer,
         params.min_count,
         params.memory_gb,
+        params.single_pass_counter,
         output,
     );
     let bins = sorted_counter::get_bins(&kmers);
@@ -469,6 +473,7 @@ pub fn run_assembly_with_output(
                 kmer_len,
                 params.min_count,
                 params.memory_gb,
+                params.single_pass_counter,
                 output,
             );
             if iter_kmers.size() == 0 {
@@ -728,6 +733,7 @@ Connecting mate pairs using kmer length: {}",
                     kmer_len,
                     params.min_count,
                     params.memory_gb,
+                    params.single_pass_counter,
                     output,
                 );
                 #[cfg(feature = "phase-timing")]
@@ -3151,12 +3157,20 @@ fn build_graph_with_output(
     kmer_len: usize,
     min_count: usize,
     memory_gb: usize,
+    single_pass_counter: bool,
     output: &dyn RunOutput,
 ) -> (KmerCount, f64) {
     #[cfg(feature = "phase-timing")]
     let phase = phase_start();
-    let mut kmers = sorted_counter::count_kmers_sorted_with_output(
-        reads, kmer_len, min_count, memory_gb, output,
+    let mut kmers = sorted_counter::count_kmers_sorted_with_options(
+        reads,
+        kmer_len,
+        min_count,
+        memory_gb,
+        sorted_counter::SortedCounterOptions {
+            single_pass: single_pass_counter,
+        },
+        output,
     );
     #[cfg(feature = "phase-timing")]
     phase_elapsed(output, "Kmer count", phase);

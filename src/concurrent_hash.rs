@@ -23,41 +23,42 @@ use crate::large_int::oahash64;
 /// expected to stay below `u32::MAX`. Overflow is not saturated; raw `u64`
 /// addition wraps/carries into the upper packed field.
 #[derive(Debug)]
-pub struct KmerCounter {
-    pub data: AtomicU64,
+pub(crate) struct KmerCounter {
+    pub(crate) data: AtomicU64,
 }
 
 impl KmerCounter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         KmerCounter {
             data: AtomicU64::new(0),
         }
     }
 
     /// Atomically increment counter. Returns new total count.
-    pub fn increment(&self, is_plus: bool) -> u32 {
+    pub(crate) fn increment(&self, is_plus: bool) -> u32 {
         let inc = if is_plus { (1u64 << 32) + 1 } else { 1 };
         let old = self.data.fetch_add(inc, Ordering::Relaxed);
         ((old & 0xFFFFFFFF) + 1) as u32
     }
 
     /// Get total count (lower 32 bits)
-    pub fn count(&self) -> u32 {
+    pub(crate) fn count(&self) -> u32 {
         (self.data.load(Ordering::Relaxed) & 0xFFFFFFFF) as u32
     }
 
     /// Get plus-strand count (upper 32 bits)
-    pub fn plus_count(&self) -> u32 {
+    pub(crate) fn plus_count(&self) -> u32 {
         (self.data.load(Ordering::Relaxed) >> 32) as u32
     }
 
     /// Load raw value
-    pub fn load(&self) -> u64 {
+    pub(crate) fn load(&self) -> u64 {
         self.data.load(Ordering::Relaxed)
     }
 
     /// Store raw value
-    pub fn store(&self, val: u64) {
+    #[allow(dead_code)]
+    pub(crate) fn store(&self, val: u64) {
         self.data.store(val, Ordering::Relaxed);
     }
 }
@@ -1090,31 +1091,32 @@ fn for_each_bucket_n_raw<const N: usize, F: FnMut(&[u64], u64)>(
 // Retained for the incomplete `--hash_count` assembly mode port. The lower-level
 // hash table is used today, but this orchestration type is not wired in yet.
 #[allow(dead_code)]
-pub struct KmerHashCounter {
+pub(crate) struct KmerHashCounter {
     hash_table: KmerHashCount,
     kmer_len: usize,
     min_count: usize,
     is_stranded: bool,
 }
 
+#[allow(dead_code)]
 impl KmerHashCounter {
     /// Access the underlying hash table
-    pub fn kmers(&self) -> &KmerHashCount {
+    pub(crate) fn kmers(&self) -> &KmerHashCount {
         &self.hash_table
     }
 
     /// Access the underlying hash table mutably
-    pub fn kmers_mut(&mut self) -> &mut KmerHashCount {
+    pub(crate) fn kmers_mut(&mut self) -> &mut KmerHashCount {
         &mut self.hash_table
     }
 
     /// K-mer length
-    pub fn kmer_len(&self) -> usize {
+    pub(crate) fn kmer_len(&self) -> usize {
         self.kmer_len
     }
 
     /// Whether stranded counting is enabled
-    pub fn is_stranded(&self) -> bool {
+    pub(crate) fn is_stranded(&self) -> bool {
         self.is_stranded
     }
 }

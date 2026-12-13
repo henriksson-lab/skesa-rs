@@ -14,6 +14,7 @@ use crate::contig::{ContigSequence, ContigSequenceList, Variation};
 use crate::counter::KmerCount;
 use crate::kmer::{Kmer, KmerN, KmerNHashMap};
 use crate::large_int::LargeInt;
+use crate::model::BIN2NT;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 static DEBUG_EXTENSION_TRACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -594,7 +595,7 @@ fn inflate_successors<const N: usize>(
 /// drop successors at or below `fraction × total` abundance.
 fn filter_by_abundance(successors: &mut Vec<SuccessorCandidate>, fraction: f64, low_count: usize) {
     if successors.len() > 1 {
-        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+        successors.sort_by_key(|s| (std::cmp::Reverse(s.abundance), BIN2NT[s.nt as usize]));
         let total_abundance: u32 = successors.iter().map(|s| s.abundance).sum();
         // C++ singleton trim (graphdigger.hpp:1940-1943): when low_count == 1
         // and the dominant successor has > 5 support, peel off trailing
@@ -605,7 +606,9 @@ fn filter_by_abundance(successors: &mut Vec<SuccessorCandidate>, fraction: f64, 
             }
         }
         let threshold = (fraction * total_abundance as f64) as u32;
-        successors.retain(|s| s.abundance > threshold);
+        while successors.len() > 1 && successors.last().unwrap().abundance <= threshold {
+            successors.pop();
+        }
     }
 }
 
@@ -615,7 +618,7 @@ fn filter_by_abundance_n<const N: usize>(
     low_count: usize,
 ) {
     if successors.len() > 1 {
-        successors.sort_by(|a, b| b.abundance.cmp(&a.abundance).then_with(|| a.nt.cmp(&b.nt)));
+        successors.sort_by_key(|s| (std::cmp::Reverse(s.abundance), BIN2NT[s.nt as usize]));
         let total_abundance: u32 = successors.iter().map(|s| s.abundance).sum();
         if low_count == 1 && successors[0].abundance > 5 {
             while successors.len() > 1 && successors.last().unwrap().abundance == 1 {
@@ -623,7 +626,9 @@ fn filter_by_abundance_n<const N: usize>(
             }
         }
         let threshold = (fraction * total_abundance as f64) as u32;
-        successors.retain(|s| s.abundance > threshold);
+        while successors.len() > 1 && successors.last().unwrap().abundance <= threshold {
+            successors.pop();
+        }
     }
 }
 
@@ -1026,6 +1031,48 @@ pub(crate) fn get_reversible_node_successors_f(
     }
 
     neighbors
+}
+
+/// The Spider uses GetReversibleNodeSuccessors, whose strand and extension
+/// filters use a different factor from the guided assembler's F variant.
+pub(crate) fn get_spider_successors(
+    kmers: &KmerCount,
+    node: &Kmer,
+    max_kmer: &Kmer,
+    fraction: f64,
+    stranded: bool,
+) -> Vec<SuccessorCandidate> {
+    let kmer_len = kmers.kmer_len();
+    crate::dispatch_kmer_precision!(kmer_len, |N| {
+        let node = KmerN::<N>::from_runtime(node);
+        let max_kmer = KmerN::<N>::from_runtime(max_kmer);
+        let neighbors = |node: &KmerN<N>| {
+            let mut candidates = find_all_successors_n(kmers, node, kmer_len, &max_kmer, 0);
+            filter_neighbors_with_factor_n(
+                &mut candidates,
+                kmers,
+                kmer_len,
+                &max_kmer,
+                fraction,
+                0.1,
+                0,
+                true,
+                stranded,
+            );
+            candidates
+        };
+        let forward = neighbors(&node);
+        let reverse = node.revcomp(kmer_len);
+        if forward.iter().all(|successor| {
+            neighbors(&successor.kmer.revcomp(kmer_len))
+                .iter()
+                .any(|candidate| candidate.kmer == reverse)
+        }) {
+            inflate_successors(forward, kmer_len)
+        } else {
+            Vec::new()
+        }
+    })
 }
 
 pub(crate) fn get_reversible_node_successors_f_n<const N: usize>(

@@ -57,6 +57,22 @@ impl ReadHolder {
 
     /// Insert a read from a string (stores in reverse for k-mer compatibility)
     pub fn push_back_str(&mut self, read: &str) {
+        self.push_back_str_with_encoding(read, nt_to_bin);
+    }
+
+    /// The upstream connector's coverage calculation packs an ambiguous
+    /// contig base as the past-the-end index of the nucleotide alphabet.
+    pub(crate) fn push_back_connector_contig(&mut self, contig: &str) {
+        self.push_back_str_with_encoding(contig, |base| match base {
+            'A' => 0,
+            'C' => 1,
+            'T' => 2,
+            'G' => 3,
+            _ => 4,
+        });
+    }
+
+    fn push_back_str_with_encoding(&mut self, read: &str, encode: impl Fn(char) -> u64) {
         self.reserve_for_read(read.len());
         let mut shift = (self.total_seq * 2) % 64;
         let mut read_len: u32 = 0;
@@ -65,7 +81,8 @@ impl ReadHolder {
             if shift == 0 {
                 self.storage.push(0);
             }
-            *self.storage.last_mut().unwrap() += nt_to_bin(c) << shift;
+            let word = self.storage.last_mut().unwrap();
+            *word = word.wrapping_add(encode(c) << shift);
             shift = (shift + 2) % 64;
             read_len += 1;
         }

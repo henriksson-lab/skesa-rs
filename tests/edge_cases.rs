@@ -179,35 +179,221 @@ fn kmercounter_mixed_short_and_long_reads_match_cpp() {
 }
 
 #[test]
-fn gfa_connector_is_rejected_until_parity_supported() {
-    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    let reads = data_dir.join("small_test.fasta");
-    let contigs = data_dir.join("expected_contigs_min1.fasta");
+fn gfa_connector_requires_inputs() {
+    let output = Command::new(cargo_bin())
+        .args(["gfa-connector", "--kmer", "21"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Provide some input reads"));
+}
 
-    let cases: Vec<(&str, Vec<String>, &str)> = vec![(
-        "gfa-connector",
-        vec![
-            "gfa-connector".to_string(),
-            "--reads".to_string(),
-            reads.to_str().unwrap().to_string(),
-            "--contigs".to_string(),
-            contigs.to_str().unwrap().to_string(),
-        ],
-        "gfa_connector is not yet parity-supported",
-    )];
+#[test]
+fn gfa_connector_matches_upstream_fixtures() {
+    use std::fmt::Write as _;
+    use std::{fs, path::PathBuf, time::SystemTime};
 
-    for (name, args, expected) in cases {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/gfa_connector");
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        Scratch(std::env::temp_dir().join(format!("skesa-gfa-{}-{nonce}", std::process::id())));
+    fs::create_dir(&dir.0).unwrap();
+    let reference = fs::read_to_string(data.join("reference.txt")).unwrap();
+    let reference = reference.trim();
+    let mut variant = reference.to_owned();
+    variant.replace_range(
+        186..187,
+        if &reference[186..187] == "A" {
+            "C"
+        } else {
+            "A"
+        },
+    );
+    let contigs = dir.0.join("contigs.fa");
+    let contig_fasta = format!(
+        ">left synthetic contig\n{}\n>right synthetic contig\n{}\n",
+        &reference[15..159],
+        &reference[212..399]
+    );
+    fs::write(&contigs, &contig_fasta).unwrap();
+    let reads_path = dir.0.join("reads.fq");
+    let gfa = dir.0.join("rust.gfa");
+    let csv = dir.0.join("rust.csv");
+    for case in ["bridge", "disconnected", "fork"] {
+        let genomes = if case == "fork" {
+            vec![reference, &variant]
+        } else {
+            vec![reference]
+        };
+        let mut reads = String::new();
+        for (genome_idx, sequence) in genomes.iter().enumerate() {
+            for start in 0..=sequence.len() - 90 {
+                if case == "disconnected" && start + 90 > 167 && start < 203 {
+                    continue;
+                }
+                writeln!(
+                    reads,
+                    "@synthetic{genome_idx}_{start}\n{}\n+\n{}",
+                    &sequence[start..start + 90],
+                    "I".repeat(90)
+                )
+                .unwrap();
+            }
+        }
+        fs::write(&reads_path, reads).unwrap();
         let output = Command::new(cargo_bin())
-            .args(args)
+            .args([
+                "gfa-connector",
+                "--cores",
+                "1",
+                "--vector_percent",
+                "1",
+                "--estimated_kmers",
+                "1",
+                "--kmer",
+                "21",
+                "--reads",
+            ])
+            .arg(&reads_path)
+            .arg("--contigs")
+            .arg(&contigs)
+            .arg("--gfa")
+            .arg(&gfa)
+            .arg("--csv")
+            .arg(&csv)
             .output()
-            .expect("failed to run");
-        assert!(!output.status.success(), "{name} unexpectedly succeeded");
+            .unwrap();
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains(expected),
-            "{name} stderr was: {}",
+            output.status.success(),
+            "{case}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert_eq!(
+            fs::read(&gfa).unwrap(),
+            fs::read(data.join(format!("{case}.gfa"))).unwrap(),
+            "{case}"
+        );
+        assert_eq!(
+            fs::read_to_string(&csv).unwrap(),
+            fs::read_to_string(data.join(format!("{case}.csv"))).unwrap(),
+            "{case}"
+        );
     }
+
+    // The final fixture produced the same GFA and CSV when run by the C++
+    // connector using a saved hash graph and both read filters disabled.
+    let dbg = dir.0.join("fork.dbg");
+    let output = Command::new(cargo_bin())
+        .args([
+            "kmercounter",
+            "--cores",
+            "1",
+            "--vector_percent",
+            "1",
+            "--estimated_kmers",
+            "1",
+            "--kmer",
+            "21",
+            "--reads",
+        ])
+        .arg(&reads_path)
+        .arg("--dbg_out")
+        .arg(&dbg)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = Command::new(cargo_bin())
+        .args([
+            "gfa_connector",
+            "--cores",
+            "1",
+            "--kmer",
+            "21",
+            "--no_filter_by_reads",
+            "--no_filter_by_pairs",
+            "--dbg",
+        ])
+        .arg(&dbg)
+        .arg("--contigs")
+        .arg(&contigs)
+        .arg("--csv")
+        .arg(&csv)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, fs::read(data.join("fork.gfa")).unwrap());
+    assert_eq!(
+        fs::read(&csv).unwrap(),
+        fs::read(data.join("fork.csv")).unwrap()
+    );
+
+    let mut ambiguous_fasta = contig_fasta.clone();
+    let position = ambiguous_fasta.find('\n').unwrap() + 1 + 55;
+    ambiguous_fasta.replace_range(position..position + 1, "N");
+    fs::write(&contigs, ambiguous_fasta).unwrap();
+    let output = Command::new(cargo_bin())
+        .args([
+            "gfa-connector",
+            "--cores",
+            "1",
+            "--kmer",
+            "21",
+            "--no-filter-by-reads",
+            "--no-filter-by-pairs",
+            "--dbg",
+        ])
+        .arg(&dbg)
+        .arg("--contigs")
+        .arg(&contigs)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, fs::read(data.join("ambiguous.gfa")).unwrap(),);
+
+    use skesa_rs::{
+        api::ReadSet,
+        gfa::connector::{connect_contigs_from_reads, ConnectorConfig},
+    };
+    let mut reads = ReadSet::new();
+    for read in reference.as_bytes().windows(90) {
+        reads.add_single(std::str::from_utf8(read).unwrap());
+    }
+    let config = ConnectorConfig {
+        kmer: Some(21),
+        cores: 1,
+        estimated_kmers: 1_000_000,
+        vector_percent: 1.0,
+        ..ConnectorConfig::default()
+    };
+    let (mut gfa, mut csv) = (Vec::new(), Vec::new());
+    connect_contigs_from_reads(
+        reads.into_pairs(),
+        contig_fasta.as_bytes(),
+        &config,
+        &mut gfa,
+        Some(&mut csv),
+    )
+    .unwrap();
+    assert_eq!(gfa, fs::read(data.join("bridge.gfa")).unwrap());
+    assert_eq!(csv, fs::read(data.join("bridge.csv")).unwrap());
 }
 
 #[test]
@@ -505,47 +691,28 @@ fn advanced_tools_without_options_print_rust_cli_help_smoke() {
 }
 
 #[test]
-fn gfa_connector_upstream_options_reach_unsupported_stub() {
-    let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    let reads = data_dir.join("small_test.fasta");
-    let contigs = data_dir.join("expected_contigs_min1.fasta");
-    let gfa = std::env::temp_dir().join("skesa_rs_gfa_connector_stub.gfa");
-    let csv = std::env::temp_dir().join("skesa_rs_gfa_connector_stub.csv");
-    let dbg = std::env::temp_dir().join("skesa_rs_gfa_connector_stub.dbg");
-
-    let cases: Vec<(Vec<String>, &str)> = vec![(
-        vec![
-            "gfa-connector".to_string(),
-            "--reads".to_string(),
-            reads.to_str().unwrap().to_string(),
-            "--contigs".to_string(),
-            contigs.to_str().unwrap().to_string(),
-            "--gfa".to_string(),
-            gfa.to_str().unwrap().to_string(),
-            "--csv".to_string(),
-            csv.to_str().unwrap().to_string(),
-            "--dbg".to_string(),
-            dbg.to_str().unwrap().to_string(),
-            "--connector_color".to_string(),
-            "Green".to_string(),
-            "--no_filter_by_pairs".to_string(),
-        ],
-        "gfa_connector is not yet parity-supported",
-    )];
-
-    for (args, expected) in cases {
-        let output = Command::new(cargo_bin())
-            .args(args)
-            .output()
-            .expect("failed to run");
-
-        assert_eq!(output.status.code(), Some(1));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(expected),
-            "stderr was: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+fn gfa_connector_reports_missing_hash_graph() {
+    let path = std::env::temp_dir().join(format!("skesa-rs-missing-graph-{}", std::process::id()));
+    let output = Command::new(cargo_bin())
+        .args([
+            "gfa_connector",
+            "--cores",
+            "1",
+            "--kmer",
+            "21",
+            "--no_filter_by_reads",
+            "--no_filter_by_pairs",
+            "--contigs",
+            "unused.fa",
+            "--dbg",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Can't open file"), "{stderr}");
+    assert!(stderr.contains(&*path.to_string_lossy()), "{stderr}");
 }
 
 #[test]

@@ -1,9 +1,6 @@
-//! Basic assembly-contig GFA 1.0 output.
-//!
-//! This module writes simple GFA segment/link records for assembled contigs. It
-//! is not a 1-to-1 port of upstream `GFAGraph::PrintGFA`, and it is not the
-//! connector-specific GFA/CSV output from `gfa_connector.cpp`; see DEV-008 in
-//! `TRANSLATION_AUDIT_PLAN.md`.
+//! GFA graphs, read-backed graph cleaning, and GFA 1.0 output.
+pub mod connector;
+
 use crate::contig::ContigSequence;
 use crate::counter::KmerCount;
 use crate::db_graph::DBGraph;
@@ -6495,7 +6492,6 @@ impl GfaGraph {
                     && self.segment_left_fork(current_segment_id) == Some(true)
                 {
                     let group = self.segment_group(current_segment_id).unwrap_or_default();
-                    let mut changed = false;
                     let mut is_cursor = self.live_left_connection_after(current_segment_id, None);
                     let mut seen_is = HashSet::new();
                     while let Some(is_id) = is_cursor {
@@ -6601,11 +6597,7 @@ impl GfaGraph {
                             self.merge_fork_metadata_id(is_id, js_id);
                             self.remove_segment_id(js_id);
                             keep_doing = true;
-                            changed = true;
                         }
-                    }
-                    if changed {
-                        continue;
                     }
 
                     let left_single = {
@@ -6722,7 +6714,6 @@ impl GfaGraph {
                     && self.segment_right_fork(current_segment_id) == Some(true)
                 {
                     let group = self.segment_group(current_segment_id).unwrap_or_default();
-                    let mut changed = false;
                     let mut is_cursor = self.live_right_connection_after(current_segment_id, None);
                     let mut seen_is = HashSet::new();
                     while let Some(is_id) = is_cursor {
@@ -6826,11 +6817,7 @@ impl GfaGraph {
                             self.merge_fork_metadata_id(is_id, js_id);
                             self.remove_segment_id(js_id);
                             keep_doing = true;
-                            changed = true;
                         }
-                    }
-                    if changed {
-                        continue;
                     }
 
                     let right_single = {
@@ -9924,6 +9911,7 @@ pub(crate) struct GraphCleaner<'a> {
     pub(crate) entropy_level: f64,
     pub(crate) no_reads: bool,
     pub(crate) no_pairs: bool,
+    pub(crate) spider_ends: Option<&'a BTreeSet<Kmer>>,
     graph: Option<&'a KmerCount>,
     graph_kmers: Option<GraphCleanerKmerMap<()>>,
     pub(crate) read_length: usize,
@@ -10002,6 +9990,7 @@ impl<'a> GraphCleaner<'a> {
             entropy_level,
             no_reads,
             no_pairs,
+            spider_ends: None,
             graph,
             graph_kmers: None,
             read_length: 0,
@@ -10798,7 +10787,13 @@ impl<'a> GraphCleaner<'a> {
                     *aligned += 1;
                 }
             }
-            counts.retain(|_, (aligned, _, _)| *aligned < aligned_count);
+            // The first mate retires a prefix of supported forks.
+            while counts
+                .first_key_value()
+                .is_some_and(|(_, (aligned, _, _))| *aligned >= aligned_count)
+            {
+                counts.pop_first();
+            }
             if counts.is_empty() {
                 return (GraphCleanerReadSupport::Supported, slen);
             }
@@ -10828,9 +10823,11 @@ impl<'a> GraphCleaner<'a> {
                     }
                 } else if mextend > *lim {
                     *aligned += 1;
+                    if *aligned >= aligned_count {
+                        counts.remove(&count_len);
+                    }
                 }
             }
-            counts.retain(|_, (aligned, _, _)| *aligned < aligned_count);
             if counts.is_empty() {
                 return (GraphCleanerReadSupport::Supported, slen);
             }
@@ -11026,7 +11023,7 @@ impl<'a> GraphCleaner<'a> {
                 clipped_reads,
                 &mut graph,
                 true,
-                self.insert_max.max(self.read_length).max(self.kmer_len),
+                self.insert_max,
                 min_len.min(i32::MAX as usize) as i32,
                 maxp,
                 not_aligned_len,
@@ -11046,12 +11043,16 @@ impl<'a> GraphCleaner<'a> {
             "graph_cleaner_before_remove_redundant_paths",
             &[("live_segments", graph.len())],
         );
-        graph.remove_redundant_paths(maxp);
-        crate::rss_probe::log_values(
-            "graph_cleaner_after_remove_redundant_paths",
-            &[("live_segments", graph.len())],
-        );
-        graph.merge_forks();
+        if let Some(ends) = self.spider_ends {
+            connector::merge_spider_forks(&mut graph, ends);
+        } else {
+            graph.remove_redundant_paths(maxp);
+            crate::rss_probe::log_values(
+                "graph_cleaner_after_remove_redundant_paths",
+                &[("live_segments", graph.len())],
+            );
+            graph.merge_forks();
+        }
         crate::rss_probe::log_values(
             "graph_cleaner_after_merge_forks",
             &[("live_segments", graph.len())],
@@ -12213,16 +12214,6 @@ fn graph_cleaner_pair_starting_kmers_id_n<const N: usize>(
     }
 
     let mut starting = Vec::new();
-    if let Some((seed, shift)) =
-        graph_cleaner_read_support_seed_id(graph, path, seq, to_right, kmer_len, extra_len)
-    {
-        starting.push((
-            shift,
-            GraphCleanerKmerKey::from_kmer_n(KmerN::<N>::from_ascii_bytes(seed.as_bytes())),
-            false,
-        ));
-    }
-
     if to_right {
         let Some(first_id) = path.segments.front().copied() else {
             return Vec::new();
@@ -12273,8 +12264,9 @@ fn graph_cleaner_pair_starting_kmers_id_n<const N: usize>(
             return Vec::new();
         }
         let ex_shift = extra_len.min(last.seq_len.saturating_sub(1));
-        let Some(rend_seq) = seq.get(seq.len().saturating_sub(kmer_len.saturating_sub(ex_shift))..)
-        else {
+        let rend_start = seq.len() - kmer_len + ex_shift;
+        // The extra graph path already includes the last base of this path.
+        let Some(rend_seq) = seq.get(rend_start..seq.len() - 1) else {
             return Vec::new();
         };
         let rend = reverse_complement_string(rend_seq);
@@ -12305,7 +12297,15 @@ fn graph_cleaner_pair_starting_kmers_id_n<const N: usize>(
         }
     }
 
-    starting.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+    starting.sort_by(|left, right| {
+        left.0.cmp(&right.0).then_with(|| {
+            left.1
+                .active_words()
+                .iter()
+                .rev()
+                .cmp(right.1.active_words().iter().rev())
+        })
+    });
     starting.dedup_by(|left, right| left.0 == right.0 && left.1 == right.1);
     starting
 }
@@ -12579,26 +12579,23 @@ mod tests {
         left.right_kmers[2].push(GfaKmerEvidence::from("ACG"));
         let mut middle = GfaSegment::new("TACGTACGTACGTACGTACGTACGTAC".chars().collect());
         let middle_last = middle.len() - 1;
+        middle.right_kmers[1].push(GfaKmerEvidence::from("GTA"));
         middle.forks[middle_last] = GFA_RIGHT_FORK;
         middle.right_kmers[middle_last].push(GfaKmerEvidence::from("TAC"));
         let mut right = GfaSegment::new("GTACGTACGTACGTACGTACGTAC".chars().collect());
         let right_last = right.len() - 1;
         right.right_kmers[right_last].push(GfaKmerEvidence::from("TAC"));
         let len = (left.len() + middle.len() + right.len()) as i32;
-        let right_end = right.len() as i32 - 1;
         let left = graph.push_segment_back_id(left);
         let middle = graph.push_segment_back_id(middle);
         let right = graph.push_segment_back_id(right);
         graph.link_segment_ids(left, middle);
         graph.link_segment_ids(middle, right);
-        let path = GfaIdPath {
-            segments: VecDeque::from([left, middle, right]),
-            left: 0,
-            right: right_end,
-            current_pos: 0,
-            current_seg: 0,
-            len,
-        };
+        // A rightward filtering expansion starts at the last base of the anchor.
+        let path = graph
+            .expand_ids(left, 2, 0, len - 3, usize::MAX, false)
+            .pop()
+            .unwrap();
         (graph, path)
     }
 
@@ -13030,7 +13027,7 @@ mod tests {
     fn test_graph_cleaner_length_supported_by_pairs_uses_mate_to_cross_later_fork() {
         let (mut graph, path) = graph_cleaner_long_pair_graph_id();
         let path_seq = graph.id_path_sequence(&path).expect("path sequence");
-        let mate_start = 28;
+        let mate_start = 26;
         let mate = reverse_complement_string(&path_seq[mate_start..]);
         let mut paired = ReadHolder::new(true);
         paired.push_back_str(&path_seq[..24]);
@@ -13048,7 +13045,7 @@ mod tests {
 
         assert_eq!(
             cleaner.length_supported_by_reads_id(&reads, &graph, &path, true, 0, 1, 1),
-            (GraphCleanerReadSupport::LowCoverage, 30)
+            (GraphCleanerReadSupport::LowCoverage, 28)
         );
         assert_eq!(
             cleaner.length_supported_by_pairs_id(&reads, &graph, &path, true, 0, 1, 1),
@@ -13060,7 +13057,12 @@ mod tests {
     fn test_graph_cleaner_pair_starting_kmers_marks_shifted_seeds_terminal_only() {
         let (mut graph, path) = graph_cleaner_support_graph_id();
         let prefix = graph.push_segment_back_id(GfaSegment::new("GA".chars().collect()));
-        graph.link_segment_ids(prefix, path.segments[0]);
+        let anchor = path.segments[0];
+        graph.link_segment_ids(prefix, anchor);
+        let path = graph
+            .expand_ids(anchor, 2, 0, 6, usize::MAX, false)
+            .pop()
+            .unwrap();
         let path_seq = graph.id_path_sequence(&path).expect("path sequence");
 
         let starting =
@@ -13072,15 +13074,46 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
 
-        assert!(starting
-            .iter()
-            .any(|(shift, seed, terminal_only)| *shift == 1 && seed == "CACGT" && !terminal_only));
-        assert!(starting
-            .iter()
-            .any(|(shift, seed, terminal_only)| *shift == 1 && seed == "CGCGT" && !terminal_only));
-        assert!(starting
-            .iter()
-            .any(|(shift, _seed, terminal_only)| *shift > 1 && *terminal_only));
+        assert_eq!(
+            starting,
+            [
+                (1, "CGTAC".to_string(), false),
+                (2, "ACGTA".to_string(), true),
+                (3, "AACGT".to_string(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_graph_cleaner_left_pair_seeds_include_the_path_end_once() {
+        let mut graph = GfaGraph::new_with_target("target1".to_string(), 5);
+        let left = graph.push_segment_back_id(GfaSegment::new("ACGTTGC".chars().collect()));
+        let right = graph.push_segment_back_id(GfaSegment::new("AACGT".chars().collect()));
+        graph.link_segment_ids(left, right);
+        let path = graph
+            .expand_ids(right, 0, 7, 0, usize::MAX, false)
+            .pop()
+            .unwrap();
+        let seq = graph.id_path_sequence(&path).expect("path sequence");
+        let observed: Vec<_> =
+            graph_cleaner_pair_starting_kmers_id_n::<1>(&graph, &path, &seq, false, 5, 1)
+                .into_iter()
+                .map(|(shift, key, terminal)| {
+                    (
+                        shift,
+                        KmerN::<1>::from_words(key.active_words()).to_kmer_string(5),
+                        terminal,
+                    )
+                })
+                .collect();
+        assert_eq!(
+            observed,
+            [
+                (1, "TTGCA".to_string(), false),
+                (2, "GTTGC".to_string(), true),
+                (3, "CGTTG".to_string(), true),
+            ]
+        );
     }
 
     #[test]
@@ -13103,7 +13136,8 @@ mod tests {
             .push(GfaKmerEvidence::from("CCC"));
         graph.segment_slots[right_id.index].refresh_payload_cache();
         let mut paired = ReadHolder::new(true);
-        paired.push_back_str("ACGCCCCCCCCCCCCCCCCCCCCCCCC");
+        let path_seq = graph.id_path_sequence(&path).expect("path sequence");
+        paired.push_back_str(&format!("{}{}", &path_seq[..28], "C".repeat(22)));
         paired.push_back_str("CCCCCCCCCCCCCCCCCCCCCC");
         let mut reads = vec![[paired, ReadHolder::new(false)]];
         let cleaner = GraphCleaner::new(
@@ -13118,7 +13152,7 @@ mod tests {
 
         assert_eq!(
             cleaner.length_supported_by_pairs_id(&reads, &graph, &path, true, 1, 1, 1),
-            (GraphCleanerReadSupport::NotSupported, 3)
+            (GraphCleanerReadSupport::NotSupported, 28)
         );
     }
 

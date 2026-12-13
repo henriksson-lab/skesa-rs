@@ -4,6 +4,7 @@ Pure Rust port of NCBI's [SKESA](https://github.com/ncbi/SKESA) (Strategic K-mer
 
 Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi/SKESA/commit/27caba2ed075c7f44dd5bd4a24332c23b5b2bdaa), 2024-10-11)
 
+* 2026-12-13: 0.4.0 adds the `gfa-connector` CLI and library API. Fixed automatic maximum k-mer selection and paired-read graph filtering. The Shovill fixture now produces a byte-identical draft FASTA and GFA to upstream SKESA.
 * 2027-08-16: New Rust API, exposing less of the internals (let me know if you need more access). Rust crate version bumped
 * 2027-08-16: Performance and parity now back
 * 2026-08-14: SAUTE parity but more testing needed. Changing data structures to be closer to original, improving performance
@@ -41,7 +42,6 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 
 ## Missing Features
 
-- `gfa-connector` full parity
 - SRA input is not supported in the Rust port; `--sra_run` / `--sra-run` are rejected with a clear error.
 
 
@@ -78,6 +78,23 @@ skesa-rs skesa --reads input.fasta --cores 4 --kmer 21 --min-contig 200 --contig
 # GFA output
 skesa-rs skesa --reads input.fasta --contigs-out contigs.fasta --gfa-out graph.gfa
 ```
+
+### Contig connection
+
+```bash
+skesa-rs gfa-connector --contigs contigs.fasta --reads reads.fastq \
+    --gfa connected.gfa --csv colors.csv
+```
+
+Omit `--gfa` to write the graph to standard output. Use `--dbg` to load a
+saved SKESA hash graph. With `--kmer`, `--no-filter-by-reads`, and
+`--no-filter-by-pairs`, the saved graph can be used without read files.
+Library callers can pass packed reads from `api::ReadSet` and an in-memory
+contig FASTA to `gfa::connector::connect_contigs_from_reads`.
+
+On the Shovill 1.4.3 fixture, the connector produced the same 34 segments and
+40 links as upstream C++ with the default read and paired-read filters enabled.
+The GFA was byte-identical.
 
 ### Library usage
 
@@ -344,7 +361,8 @@ probes, not performance benchmarks.
 | `clean_reads` | Read-to-contig mapping and filtering |
 | `paired_reads` | Paired-end connection + insert size estimation |
 | `guided_path`, `guided_graph` | Target-guided SAUTE assembly translation internals; `unstable-internals` only |
-| `spider_graph` | Simplified experimental connector-path helper; full `gfa-connector` parity is not yet implemented |
+| `gfa::connector` | Connects contigs using reads or a saved hash graph and writes GFA and CSV |
+| `spider_graph` | Simplified experimental connector-path helper |
 | `glb_align` | Needleman-Wunsch, Smith-Waterman, BLOSUM62 |
 | `genetic_code` | 25 NCBI genetic code tables |
 | `gfa` | GFA 1.0 format output |

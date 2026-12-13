@@ -1285,6 +1285,11 @@ rust = "run_assembly"
 other = "CDBGAssembler"
 
 [[entries]]
+rust = "estimate_max_kmer"
+other = "CDBGAssembler<CDBGraph>::EstimateMaxKmer"
+other_path = "assembler.hpp"
+
+[[entries]]
 rust = "default"
 rust_class = "AssemblerParams"
 other = "CDBGAssembler"
@@ -2475,8 +2480,7 @@ other = "RemoveHair"
 other_path = "gfa.hpp"
 other_line = 2387
 
-# `Spider::RemoveHair` at gfa.hpp:3309 is connector/spider scope and remains
-# unmapped while gfa_connector parity is out of scope.
+# `Spider::RemoveHair` at gfa.hpp:3309 is a no-op.
 
 [[entries]]
 rust = "extend_to_first_fork"
@@ -3063,9 +3067,58 @@ rust = "run_gfa_connector"
 other = "main"
 other_path = "gfa_connector.cpp"
 
-# gfa_connector.cpp::ConnectContigsJob is not faithfully translated yet. The
-# Rust `spider_graph::find_contig_connections` helper is a simplified
-# non-CLI-connected approximation, not a 1-to-1 mapping; see DEV-008.
+[[entries]]
+rust = "connect_contigs"
+other = "main"
+other_path = "gfa_connector.cpp"
+
+[[entries]]
+rust = "connect_with_graph"
+other = "ConnectContigsJob"
+other_path = "gfa_connector.cpp"
+other_line = 41
+
+[[entries]]
+rust = "connect_one_end"
+other = "ConnectOneEnd"
+other_path = "gfa.hpp"
+other_line = 3118
+
+[[entries]]
+rust = "one_right_step"
+other = "OneRightStep"
+other_path = "gfa.hpp"
+other_line = 3469
+
+[[entries]]
+rust = "remove_loose_ends"
+other = "RemoveLooseEnds"
+other_path = "gfa.hpp"
+other_line = 3251
+
+[[entries]]
+rust = "detect_cycles"
+other = "DetectCycles"
+other_path = "gfa.hpp"
+other_line = 3028
+
+[[entries]]
+rust = "update_end_kmers"
+other = "UpdateEndKmers"
+other_path = "gfa.hpp"
+other_line = 3051
+
+[[entries]]
+rust = "merge_spider_forks"
+other = "MergeForks"
+other_path = "gfa.hpp"
+other_line = 3278
+
+[[entries]]
+rust = "absorb"
+other = "Absorb"
+other_path = "gfa.hpp"
+other_line = 3313
 
 # skesa.cpp::PrintRslt is split across dedicated Rust writers dispatched from
 # `run_skesa`: graph-backed contig FASTA uses write_contigs_with_abundance,

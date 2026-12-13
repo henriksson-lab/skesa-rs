@@ -324,7 +324,7 @@ pub fn run_assembly_with_output(
             - (params.max_kmer_count as f64 / average_count)
                 * (read_len as f64 - params.min_kmer as f64 + 1.0))
             .floor() as usize;
-        est.min(kmer::MAX_KMER)
+        estimate_max_kmer(reads, est.min(kmer::MAX_KMER), read_len, &params, output)
     } else {
         params.min_kmer
     };
@@ -3150,6 +3150,38 @@ fn stabilize_contig_directions_n<const N: usize>(
             contig.reverse_complement();
         }
     });
+}
+
+/// Coverage check for the automatic upper k-mer bound in CDBGAssembler::EstimateMaxKmer.
+fn estimate_max_kmer(
+    reads: &[ReadPair],
+    mut candidate: usize,
+    read_len: usize,
+    params: &AssemblerParams,
+    output: &dyn RunOutput,
+) -> usize {
+    let step = (read_len / 25).max(1);
+    while candidate > params.min_kmer {
+        candidate -= 1 - candidate % 2;
+        let kmers = sorted_counter::count_kmers_sorted_with_options(
+            reads,
+            candidate,
+            params.min_count,
+            params.memory_gb,
+            sorted_counter::SortedCounterOptions {
+                single_pass: params.single_pass_counter,
+            },
+            output,
+        );
+        if kmers.size() >= 100
+            && histogram::get_average_count(&sorted_counter::get_bins(&kmers))
+                >= params.max_kmer_count as f64
+        {
+            break;
+        }
+        candidate = candidate.saturating_sub(step);
+    }
+    candidate.max(params.min_kmer)
 }
 
 fn build_graph_with_output(

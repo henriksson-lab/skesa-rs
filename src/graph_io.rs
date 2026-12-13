@@ -31,48 +31,69 @@ pub struct HashGraphEntry {
 }
 
 pub fn read_hash_graph_entries<R: Read>(reader: &mut R) -> io::Result<Vec<HashGraphEntry>> {
+    let (kmers, _, _) = read_hash_graph_count(reader)?;
+    let mut entries = (0..kmers.size())
+        .map(|index| {
+            let (kmer, count) = kmers.get_kmer_count(index);
+            HashGraphEntry {
+                kmer: kmer.to_kmer_string(kmers.kmer_len()),
+                count,
+            }
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.kmer.cmp(&right.kmer));
+    Ok(entries)
+}
+
+pub(crate) fn read_hash_graph_count<R: Read>(
+    reader: &mut R,
+) -> io::Result<(KmerCount, crate::histogram::Bins, bool)> {
     read_magic(reader, b"Hash Graph\n")?;
     let _table_size = read_usize(reader)?;
     let kmer_len = read_i32(reader)?;
-    if kmer_len < 0 {
-        return Err(invalid_data("negative k-mer length"));
+    if kmer_len <= 0 || kmer_len as usize > crate::kmer::MAX_KMER {
+        return Err(invalid_data("unsupported hash graph k-mer length"));
     }
     let kmer_len = kmer_len as usize;
     let precision = kmer_len.div_ceil(32);
     let element_size = precision * 8 + 8;
     let block_size = read_usize(reader)?;
     let chunks = read_usize(reader)?;
-    if chunks != 1 {
-        return Err(invalid_data("unsupported multi-chunk hash graph"));
-    }
-    let bucket_count = read_usize(reader)?;
+    let mut buckets_remaining = read_usize(reader)?;
     let chunk_size = read_usize(reader)?;
-    let chunk_entries = read_usize(reader)?;
-    if chunk_size != bucket_count || chunk_entries != bucket_count {
+    if chunks == 0 || chunk_size != buckets_remaining.div_ceil(chunks) {
         return Err(invalid_data("inconsistent hash graph chunk metadata"));
     }
-    if block_size < 8 || block_size < 8 * element_size + 16 {
+    if block_size < 8 * element_size + 16 {
         return Err(invalid_data("hash graph block is too small"));
     }
 
-    let mut entries = Vec::new();
-    for _ in 0..bucket_count {
-        let mut block = vec![0u8; block_size];
-        reader.read_exact(&mut block)?;
-        let status = u64::from_ne_bytes(block[block_size - 8..block_size].try_into().unwrap());
-        for shift in 0..8 {
-            if status & (1u64 << (2 * shift)) != 0 {
-                let entry_start = shift * element_size;
-                entries.push(hash_graph_entry_from_bytes(
-                    &block[entry_start..entry_start + element_size],
-                    precision,
-                    kmer_len,
-                )?);
+    let mut kmers = KmerCount::new(kmer_len);
+    let mut block = vec![0u8; block_size];
+    for _ in 0..chunks {
+        let chunk_entries = read_usize(reader)?;
+        if chunk_entries != chunk_size.min(buckets_remaining) {
+            return Err(invalid_data("inconsistent hash graph chunk length"));
+        }
+        buckets_remaining -= chunk_entries;
+        for _ in 0..chunk_entries {
+            reader.read_exact(&mut block)?;
+            let status = u64::from_ne_bytes(block[block_size - 8..block_size].try_into().unwrap());
+            for shift in 0..8 {
+                if status & (1u64 << (2 * shift)) != 0 {
+                    let start = shift * element_size;
+                    push_hash_graph_entry(
+                        &mut kmers,
+                        &block[start..start + element_size],
+                        precision,
+                    );
+                }
             }
         }
     }
 
     let list_count = read_usize(reader)?;
+    let mut bytes = vec![0u8; element_size];
     for _ in 0..list_count {
         let _bucket_index = read_usize(reader)?;
         let spill_element_size = read_usize(reader)?;
@@ -81,37 +102,26 @@ pub fn read_hash_graph_entries<R: Read>(reader: &mut R) -> io::Result<Vec<HashGr
         }
         let elements = read_usize(reader)?;
         for _ in 0..elements {
-            let mut bytes = vec![0u8; element_size];
             reader.read_exact(&mut bytes)?;
-            entries.push(hash_graph_entry_from_bytes(&bytes, precision, kmer_len)?);
+            push_hash_graph_entry(&mut kmers, &bytes, precision);
         }
     }
 
-    let _bins = read_bins(reader)?;
-    let _is_stranded = read_bool(reader)?;
-    entries.sort_by(|left, right| left.kmer.cmp(&right.kmer));
-    Ok(entries)
+    let bins = read_bins(reader)?;
+    let is_stranded = read_bool(reader)?;
+    kmers.sort();
+    Ok((kmers, bins, is_stranded))
 }
 
-fn hash_graph_entry_from_bytes(
-    bytes: &[u8],
-    precision: usize,
-    kmer_len: usize,
-) -> io::Result<HashGraphEntry> {
-    if bytes.len() != precision * 8 + 8 {
-        return Err(invalid_data("invalid hash graph entry size"));
+fn push_hash_graph_entry(kmers: &mut KmerCount, bytes: &[u8], precision: usize) {
+    let mut words = [0; crate::kmer::MAX_PREC];
+    for (word, chunk) in words.iter_mut().zip(bytes[..precision * 8].chunks_exact(8)) {
+        *word = u64::from_ne_bytes(chunk.try_into().unwrap());
     }
-    let mut words = Vec::with_capacity(precision);
-    for chunk in bytes[..precision * 8].chunks_exact(8) {
-        words.push(u64::from_ne_bytes(chunk.try_into().unwrap()));
-    }
-    let count = u64::from_ne_bytes(bytes[precision * 8..precision * 8 + 8].try_into().unwrap());
-    let mut kmer = Kmer::zero(kmer_len);
-    kmer.copy_words_from(&words);
-    Ok(HashGraphEntry {
-        kmer: kmer.to_kmer_string(kmer_len),
-        count,
-    })
+    let count = u64::from_ne_bytes(bytes[precision * 8..].try_into().unwrap());
+    let mut kmer = Kmer::zero(kmers.kmer_len());
+    kmer.copy_words_from(&words[..precision]);
+    kmers.push_back(&kmer, count);
 }
 
 pub fn write_sorted_graph<W: Write>(

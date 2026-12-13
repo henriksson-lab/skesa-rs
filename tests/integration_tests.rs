@@ -5986,6 +5986,62 @@ fn cpp_saute_protect_reference_ends_fixture_documents_output() {
 }
 
 #[test]
+fn rust_gfa_connector_matches_existing_cpp_fixtures() {
+    let data = test_data_dir();
+    let no_filters = ["--no_filter_by_reads", "--no_filter_by_pairs"];
+    let csv = unique_temp_path("rust_gfa_connector_goldens", "csv");
+
+    for (case, filters) in [
+        ("direct", no_filters.as_slice()),
+        ("break", &[]),
+        ("ambiguous", no_filters.as_slice()),
+        ("pair", &["--no_filter_by_reads", "--use_paired_ends"]),
+        ("rc", no_filters.as_slice()),
+    ] {
+        let output = Command::new(cargo_bin())
+            .args([
+                "gfa-connector",
+                "--kmer",
+                "21",
+                "--vector_percent",
+                "1",
+                "--estimated_kmers",
+                "1",
+                "--cores",
+                "1",
+                "--ext_len",
+                "100",
+            ])
+            .args(filters)
+            .arg("--reads")
+            .arg(data.join(format!("gfa_connector_{case}_reads.fasta")))
+            .arg("--contigs")
+            .arg(data.join(format!("gfa_connector_{case}_contigs.fasta")))
+            .arg("--csv")
+            .arg(&csv)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{case}: {stderr}");
+        if case == "pair" {
+            assert!(stderr.contains("Connected: 8 ambiguously connected: 0 from 8 mate pairs"));
+        }
+        assert_eq!(
+            output.stdout,
+            std::fs::read(data.join(format!("expected_gfa_connector_{case}.gfa"))).unwrap(),
+            "{case}"
+        );
+        assert_eq!(
+            std::fs::read(&csv).unwrap(),
+            std::fs::read(data.join(format!("expected_gfa_connector_{case}.csv"))).unwrap(),
+            "{case}"
+        );
+    }
+
+    std::fs::remove_file(csv).unwrap();
+}
+
+#[test]
 #[ignore = "requires built C++ SKESA/gfa_connector executable"]
 fn cpp_gfa_connector_direct_link_fixture_documents_gfa_and_csv() {
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));

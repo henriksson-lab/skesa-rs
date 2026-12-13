@@ -78,7 +78,7 @@ enum Commands {
     /// Protein-guided target-enriched assembler (unsupported; use C++ backend)
     #[command(alias = "saute_prot")]
     SauteProt(SauteProtArgs),
-    /// Connect contigs using reads and output GFA graph (unsupported; use C++ backend)
+    /// Connect contigs using reads and output a GFA graph
     #[command(alias = "gfa_connector")]
     GfaConnector(GfaConnectorArgs),
     /// Compute assembly statistics from a FASTA file
@@ -706,8 +706,113 @@ fn run_gfa_connector(args: &GfaConnectorArgs, no_subcommand_options: bool) -> i3
         println!();
         return 0;
     }
-    eprintln!("gfa_connector is not yet parity-supported in skesa-rs; use the bundled C++ gfa_connector for now");
-    1
+    match connect_contigs_from_cli(args) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
+fn connect_contigs_from_cli(args: &GfaConnectorArgs) -> Result<(), String> {
+    use crate::gfa::connector::{connect_contigs, ConnectorConfig};
+    use std::path::Path;
+
+    if !args.sra_run.is_empty() {
+        return Err("SRA input is not supported in this Rust port".into());
+    }
+    if args.cores < 0 {
+        return Err("Value of --cores must be >= 0".into());
+    }
+    if !(0.0..1.0).contains(&args.fraction) {
+        return Err("Value of --fraction must be >= 0 and < 1".into());
+    }
+    if !(args.vector_percent > 0.0 && args.vector_percent <= 1.0) {
+        return Err("Value of --vector_percent must be > 0 and <= 1".into());
+    }
+    for (name, value) in [
+        ("min_count", args.min_count),
+        ("estimated_kmers", args.estimated_kmers),
+    ] {
+        if value <= 0 {
+            return Err(format!("Value of --{name} must be > 0"));
+        }
+    }
+    if args
+        .kmer
+        .is_some_and(|k| k <= 0 || k % 2 == 0 || k as usize > crate::kmer::MAX_KMER)
+    {
+        return Err(format!(
+            "Kmer must be a positive odd number no greater than {}",
+            crate::kmer::MAX_KMER
+        ));
+    }
+    let needs_reads = args.kmer.is_none()
+        || args.dbg.is_none()
+        || !args.no_filter_by_reads
+        || !args.no_filter_by_pairs;
+    if needs_reads && args.reads.is_empty() {
+        return Err("Provide some input reads".into());
+    }
+    let contigs = args
+        .contigs
+        .as_deref()
+        .map(Path::new)
+        .ok_or("Provide contigs")?;
+    for (name, value) in [
+        ("ext_len", args.ext_len),
+        ("not_aligned_len", args.not_aligned_len),
+        ("not_aligned_count", args.not_aligned_count),
+        ("aligned_count", args.aligned_count),
+        ("max_path", args.max_path),
+    ] {
+        if value < 0 {
+            return Err(format!("Value of --{name} must be >= 0"));
+        }
+    }
+    let config = ConnectorConfig {
+        kmer: args.kmer.map(|k| k as usize),
+        cores: resolve_cores(args.cores),
+        estimated_kmers: (args.estimated_kmers as usize)
+            .checked_mul(1_000_000)
+            .ok_or("Estimated k-mer count is too large")?,
+        skip_bloom: args.skip_bloom_filter,
+        paired: args.use_paired_ends,
+        vector_percent: args.vector_percent,
+        min_count: args.min_count as usize,
+        fraction: args.fraction,
+        entropy: args.entropy,
+        ext_len: args.ext_len as usize,
+        not_aligned_len: args.not_aligned_len as usize,
+        not_aligned_count: args.not_aligned_count as usize,
+        aligned_count: args.aligned_count as usize,
+        max_path: args.max_path as usize,
+        no_reads: args.no_filter_by_reads,
+        no_pairs: args.no_filter_by_pairs,
+        contig_color: args.contig_color.clone(),
+        connector_color: args.connector_color.clone(),
+    };
+    let open = |path: &str| {
+        File::create(path)
+            .map(BufWriter::new)
+            .map_err(|error| format!("Can't open file {path}: {error}"))
+    };
+    let mut gfa = args.gfa.as_deref().map(open).transpose()?;
+    let mut csv = args.csv.as_deref().map(open).transpose()?;
+    let mut stdout = std::io::stdout().lock();
+    let gfa_writer = gfa
+        .as_mut()
+        .map_or(&mut stdout as &mut dyn Write, |writer| writer);
+    let csv_writer = csv.as_mut().map(|writer| writer as &mut dyn Write);
+    connect_contigs(
+        &args.reads,
+        contigs,
+        args.dbg.as_deref().map(Path::new),
+        &config,
+        gfa_writer,
+        csv_writer,
+    )
 }
 
 fn write_accepted_genetic_codes<W: Write>(mut out: W) {

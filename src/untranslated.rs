@@ -439,15 +439,6 @@ pub mod gfa_hpp {
     // remain open.
 }
 
-/// Stubs ported from `SKESA/gfa_connector.cpp`.
-pub mod gfa_connector_cpp {
-    // ConnectContigsJob (gfa_connector.cpp:41) is the per-thread connector
-    // worker for the gfa_connector binary. DEV-008 tracks gfa_connector as
-    // unsupported until full spider/graph-cleaner parity is proven; Rust
-    // `spider_graph::find_contig_connections` is a simplified library helper
-    // that is not wired to the CLI and is not a 1-to-1 port of this job.
-}
-
 /// Stubs ported from `SKESA/glb_align.cpp`.
 pub mod glb_align_cpp {
     // CCigar::BtopString, ToAlign, PrintAlign from glb_align.cpp:129/168/262

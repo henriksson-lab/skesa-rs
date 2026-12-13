@@ -1,13 +1,8 @@
 //! Simplified spider-graph helper for library experiments.
 //!
-//! This is not wired to the `gfa-connector` CLI and is not a 1-to-1 port of
-//! `gfa_connector.cpp::ConnectContigsJob`; see DEV-008 in
-//! `TRANSLATION_AUDIT_PLAN.md`.
-//!
-//! The helper explores possible graph paths between contig endpoints for
-//! callers that already have contigs and k-mer counts, but it does not
-//! implement the upstream connector's read/DBG loading, graph cleaning,
-//! connector-specific GFA output, or CSV output contract.
+//! This helper explores possible graph paths between contig endpoints for
+//! callers that already have contigs and k-mer counts. The upstream
+//! `gfa-connector` workflow lives in [`crate::gfa::connector`].
 
 use crate::counter::KmerCount;
 use crate::kmer::Kmer;

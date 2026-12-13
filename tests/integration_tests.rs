@@ -8,11 +8,7 @@ use skesa_rs::nuc_prot_align::lcl_align_na_to_aa;
 use skesa_rs::read_holder::ReadHolder;
 
 fn cargo_bin() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // remove test binary name
-    path.pop(); // remove "deps"
-    path.push(format!("skesa-rs{}", std::env::consts::EXE_SUFFIX));
-    path
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_skesa-rs"))
 }
 
 fn test_data_dir() -> std::path::PathBuf {

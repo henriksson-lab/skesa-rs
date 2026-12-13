@@ -4,11 +4,7 @@
 use std::process::Command;
 
 fn cargo_bin() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop();
-    path.pop();
-    path.push(format!("skesa-rs{}", std::env::consts::EXE_SUFFIX));
-    path
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_skesa-rs"))
 }
 
 #[test]

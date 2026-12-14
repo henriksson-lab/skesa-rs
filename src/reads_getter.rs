@@ -763,6 +763,55 @@ impl AdapterClips {
     }
 }
 
+/// Pack already-decoded reads with the same cleanup and grouping as the file reader.
+pub struct ReadsBuilder {
+    reads: ReadPair,
+}
+
+impl Default for ReadsBuilder {
+    fn default() -> Self {
+        Self {
+            reads: [ReadHolder::new(true), ReadHolder::new(false)],
+        }
+    }
+}
+
+impl ReadsBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keep a pair together when both reads contain usable sequence.
+    pub fn push_pair(&mut self, first: &[u8], second: &[u8]) -> Result<(), String> {
+        let first = validated_read(first)?;
+        let second = validated_read(second)?;
+        let [paired, unpaired] = &mut self.reads;
+        add_read_pair(first, second, paired, unpaired);
+        Ok(())
+    }
+
+    /// Add a single read, such as a stitched fragment.
+    pub fn push_single(&mut self, sequence: &[u8]) -> Result<(), String> {
+        add_single_read(validated_read(sequence)?, &mut self.reads[1]);
+        Ok(())
+    }
+
+    /// Finish packing and split the reads into the assembler's work chunks.
+    pub fn finish(self, ncores: usize) -> Result<Vec<ReadPair>, String> {
+        let reads = split_for_threads(self.reads, ncores);
+        if reads.is_empty() {
+            return Err("No valid reads available for assembly".into());
+        }
+        Ok(reads)
+    }
+}
+
+fn validated_read(sequence: &[u8]) -> Result<&str, String> {
+    let sequence = std::str::from_utf8(sequence).map_err(|error| error.to_string())?;
+    validate_read_symbols(sequence)?;
+    Ok(sequence)
+}
+
 /// Main reads getter - loads reads from files
 pub struct ReadsGetter {
     reads: Vec<ReadPair>,
@@ -986,6 +1035,45 @@ mod tests {
         assert_eq!(paired.read_num(), 2);
         assert_eq!(unpaired.read_num(), 1);
         assert_eq!(unpaired.string_iter().get(), "TGC");
+    }
+
+    #[test]
+    fn typed_reads_match_file_reader_cleanup_and_chunks() {
+        let left = temp_fasta("builder_left", ">p1/1\nacNgt\n>p2/1\nNNNN\n>p3/1\nTGGAC\n");
+        let right = temp_fasta("builder_right", ">p1/2\ngTcA\n>p2/2\nTgCA\n>p3/2\nATC\n");
+        let single = temp_fasta("builder_single", ">s1\nTNgACGT\n");
+        let file =
+            ReadsGetter::new_with_ncores(&[format!("{left},{right}"), single.clone()], false, 2)
+                .unwrap();
+
+        let mut builder = ReadsBuilder::new();
+        assert!(builder.push_pair(b"ACGT", b"AC!T").is_err());
+        builder.push_pair(b"acNgt", b"gTcA").unwrap();
+        builder.push_pair(b"NNNN", b"TgCA").unwrap();
+        builder.push_pair(b"TGGAC", b"ATC").unwrap();
+        builder.push_single(b"TNgACGT").unwrap();
+        let memory = builder.finish(2).unwrap();
+
+        let decode = |chunks: &[ReadPair]| {
+            chunks
+                .iter()
+                .map(|pair| {
+                    pair.each_ref().map(|holder| {
+                        let mut iter = holder.string_iter();
+                        let mut reads = Vec::new();
+                        while !iter.at_end() {
+                            reads.push(iter.get());
+                            iter.advance();
+                        }
+                        reads
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(decode(&memory), decode(file.reads()));
+        for path in [left, right, single] {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use crate::counter::KmerCount;
 use crate::db_graph::{DBGraph, SortedDbGraph, SortedNode};
 use crate::histogram::Bins;
-use crate::kmer::{Kmer, KmerN, KmerNHashMap};
+use crate::kmer::{Kmer, KmerN};
 use crate::model::reverse_complement;
 use crate::output::{RunOutput, StdioOutput};
 use crate::read_holder::ReadHolder;
@@ -56,6 +56,7 @@ impl MinstdRand0 {
 #[derive(Clone, Copy)]
 struct PairSuccessor<K = Kmer> {
     kmer: K,
+    node: SortedNode,
     nt: char,
     abundance: u32,
     plus_fraction: f64,
@@ -182,7 +183,8 @@ impl PairHasher {
     }
 }
 
-type FlatPairNodeMap<V> = HashMap<u64, V, BuildHasherDefault<PairHasher>>;
+type PairNodeMap<K, V> = HashMap<K, V, BuildHasherDefault<PairHasher>>;
+type FlatPairNodeMap<V> = PairNodeMap<u64, V>;
 
 fn pair_graph<'a>(kmers: &'a KmerCount, is_stranded: bool) -> SortedDbGraph<'a> {
     static EMPTY_BINS: Bins = Vec::new();
@@ -303,6 +305,18 @@ fn fill_graph_successors(
     );
 }
 
+fn graph_node_n<const N: usize>(kmer: KmerN<N>, kmers: &KmerCount, kmer_len: usize) -> SortedNode {
+    let reverse = kmer.revcomp(kmer_len);
+    let is_minus = reverse < kmer;
+    let canonical = if is_minus { reverse } else { kmer };
+    let index = kmers.find_n(&canonical);
+    if index < kmers.size() {
+        SortedNode::from_index(index, is_minus)
+    } else {
+        SortedNode::invalid()
+    }
+}
+
 fn fill_graph_successors_n<const N: usize>(
     node: KmerN<N>,
     kmers: &KmerCount,
@@ -310,17 +324,33 @@ fn fill_graph_successors_n<const N: usize>(
     is_stranded: bool,
     out: &mut Vec<PairSuccessor<KmerN<N>>>,
 ) {
+    fill_graph_successors_from_node_n(
+        graph_node_n(node, kmers, kmer_len),
+        kmers,
+        kmer_len,
+        &KmerN::base_mask(kmer_len),
+        is_stranded,
+        out,
+    );
+}
+
+// CDBHashGraph::GetNodeSuccessors reads branch bits from the node handle.
+// A frontier already has this handle from its preceding lookup.
+fn fill_graph_successors_from_node_n<const N: usize>(
+    node: SortedNode,
+    kmers: &KmerCount,
+    kmer_len: usize,
+    max_kmer: &KmerN<N>,
+    is_stranded: bool,
+    out: &mut Vec<PairSuccessor<KmerN<N>>>,
+) {
     out.clear();
-    let node_rc = node.revcomp(kmer_len);
-    let is_minus = node_rc < node;
-    let canonical = if is_minus { node_rc } else { node };
-    let node_idx = kmers.find_n(&canonical);
-    if node_idx >= kmers.size() {
+    if !node.is_valid() {
         return;
     }
-    let count_word = kmers.get_count(node_idx);
+    let (canonical, count_word) = kmers.get_kmer_count_n::<N>(node.index());
     let branch_info = (count_word >> 32) as u8;
-    let bits = if is_minus {
+    let bits = if node.is_minus() {
         branch_info >> 4
     } else {
         branch_info & 0x0F
@@ -328,36 +358,42 @@ fn fill_graph_successors_n<const N: usize>(
     if bits == 0 {
         return;
     }
-    let max_kmer = KmerN::<N>::from_kmer_str(&"G".repeat(kmer_len));
-    let shifted = node.shl(2).bitand(&max_kmer);
+    let reverse = canonical.revcomp(kmer_len);
+    let (oriented, reverse) = if node.is_minus() {
+        (reverse, canonical)
+    } else {
+        (canonical, reverse)
+    };
+    let shifted = oriented.shl(2).bitand(max_kmer);
+    let reverse_shifted = reverse.0.shr(2);
+    let last_base_position = 2 * (kmer_len - 1) % 64;
     const BIN2NT: [char; 4] = ['A', 'C', 'T', 'G'];
     for nt in 0..4u64 {
         if bits & (1 << nt) == 0 {
             continue;
         }
         let next_kmer = shifted.add_u64(nt);
-        let next_rc = next_kmer.revcomp(kmer_len);
-        let next_canonical = if next_rc < next_kmer {
-            next_rc
-        } else {
-            next_kmer
-        };
+        let mut next_rc = KmerN(reverse_shifted);
+        next_rc.0.value[N - 1] |= (nt ^ 2) << last_base_position;
+        let next_is_minus = next_rc < next_kmer;
+        let next_canonical = if next_is_minus { next_rc } else { next_kmer };
         let next_idx = kmers.find_n(&next_canonical);
         if next_idx >= kmers.size() {
             continue;
         }
         let next_count = kmers.get_count(next_idx);
-        let total_count = (next_count & 0xFFFF_FFFF) as u32;
+        let total_count = next_count as u32;
         let mut plus_fraction = if is_stranded {
             ((next_count >> 48) as u16) as f64 / u16::MAX as f64
         } else {
             0.5
         };
-        if next_rc < next_kmer {
+        if next_is_minus {
             plus_fraction = 1.0 - plus_fraction;
         }
         out.push(PairSuccessor {
             kmer: next_kmer,
+            node: SortedNode::from_index(next_idx, next_is_minus),
             nt: BIN2NT[nt as usize],
             abundance: total_count,
             plus_fraction,
@@ -440,6 +476,7 @@ fn fill_graph_successors_flat(
         }
         out.push(PairSuccessor {
             kmer: crate::kmer::Kmer::K1(crate::large_int::LargeInt::<1>::new(next_kmer)),
+            node: SortedNode::from_index(next_idx, next_rc < next_kmer),
             nt: BIN2NT[nt as usize],
             abundance: total_count,
             plus_fraction,
@@ -1504,18 +1541,37 @@ fn connect_two_nodes_cpp_n<const N: usize>(
     is_stranded: bool,
 ) -> CppConnection {
     #[derive(Clone, Copy)]
-    struct Link<const N: usize> {
+    struct Link {
         prev: Option<usize>,
-        suc: PairSuccessor<KmerN<N>>,
+        nt: char,
     }
 
     let debug_target = debug_connect_two_nodes_target_n(first_node, last_node, kmer_len);
-    let mut storage: Vec<Link<N>> = Vec::new();
-    let mut current: KmerNHashMap<N, Option<usize>> = KmerNHashMap::default();
+    let first = graph_node_n(first_node, kmers, kmer_len);
+    let last = graph_node_n(last_node, kmers, kmer_len);
+    let max_kmer = KmerN::base_mask(kmer_len);
+    let node_to_string = |node: SortedNode| {
+        let (key, _) = kmers.get_kmer_count_n::<N>(node.index());
+        let key = if node.is_minus() {
+            key.revcomp(kmer_len)
+        } else {
+            key
+        };
+        key.to_kmer_string(kmer_len)
+    };
+    let mut storage: Vec<Link> = Vec::new();
+    let mut current: PairNodeMap<SortedNode, Option<usize>> = PairNodeMap::default();
     // Reuse a single successor buffer across all BFS expansions so we don't
     // allocate one Vec per node frontier (was 2.10% memmove in the profile).
     let mut successors: Vec<PairSuccessor<KmerN<N>>> = Vec::with_capacity(4);
-    fill_graph_successors_n(first_node, kmers, kmer_len, is_stranded, &mut successors);
+    fill_graph_successors_from_node_n(
+        first,
+        kmers,
+        kmer_len,
+        &max_kmer,
+        is_stranded,
+        &mut successors,
+    );
     filter_successors_connect_two_nodes_n(
         &mut successors,
         kmers,
@@ -1540,14 +1596,14 @@ fn connect_two_nodes_cpp_n<const N: usize>(
     for suc in &successors {
         storage.push(Link {
             prev: None,
-            suc: *suc,
+            nt: suc.nt,
         });
         let idx = storage.len() - 1;
-        current.insert(suc.kmer, Some(idx));
+        current.insert(suc.node, Some(idx));
     }
 
     let mut connection: Option<usize> = None;
-    let mut next_current: KmerNHashMap<N, Option<usize>> = KmerNHashMap::default();
+    let mut next_current = PairNodeMap::default();
     for step in 1..steps {
         if current.is_empty() {
             break;
@@ -1558,7 +1614,7 @@ fn connect_two_nodes_cpp_n<const N: usize>(
                 .map(|(k, v)| {
                     format!(
                         "{}:{}",
-                        k.to_kmer_string(kmer_len),
+                        node_to_string(*k),
                         if v.is_some() { "path" } else { "amb" }
                     )
                 })
@@ -1569,7 +1625,14 @@ fn connect_two_nodes_cpp_n<const N: usize>(
         next_current.clear();
         next_current.reserve(current.len().saturating_mul(2));
         for (node, link) in current.drain() {
-            fill_graph_successors_n(node, kmers, kmer_len, is_stranded, &mut successors);
+            fill_graph_successors_from_node_n(
+                node,
+                kmers,
+                kmer_len,
+                &max_kmer,
+                is_stranded,
+                &mut successors,
+            );
             filter_successors_connect_two_nodes_n(
                 &mut successors,
                 kmers,
@@ -1582,7 +1645,7 @@ fn connect_two_nodes_cpp_n<const N: usize>(
                 eprintln!(
                     "RUST_C2N step={} expand={} link={} succs={}",
                     step,
-                    node.to_kmer_string(kmer_len),
+                    node_to_string(node),
                     if link.is_some() { "path" } else { "amb" },
                     successors
                         .iter()
@@ -1595,10 +1658,10 @@ fn connect_two_nodes_cpp_n<const N: usize>(
                 for suc in &successors {
                     storage.push(Link {
                         prev: Some(prev),
-                        suc: *suc,
+                        nt: suc.nt,
                     });
                     let idx = storage.len() - 1;
-                    if suc.kmer == last_node {
+                    if suc.node == last {
                         if connection.is_some() {
                             if debug_target {
                                 eprintln!(
@@ -1619,7 +1682,7 @@ fn connect_two_nodes_cpp_n<const N: usize>(
                         }
                     }
                     let good_node = suc.abundance >= low_count as u32;
-                    match next_current.entry(suc.kmer) {
+                    match next_current.entry(suc.node) {
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             entry.insert(if good_node { Some(idx) } else { None });
                         }
@@ -1630,8 +1693,8 @@ fn connect_two_nodes_cpp_n<const N: usize>(
                 }
             } else {
                 for suc in &successors {
-                    next_current.insert(suc.kmer, None);
-                    if suc.kmer == last_node {
+                    next_current.insert(suc.node, None);
+                    if suc.node == last {
                         if debug_target {
                             eprintln!("RUST_C2N result=ambiguous reason=ambiguous_path_hits_target step={}", step);
                         }
@@ -1658,7 +1721,7 @@ fn connect_two_nodes_cpp_n<const N: usize>(
     let mut path = Vec::new();
     loop {
         let link = storage[idx];
-        path.push(link.suc.nt);
+        path.push(link.nt);
         let Some(prev) = link.prev else {
             break;
         };
@@ -3022,6 +3085,31 @@ mod tests {
         let target = Kmer::from_kmer_str(&sequence[2..2 + k]);
         let result = connect_two_nodes_cpp(first, target, &kmers, k, 4, 0.1, 1, false);
         assert_eq!(result, CppConnection::Success(vec!['C', 'G']));
+    }
+
+    #[test]
+    fn graph_node_frontier_keeps_both_orientations_at_word_boundaries() {
+        let genome = pseudo_random_dna(109);
+        let reverse = reverse_complement(&genome);
+        for k in [33, 64, 65, 85] {
+            let mut holder = ReadHolder::new(false);
+            holder.push_back_str(&genome);
+            let reads = vec![[ReadHolder::new(true), holder]];
+            let mut kmers = crate::sorted_counter::count_kmers_sorted(&reads, k, 1, 32);
+            kmers.build_graph_index();
+            crate::sorted_counter::get_branches(&mut kmers, k);
+
+            for sequence in [&genome, &reverse] {
+                let first = Kmer::from_kmer_str(&sequence[..k]);
+                let target = Kmer::from_kmer_str(&sequence[4..4 + k]);
+                let result = connect_two_nodes_cpp(first, target, &kmers, k, 8, 0.1, 1, false);
+                assert_eq!(
+                    result,
+                    CppConnection::Success(sequence[k..k + 4].chars().collect()),
+                    "k={k}"
+                );
+            }
+        }
     }
 
     #[test]

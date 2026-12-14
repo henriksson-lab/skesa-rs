@@ -1,13 +1,14 @@
 /// FASTA/FASTQ reader that loads reads into ReadHolder containers.
 ///
 /// Port of SKESA's CReadsGetter from readsgetter.hpp.
-/// Uses noodles for FASTA/FASTQ parsing and flate2 for gzip decompression.
+/// Uses flate2 for gzip decompression.
 ///
 /// Key behaviors:
 /// - Extracts the longest unambiguous (ACGT-only) subsequence from each read
 /// - Supports paired reads (interleaved or comma-separated file pairs)
 /// - Auto-detects gzip compression
 /// - Stores reads in list<[ReadHolder; 2]> where [0]=paired, [1]=unpaired
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 
@@ -61,17 +62,30 @@ fn longest_unambiguous(seq: &str) -> &str {
     &seq[best_start..best_start + best_len]
 }
 
-/// Convert sequence to uppercase ACGT
-fn normalize_sequence(seq: &str) -> String {
-    seq.chars().map(|c| c.to_ascii_uppercase()).collect()
-}
-
 fn validate_read_symbols(seq: &str) -> Result<(), String> {
-    for c in seq.chars() {
-        let upper = c.to_ascii_uppercase();
-        if !"ACGTYRWSKMDVHBXN-".contains(upper) {
-            return Err(format!("Invalid symbol {}", c));
-        }
+    if let Some(position) = seq.bytes().position(|base| {
+        !matches!(
+            base.to_ascii_uppercase(),
+            b'A' | b'C'
+                | b'G'
+                | b'T'
+                | b'Y'
+                | b'R'
+                | b'W'
+                | b'S'
+                | b'K'
+                | b'M'
+                | b'D'
+                | b'V'
+                | b'H'
+                | b'B'
+                | b'X'
+                | b'N'
+                | b'-'
+        )
+    }) {
+        let symbol = seq[position..].chars().next().unwrap();
+        return Err(format!("Invalid symbol {}", symbol));
     }
     Ok(())
 }
@@ -98,25 +112,18 @@ fn detect_format(reader: &mut impl BufRead) -> std::io::Result<char> {
     Ok(buf[0] as char)
 }
 
-/// Read a single FASTA/FASTQ file into a ReadHolder pair.
-/// Returns (paired_holder, unpaired_holder).
-fn read_one_file(path: &str, use_paired_ends: bool) -> Result<ReadPair, String> {
-    let mut paired = ReadHolder::new(true);
-    let mut unpaired = ReadHolder::new(false);
-
-    let reader = open_read_file(path)?;
-
-    let mut reader = reader;
+/// Read a single FASTA/FASTQ file into the shared holders.
+fn read_one_file(path: &str, use_paired_ends: bool, reads: &mut ReadPair) -> Result<(), String> {
+    let [paired, unpaired] = reads;
+    let mut reader = open_read_file(path)?;
     let first_char =
         detect_format(&mut reader).map_err(|e| format!("Error reading {}: {}", path, e))?;
 
     match first_char {
-        '>' => read_fasta(reader, use_paired_ends, &mut paired, &mut unpaired)?,
-        '@' => read_fastq(reader, use_paired_ends, &mut paired, &mut unpaired)?,
-        _ => return Err(format!("Unrecognized format in {}", path)),
+        '>' => read_fasta(reader, use_paired_ends, paired, unpaired),
+        '@' => read_fastq(reader, use_paired_ends, paired, unpaired),
+        _ => Err(format!("Unrecognized format in {}", path)),
     }
-
-    Ok([paired, unpaired])
 }
 
 /// Read FASTA format
@@ -183,112 +190,93 @@ fn read_fasta(
     Ok(())
 }
 
-/// Read FASTQ format
+/// Read FASTQ format. The same buffers are reused for every record.
 fn read_fastq(
-    reader: impl BufRead,
+    reader: Box<dyn BufRead>,
     use_paired_ends: bool,
     paired: &mut ReadHolder,
     unpaired: &mut ReadHolder,
 ) -> Result<(), String> {
-    let mut lines = reader.lines();
-    let mut pending_pair: Option<(String, String)> = None;
-
-    loop {
-        // Line 1: @ header
-        let header = match lines.next() {
-            Some(Ok(l)) => l,
-            Some(Err(e)) => return Err(format!("Error reading: {}", e)),
-            None => break,
-        };
-        if !header.starts_with('@') {
-            return Err(format!(
-                "Expected '@' in FASTQ, got: {}",
-                &header[..1.min(header.len())]
-            ));
-        }
-        let seq_id = &header[1..];
-        if seq_id.is_empty() {
-            return Err("fastq record must have seq ID".to_string());
-        }
-
-        // Line 2: sequence
-        let seq = match lines.next() {
-            Some(Ok(l)) => l,
-            _ => return Err("Truncated FASTQ".to_string()),
-        };
-        validate_read_symbols(&seq).map_err(|e| format!("{} in FASTQ", e))?;
-
-        // Line 3: + separator
-        let sep = match lines.next() {
-            Some(Ok(l)) => l,
-            _ => return Err("Truncated FASTQ".to_string()),
-        };
-        if !sep.starts_with('+') {
-            return Err("fastq record must have + in the third line".to_string());
-        }
-
-        // Line 4: quality
-        match lines.next() {
-            Some(Ok(_)) => {}
-            _ => return Err("Truncated FASTQ".to_string()),
-        };
-
+    let mut reader = FastqRecordReader::new(reader);
+    let mut pending_pair = None;
+    while let Some((id, seq)) = reader.next_record()? {
         add_record(
-            seq_id,
-            &seq,
+            id,
+            seq,
             use_paired_ends,
             &mut pending_pair,
             paired,
             unpaired,
         );
     }
-
     if let Some((_, seq)) = pending_pair {
         add_single_read(&seq, unpaired);
     }
-
     Ok(())
 }
 
-fn read_fastq_record_raw(
-    lines: &mut impl Iterator<Item = std::io::Result<String>>,
-) -> Result<Option<(String, String)>, String> {
-    let header = match lines.next() {
-        Some(Ok(l)) => l,
-        Some(Err(e)) => return Err(format!("Error reading: {}", e)),
-        None => return Ok(None),
-    };
-    if !header.starts_with('@') {
-        return Err(format!(
-            "Expected '@' in FASTQ, got: {}",
-            &header[..1.min(header.len())]
-        ));
-    }
-    let seq_id = header[1..].to_string();
-    if seq_id.is_empty() {
-        return Err("fastq record must have seq ID".to_string());
+struct FastqRecordReader {
+    reader: Box<dyn BufRead>,
+    header: String,
+    sequence: String,
+    scratch: String,
+}
+
+impl FastqRecordReader {
+    fn new(reader: Box<dyn BufRead>) -> Self {
+        Self {
+            reader,
+            header: String::new(),
+            sequence: String::new(),
+            scratch: String::new(),
+        }
     }
 
-    let seq = match lines.next() {
-        Some(Ok(l)) => l,
-        _ => return Err("Truncated FASTQ".to_string()),
-    };
-    validate_read_symbols(&seq).map_err(|e| format!("{} in FASTQ", e))?;
-
-    let sep = match lines.next() {
-        Some(Ok(l)) => l,
-        _ => return Err("Truncated FASTQ".to_string()),
-    };
-    if !sep.starts_with('+') {
-        return Err("fastq record must have + in the third line".to_string());
+    fn next_record(&mut self) -> Result<Option<(&str, &str)>, String> {
+        if !read_fastq_line(&mut *self.reader, &mut self.header)
+            .map_err(|e| format!("Error reading: {}", e))?
+        {
+            return Ok(None);
+        }
+        let Some(id) = self.header.strip_prefix('@') else {
+            let first = self
+                .header
+                .chars()
+                .next()
+                .map_or_else(String::new, |c| c.to_string());
+            return Err(format!("Expected '@' in FASTQ, got: {}", first));
+        };
+        if id.is_empty() {
+            return Err("fastq record must have seq ID".to_string());
+        }
+        let required_line =
+            |reader: &mut dyn BufRead, buffer: &mut String| match read_fastq_line(reader, buffer) {
+                Ok(true) => Ok(()),
+                _ => Err("Truncated FASTQ".to_string()),
+            };
+        required_line(&mut *self.reader, &mut self.sequence)?;
+        validate_read_symbols(&self.sequence).map_err(|e| format!("{} in FASTQ", e))?;
+        required_line(&mut *self.reader, &mut self.scratch)?;
+        if !self.scratch.starts_with('+') {
+            return Err("fastq record must have + in the third line".to_string());
+        }
+        required_line(&mut *self.reader, &mut self.scratch)?;
+        Ok(Some((id, &self.sequence)))
     }
+}
 
-    match lines.next() {
-        Some(Ok(_)) => {}
-        _ => return Err("Truncated FASTQ".to_string()),
-    };
-
-    Ok(Some((seq_id, seq)))
+fn read_fastq_line(reader: &mut dyn BufRead, buffer: &mut String) -> io::Result<bool> {
+    buffer.clear();
+    if reader.read_line(buffer)? == 0 {
+        return Ok(false);
+    }
+    if buffer.ends_with('\n') {
+        buffer.pop();
+        if buffer.ends_with('\r') {
+            buffer.pop();
+        }
+    }
+    Ok(true)
 }
 
 fn open_read_file(path: &str) -> Result<Box<dyn BufRead>, String> {
@@ -362,7 +350,7 @@ impl FastaRecordReader {
 
 enum RawRecordReader {
     Fasta(FastaRecordReader),
-    Fastq(Box<dyn Iterator<Item = std::io::Result<String>>>),
+    Fastq(FastqRecordReader),
 }
 
 impl RawRecordReader {
@@ -372,29 +360,31 @@ impl RawRecordReader {
             detect_format(&mut reader).map_err(|e| format!("Error reading {}: {}", path, e))?;
         match first_char {
             '>' => Ok(Self::Fasta(FastaRecordReader::new(reader))),
-            '@' => Ok(Self::Fastq(Box::new(reader.lines()))),
+            '@' => Ok(Self::Fastq(FastqRecordReader::new(reader))),
             _ => Err(format!("Unrecognized format in {}", path)),
         }
     }
 
-    fn next_record(&mut self) -> Result<Option<(String, String)>, String> {
+    fn next_sequence(&mut self) -> Result<Option<Cow<'_, str>>, String> {
         match self {
-            Self::Fasta(reader) => reader.next_record(),
-            Self::Fastq(lines) => read_fastq_record_raw(lines),
+            Self::Fasta(reader) => Ok(reader.next_record()?.map(|(_, seq)| Cow::Owned(seq))),
+            Self::Fastq(reader) => Ok(reader.next_record()?.map(|(_, seq)| Cow::Borrowed(seq))),
         }
     }
 }
 
-fn read_paired_files_by_order(file1: &str, file2: &str) -> Result<ReadPair, String> {
+fn read_paired_files_by_order(
+    file1: &str,
+    file2: &str,
+    reads: &mut ReadPair,
+) -> Result<(), String> {
     let mut reader1 = RawRecordReader::new(file1)?;
     let mut reader2 = RawRecordReader::new(file2)?;
+    let [paired, unpaired] = reads;
 
-    let mut paired = ReadHolder::new(true);
-    let mut unpaired = ReadHolder::new(false);
-
-    while let Some((_id1, seq1)) = reader1.next_record()? {
-        if let Some((_id2, seq2)) = reader2.next_record()? {
-            add_read_pair(&seq1, &seq2, &mut paired, &mut unpaired);
+    while let Some(seq1) = reader1.next_sequence()? {
+        if let Some(seq2) = reader2.next_sequence()? {
+            add_read_pair(&seq1, &seq2, paired, unpaired);
         } else {
             return Err(format!(
                 "Files {},{} contain different number of mates",
@@ -402,7 +392,7 @@ fn read_paired_files_by_order(file1: &str, file2: &str) -> Result<ReadPair, Stri
             ));
         }
     }
-    Ok([paired, unpaired])
+    Ok(())
 }
 
 fn add_record(
@@ -430,40 +420,25 @@ fn add_record(
     }
 }
 
-fn clean_read(seq: &str) -> Option<String> {
-    let normalized = normalize_sequence(seq);
-    let clean = longest_unambiguous(&normalized);
-    if clean.is_empty() {
-        None
-    } else {
-        Some(clean.to_string())
-    }
+fn clean_read(seq: &str) -> Option<&str> {
+    let clean = longest_unambiguous(seq);
+    (!clean.is_empty()).then_some(clean)
 }
 
 fn add_single_read(seq: &str, unpaired: &mut ReadHolder) {
     if let Some(clean) = clean_read(seq) {
-        unpaired.push_back_str(&clean);
+        unpaired.push_back_dna_bytes(clean.as_bytes());
     }
 }
 
 fn add_read_pair(seq1: &str, seq2: &str, paired: &mut ReadHolder, unpaired: &mut ReadHolder) {
     match (clean_read(seq1), clean_read(seq2)) {
         (Some(read1), Some(read2)) => {
-            paired.push_back_str(&read1);
-            paired.push_back_str(&read2);
+            paired.push_back_dna_bytes(read1.as_bytes());
+            paired.push_back_dna_bytes(read2.as_bytes());
         }
-        (Some(read), None) | (None, Some(read)) => unpaired.push_back_str(&read),
+        (Some(read), None) | (None, Some(read)) => unpaired.push_back_dna_bytes(read.as_bytes()),
         (None, None) => {}
-    }
-}
-
-fn append_read_pair(dst: &mut ReadPair, src: ReadPair) {
-    for holder_idx in 0..2 {
-        let mut si = src[holder_idx].string_iter();
-        while !si.at_end() {
-            dst[holder_idx].push_back_iter(&si);
-            si.advance();
-        }
     }
 }
 
@@ -846,12 +821,9 @@ impl ReadsGetter {
                         parts.len()
                     ));
                 }
-                append_read_pair(
-                    &mut all_reads,
-                    read_paired_files_by_order(parts[0].trim(), parts[1].trim())?,
-                );
+                read_paired_files_by_order(parts[0].trim(), parts[1].trim(), &mut all_reads)?;
             } else {
-                append_read_pair(&mut all_reads, read_one_file(file_spec, use_paired_ends)?);
+                read_one_file(file_spec, use_paired_ends, &mut all_reads)?;
             }
 
             if all_reads[0].read_num() + all_reads[1].read_num() == 0 {
@@ -991,11 +963,29 @@ mod tests {
     fn test_paired_file_extra_mate2_records_are_ignored_like_cpp() {
         let mate1 = temp_fasta("mate1_extra", ">r1/1\nACGT\n");
         let mate2 = temp_fasta("mate2_extra", ">r1/2\nTGCA\n>r2/2\nCCCC\n");
-        let read_pair = read_paired_files_by_order(&mate1, &mate2).unwrap();
+        let mut read_pair = [ReadHolder::new(true), ReadHolder::new(false)];
+        read_paired_files_by_order(&mate1, &mate2, &mut read_pair).unwrap();
         assert_eq!(read_pair[0].read_num(), 2);
         assert_eq!(read_pair[1].read_num(), 0);
         let _ = std::fs::remove_file(mate1);
         let _ = std::fs::remove_file(mate2);
+    }
+
+    #[test]
+    fn fastq_reuses_buffers_for_interleaved_and_unpaired_reads() {
+        let contents = b"@p/1\r\nacNgt\r\n+\r\n#####\r\n@p/2\ngTcA\n+\n####\n@single\ntGc\n+\n###";
+        let reader = Box::new(io::Cursor::new(contents));
+        let mut paired = ReadHolder::new(true);
+        let mut unpaired = ReadHolder::new(false);
+        read_fastq(reader, true, &mut paired, &mut unpaired).unwrap();
+
+        let mut mates = paired.string_iter();
+        assert_eq!(mates.get(), "AC");
+        mates.advance();
+        assert_eq!(mates.get(), "GTCA");
+        assert_eq!(paired.read_num(), 2);
+        assert_eq!(unpaired.read_num(), 1);
+        assert_eq!(unpaired.string_iter().get(), "TGC");
     }
 
     #[test]

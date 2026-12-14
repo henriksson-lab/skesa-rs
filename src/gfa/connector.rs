@@ -90,6 +90,7 @@ impl ConnectorGraph {
             ));
         }
         kmers.sort();
+        kmers.build_graph_index();
         crate::sorted_counter::get_branches_with_output(&mut kmers, k, &StdioOutput);
         let bins = crate::sorted_counter::get_bins(&kmers);
         Ok(Self {
@@ -103,9 +104,10 @@ impl ConnectorGraph {
     fn load(path: &Path) -> Result<Self, String> {
         let file = std::fs::File::open(path)
             .map_err(|error| format!("Can't open file {}: {error}", path.display()))?;
-        let (kmers, bins, stranded) =
+        let (mut kmers, bins, stranded) =
             crate::graph_io::read_hash_graph_count(&mut BufReader::new(file))
                 .map_err(|error| format!("Can't read graph {}: {error}", path.display()))?;
+        kmers.build_graph_index();
         eprintln!("Loaded hash graph for kmer: {}", kmers.kmer_len());
         let max_kmer = Kmer::from_kmer_str(&"G".repeat(kmers.kmer_len()));
         Ok(Self {

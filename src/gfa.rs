@@ -9971,7 +9971,9 @@ impl<'a> GraphCleaner<'a> {
             return cleaner;
         }
         cleaner.estimate_reads(raw_reads, graph, fraction, ncores);
-        cleaner.init_graph_kmers(graph);
+        if !graph.has_graph_index() {
+            cleaner.init_graph_kmers(graph);
+        }
         cleaner.color_kmers(graphs, ncores);
         cleaner.init_kmer_hash(graphs);
         cleaner.clip_reads(raw_reads);

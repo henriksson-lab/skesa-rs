@@ -60,6 +60,23 @@ impl ReadHolder {
         self.push_back_str_with_encoding(read, nt_to_bin);
     }
 
+    /// Insert a validated ASCII DNA read, in either case.
+    pub(crate) fn push_back_dna_bytes(&mut self, read: &[u8]) {
+        self.reserve_for_read(read.len());
+        let mut shift = (self.total_seq * 2) % 64;
+        for &base in read.iter().rev() {
+            if shift == 0 {
+                self.storage.push(0);
+            }
+            // ASCII A, C, T, G have distinct values in bits 1 and 2, in either case.
+            let code = u64::from((base >> 1) & 3);
+            *self.storage.last_mut().unwrap() |= code << shift;
+            shift = (shift + 2) % 64;
+        }
+        self.read_length.push(read.len() as u32);
+        self.total_seq += read.len();
+    }
+
     /// The upstream connector's coverage calculation packs an ambiguous
     /// contig base as the past-the-end index of the nucleotide alphabet.
     pub(crate) fn push_back_connector_contig(&mut self, contig: &str) {

@@ -227,8 +227,68 @@ fn iter_inline<const N: usize>(
     }))
 }
 
+// The connector needs CDBHashGraph-style lookups while its graph code uses
+// stable row indices. Each slot stores a row plus one and a hash fingerprint.
+// The full key stays in the count row and is checked on fingerprint matches.
+struct GraphKmerIndex {
+    slots: Box<[u64]>,
+}
+
+impl GraphKmerIndex {
+    fn build(kmers: &KmerCount) -> Option<Self> {
+        let size = kmers.size();
+        if size == 0 || size >= u32::MAX as usize {
+            return None;
+        }
+        let capacity = size.checked_mul(2)?.checked_next_power_of_two()?;
+        let mut slots = vec![0; capacity].into_boxed_slice();
+        let mask = capacity - 1;
+        for row in 0..size {
+            let words = kmers.key_words(row);
+            // Preserve the sorted lookup's duplicate-key behavior on loaded
+            // graphs with duplicate entries.
+            if row > 0 && words == kmers.key_words(row - 1) {
+                return None;
+            }
+            let hash = graph_key_hash(words);
+            let mut slot = hash as usize & mask;
+            while slots[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            slots[slot] = (hash & 0xFFFF_FFFF_0000_0000) | (row as u64 + 1);
+        }
+        Some(Self { slots })
+    }
+
+    #[inline]
+    fn find(&self, kmers: &KmerCount, words: &[u64], hash: u64) -> usize {
+        let mask = self.slots.len() - 1;
+        let mut slot = hash as usize & mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry == 0 {
+                return kmers.size();
+            }
+            if entry >> 32 == hash >> 32 {
+                let row = (entry as u32 - 1) as usize;
+                if kmers.key_words(row) == words {
+                    return row;
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+fn graph_key_hash(words: &[u64]) -> u64 {
+    words
+        .iter()
+        .fold(0, |hash, &word| hash ^ crate::large_int::oahash64(word))
+}
+
 pub struct KmerCount {
     storage: Storage,
+    graph_index: Option<GraphKmerIndex>,
     kmer_len: usize,
     precision: usize,
 }
@@ -257,6 +317,7 @@ impl KmerCount {
         };
         KmerCount {
             storage,
+            graph_index: None,
             kmer_len,
             precision,
         }
@@ -275,6 +336,7 @@ impl KmerCount {
     }
 
     pub fn clear(&mut self) {
+        self.graph_index = None;
         storage_match!(&mut self.storage, v => v.clear())
     }
 
@@ -292,6 +354,10 @@ impl KmerCount {
 
     pub fn memory_footprint(&self) -> usize {
         self.capacity() * self.element_size()
+            + self
+                .graph_index
+                .as_ref()
+                .map_or(0, |index| std::mem::size_of_val(&*index.slots))
     }
 
     /// Create from a flat iterator of (u64_key, u64_count) pairs.
@@ -311,6 +377,7 @@ impl KmerCount {
                 }));
                 KmerCount {
                     storage: Storage::$variant(entries),
+                    graph_index: None,
                     kmer_len,
                     precision,
                 }
@@ -323,6 +390,7 @@ impl KmerCount {
                 entries.extend(iter);
                 KmerCount {
                     storage: Storage::Flat(entries),
+                    graph_index: None,
                     kmer_len,
                     precision,
                 }
@@ -351,6 +419,7 @@ impl KmerCount {
                 }
                 KmerCount {
                     storage: Storage::General(entries),
+                    graph_index: None,
                     kmer_len,
                     precision,
                 }
@@ -360,6 +429,7 @@ impl KmerCount {
 
     /// Push a kmer-count pair
     pub fn push_back(&mut self, kmer: &Kmer, count: u64) {
+        self.graph_index = None;
         match &mut self.storage {
             Storage::Flat(v) => v.push((kmer.get_val(), count)),
             Storage::Words2(v) => v.push((copy_words::<2>(kmer.as_words()), count)),
@@ -390,6 +460,7 @@ impl KmerCount {
 
     /// Push a precision-selected kmer-count pair.
     pub(crate) fn push_back_n<const N: usize>(&mut self, kmer: &KmerN<N>, count: u64) {
+        self.graph_index = None;
         assert_eq!(self.precision, N);
         match &mut self.storage {
             Storage::Flat(v) => v.push((kmer.get_val(), count)),
@@ -417,6 +488,7 @@ impl KmerCount {
     /// Push a flat (u64_val, count) pair directly. Only valid for precision=1.
     #[inline]
     pub fn push_flat(&mut self, val: u64, count: u64) {
+        self.graph_index = None;
         match &mut self.storage {
             Storage::Flat(v) => v.push((val, count)),
             _ => panic!("push_flat called on non-flat storage"),
@@ -425,6 +497,7 @@ impl KmerCount {
 
     /// Push back entries from another KmerCount
     pub fn push_back_elements_from(&mut self, other: &KmerCount) {
+        self.graph_index = None;
         match (&mut self.storage, &other.storage) {
             (Storage::Flat(a), Storage::Flat(b)) => a.extend_from_slice(b),
             (Storage::Words2(a), Storage::Words2(b)) => a.extend_from_slice(b),
@@ -449,6 +522,7 @@ impl KmerCount {
 
     /// Move all entries out of another KmerCount with the same k-mer length.
     pub fn append_elements_from(&mut self, mut other: KmerCount) {
+        self.graph_index = None;
         match (&mut self.storage, &mut other.storage) {
             (Storage::Flat(a), Storage::Flat(b)) => a.append(b),
             (Storage::Words2(a), Storage::Words2(b)) => a.append(b),
@@ -481,11 +555,44 @@ impl KmerCount {
     #[inline]
     pub fn build_hash_index(&mut self) {}
 
+    pub(crate) fn build_graph_index(&mut self) {
+        self.graph_index = GraphKmerIndex::build(self);
+    }
+
+    pub(crate) fn has_graph_index(&self) -> bool {
+        self.graph_index.is_some()
+    }
+
+    fn key_words(&self, index: usize) -> &[u64] {
+        match &self.storage {
+            Storage::Flat(v) => std::slice::from_ref(&v[index].0),
+            Storage::Words2(v) => &v[index].0,
+            Storage::Words3(v) => &v[index].0,
+            Storage::Words4(v) => &v[index].0,
+            Storage::Words5(v) => &v[index].0,
+            Storage::Words6(v) => &v[index].0,
+            Storage::Words7(v) => &v[index].0,
+            Storage::Words8(v) => &v[index].0,
+            Storage::Words9(v) => &v[index].0,
+            Storage::Words10(v) => &v[index].0,
+            Storage::Words11(v) => &v[index].0,
+            Storage::Words12(v) => &v[index].0,
+            Storage::Words13(v) => &v[index].0,
+            Storage::Words14(v) => &v[index].0,
+            Storage::Words15(v) => &v[index].0,
+            Storage::Words16(v) => &v[index].0,
+            Storage::General(v) => &v[index].0,
+        }
+    }
+
     /// Find kmer index — mirrors C++ `TKmerCount::Find` (counter.hpp:69) which
     /// runs `lower_bound` on the sorted kmer vector. Returns `size()` for
     /// "not found" so callers can compare `idx < size()` to detect hits.
     #[inline(always)]
     pub fn find(&self, kmer: &Kmer) -> usize {
+        if let Some(index) = &self.graph_index {
+            return index.find(self, kmer.as_words(), kmer.oahash());
+        }
         match &self.storage {
             Storage::Flat(v) => {
                 let val = kmer.get_val();
@@ -521,6 +628,9 @@ impl KmerCount {
     #[inline(always)]
     pub(crate) fn find_n<const N: usize>(&self, kmer: &KmerN<N>) -> usize {
         debug_assert_eq!(self.precision, N);
+        if let Some(index) = &self.graph_index {
+            return index.find(self, kmer.as_words(), graph_key_hash(kmer.as_words()));
+        }
         match &self.storage {
             Storage::Flat(v) => find_val_in(v, kmer.get_val()),
             Storage::Words2(v) => {
@@ -595,6 +705,10 @@ impl KmerCount {
 
     #[inline(always)]
     pub fn find_val(&self, val: u64) -> usize {
+        if let Some(index) = &self.graph_index {
+            debug_assert_eq!(self.precision, 1);
+            return index.find(self, &[val], crate::large_int::oahash64(val));
+        }
         match &self.storage {
             Storage::Flat(v) => find_val_in(v, val),
             _ => panic!("find_val called on non-flat KmerCount"),
@@ -845,6 +959,7 @@ impl KmerCount {
 
     /// Sort by kmer (uses parallel sort for large datasets)
     pub fn sort(&mut self) {
+        self.graph_index = None;
         match &mut self.storage {
             Storage::Flat(v) => {
                 if v.len() > 10000 {
@@ -880,6 +995,7 @@ impl KmerCount {
 
     /// Sort by kmer without entering Rayon. Use inside already-parallel jobs.
     pub fn sort_serial(&mut self) {
+        self.graph_index = None;
         match &mut self.storage {
             Storage::Flat(v) => v.sort_unstable_by_key(|e| e.0),
             Storage::Words2(v) => sort_inline_serial(v),
@@ -951,6 +1067,7 @@ impl KmerCount {
 
     /// Remove entries with count below min_count
     pub fn remove_low_count(&mut self, min_count: u32) {
+        self.graph_index = None;
         match &mut self.storage {
             Storage::Flat(v) => v.retain(|e| (e.1 as u32) >= min_count),
             Storage::Words2(v) => v.retain(|e| (e.1 as u32) >= min_count),
@@ -974,6 +1091,7 @@ impl KmerCount {
 
     /// Merge with another sorted KmerCount
     pub fn merge_sorted(&mut self, other: &KmerCount) {
+        self.graph_index = None;
         match (&mut self.storage, &other.storage) {
             (Storage::Flat(a), Storage::Flat(b)) => {
                 let mut merged = Vec::with_capacity(a.len() + b.len());
@@ -1028,6 +1146,7 @@ impl KmerCount {
 
     /// Merge with another sorted KmerCount, consuming the other vector.
     pub fn merge_sorted_from(&mut self, other: KmerCount) {
+        self.graph_index = None;
         match (&mut self.storage, other.storage) {
             (Storage::Flat(a), Storage::Flat(b)) => {
                 let a_old = std::mem::take(a);
@@ -1085,6 +1204,7 @@ impl KmerCount {
     /// Swap with another KmerCount
     pub fn swap(&mut self, other: &mut KmerCount) {
         std::mem::swap(&mut self.storage, &mut other.storage);
+        std::mem::swap(&mut self.graph_index, &mut other.graph_index);
         std::mem::swap(&mut self.kmer_len, &mut other.kmer_len);
         std::mem::swap(&mut self.precision, &mut other.precision);
     }
@@ -1184,6 +1304,7 @@ impl KmerCount {
         };
         Ok(KmerCount {
             storage,
+            graph_index: None,
             kmer_len,
             precision,
         })
@@ -1364,6 +1485,32 @@ mod tests {
 
         let k3 = Kmer::from_kmer_str("AAAAAAAAAAAAAAAAAAAAA");
         assert_eq!(kc.find(&k3), kc.size());
+    }
+
+    #[test]
+    fn graph_index_disambiguates_collisions_and_tracks_row_mutations() {
+        let mut kmers = KmerCount::new(55);
+        let first = KmerN::<2>::from_words(&[1, 2]);
+        let second = KmerN::<2>::from_words(&[2, 1]);
+        let absent = KmerN::<2>::from_words(&[4, 8]);
+        assert_eq!(first.oahash(), second.oahash());
+        kmers.push_back_n(&first, 5);
+        kmers.push_back_n(&second, 3);
+        kmers.sort();
+        kmers.build_graph_index();
+        assert!(kmers.has_graph_index());
+
+        let first_index = kmers.find_n(&first);
+        assert_eq!(kmers.find(&first.into_runtime(55)), first_index);
+        assert_eq!(kmers.get_count(first_index), 5);
+        assert_eq!(kmers.get_count(kmers.find_n(&second)), 3);
+        assert_eq!(kmers.find_n(&absent), kmers.size());
+        kmers.update_count(6, first_index);
+        assert_eq!(kmers.get_count(kmers.find_n(&first)), 6);
+
+        kmers.remove_low_count(4);
+        assert_eq!(kmers.find_n(&second), kmers.size());
+        assert_eq!(kmers.find_n(&first), 0);
     }
 
     #[test]

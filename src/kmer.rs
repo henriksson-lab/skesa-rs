@@ -60,6 +60,13 @@ impl<const N: usize> KmerN<N> {
         Self(LargeInt::new(0))
     }
 
+    pub(crate) fn base_mask(kmer_len: usize) -> Self {
+        debug_assert_eq!(precision_for_kmer(kmer_len), N);
+        let mut value = [u64::MAX; N];
+        value[N - 1] >>= (64 - (2 * kmer_len) % 64) % 64;
+        Self(LargeInt { value })
+    }
+
     pub fn from_kmer_str(kmer: &str) -> Self {
         debug_assert_eq!(precision_for_kmer(kmer.len()), N);
         Self(LargeInt::from_kmer(kmer))

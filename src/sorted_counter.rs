@@ -5,7 +5,7 @@
 /// This counter is used by the default (non-hash) mode of skesa.
 /// It processes reads into sorted k-mer vectors, merges them, and produces
 /// a single sorted array of unique k-mers with counts and branch information.
-use crate::counter::{find_val_in, KmerCount};
+use crate::counter::KmerCount;
 use crate::flat_counter::FlatKmerCount;
 use crate::histogram::Bins;
 use crate::kmer::KmerN;
@@ -600,7 +600,7 @@ pub fn get_branches_with_output(kmers: &mut KmerCount, kmer_len: usize, output: 
                     let k = shifted | nt;
                     let rk = shifted_successor_revcomp_p1(rval, nt, kmer_len);
                     let canonical = k.min(rk);
-                    let new_index = find_val_in(entries, canonical);
+                    let new_index = kmers.find_val(canonical);
                     if new_index != size && new_index != index {
                         *branch_byte |= 1 << nt;
                     }
@@ -611,7 +611,7 @@ pub fn get_branches_with_output(kmers: &mut KmerCount, kmer_len: usize, output: 
                     let k = rshifted | nt;
                     let rk = shifted_successor_revcomp_p1(val, nt, kmer_len);
                     let canonical = k.min(rk);
-                    let new_index = find_val_in(entries, canonical);
+                    let new_index = kmers.find_val(canonical);
                     if new_index != size && new_index != index {
                         *branch_byte |= 1 << (nt + 4);
                     }

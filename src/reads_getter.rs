@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 
 use crate::kmer::{KmerN, KmerNHashMap};
 use crate::output::{RunOutput, StdioOutput};
-use crate::read_holder::ReadHolder;
+use crate::read_holder::{ReadHolder, StringIterator};
 
 /// A set of reads from one input source: [paired, unpaired]
 pub type ReadPair = [ReadHolder; 2];
@@ -472,21 +472,6 @@ fn format_elapsed(start: std::time::Instant) -> String {
     format!("{wall:.6}s wall, 0.000000s user + 0.000000s system = {wall:.6}s CPU")
 }
 
-fn find_adapter_pos(read: &str, adapter_kmer_len: usize, adapter_counts: &AdapterKmerMap) -> i32 {
-    let read_len = read.len();
-    if read_len < adapter_kmer_len {
-        return -1;
-    }
-
-    for (pos, kmer_bytes) in read.as_bytes().windows(adapter_kmer_len).enumerate() {
-        let kmer = KmerN::<1>::from_ascii_bytes(kmer_bytes);
-        if adapter_counts.contains_key(&kmer) {
-            return pos as i32;
-        }
-    }
-    -1
-}
-
 fn split_for_threads(all_reads: ReadPair, ncores: usize) -> Vec<ReadPair> {
     let ncores = ncores.max(1);
     let total_reads = all_reads[0].read_num() + all_reads[1].read_num();
@@ -585,6 +570,7 @@ pub fn clip_adapters_with_output(
         adapter_kmer_len,
         total_reads,
         adapter_start,
+        1,
         output,
     );
 }
@@ -643,6 +629,7 @@ pub fn clip_adapters_hash_counter_with_output(
         adapter_kmer_len,
         total_reads,
         adapter_start,
+        ncores,
         output,
     );
 }
@@ -653,6 +640,7 @@ fn apply_adapter_counts(
     adapter_kmer_len: usize,
     total_reads: usize,
     adapter_start: std::time::Instant,
+    ncores: usize,
     output: &dyn RunOutput,
 ) {
     macro_rules! eprintln {
@@ -681,102 +669,37 @@ fn apply_adapter_counts(
         .iter()
         .map(|r| r[0].total_seq() + r[1].total_seq())
         .sum();
-    let mut clipped_count = 0usize;
-    let mut clipping_points: std::collections::BTreeMap<usize, usize> =
-        std::collections::BTreeMap::new();
-
-    for read_pair in reads.iter_mut() {
-        let mut cleaned_paired = ReadHolder::new(true);
-        let mut cleaned_unpaired = ReadHolder::new(false);
-
-        let mut paired_iter = read_pair[0].string_iter();
-        while !paired_iter.at_end() {
-            let read1 = paired_iter.get();
-            paired_iter.advance();
-            if paired_iter.at_end() {
-                cleaned_unpaired.push_back_str(&read1);
-                break;
-            }
-            let read2 = paired_iter.get();
-            paired_iter.advance();
-
-            let p1 = find_adapter_pos(&read1, adapter_kmer_len, &adapter_counts);
-            let p2 = find_adapter_pos(&read2, adapter_kmer_len, &adapter_counts);
-            if p1 >= 0 {
-                *clipping_points.entry(p1 as usize).or_insert(0) += 1;
-            }
-            if p2 >= 0 {
-                *clipping_points.entry(p2 as usize).or_insert(0) += 1;
-            }
-
-            match (p1, p2) {
-                (-1, -1) => {
-                    cleaned_paired.push_back_str(&read1);
-                    cleaned_paired.push_back_str(&read2);
-                }
-                (0, 0) => {
-                    clipped_count += 2;
-                }
-                (0, p2) => {
-                    clipped_count += 1;
-                    if p2 < 0 {
-                        cleaned_unpaired.push_back_str(&read2);
-                    } else if p2 > 0 {
-                        cleaned_unpaired.push_back_str(&read2[..p2 as usize]);
-                        clipped_count += 1;
-                    } else {
-                        clipped_count += 1;
-                    }
-                }
-                (p1, 0) => {
-                    clipped_count += 1;
-                    if p1 < 0 {
-                        cleaned_unpaired.push_back_str(&read1);
-                    } else if p1 > 0 {
-                        cleaned_unpaired.push_back_str(&read1[..p1 as usize]);
-                        clipped_count += 1;
-                    } else {
-                        clipped_count += 1;
-                    }
-                }
-                (p1, p2) => {
-                    if p1 < 0 {
-                        cleaned_paired.push_back_str(&read1);
-                    } else {
-                        cleaned_paired.push_back_str(&read1[..p1 as usize]);
-                        clipped_count += 1;
-                    }
-                    if p2 < 0 {
-                        cleaned_paired.push_back_str(&read2);
-                    } else {
-                        cleaned_paired.push_back_str(&read2[..p2 as usize]);
-                        clipped_count += 1;
-                    }
-                }
-            }
+    let chunks = reads.len().div_ceil(ncores.max(1)).max(1);
+    let clip_chunk = |chunk: &mut [ReadPair]| {
+        let mut stats = AdapterClips::default();
+        for pair in chunk {
+            stats.clip_pair(pair, adapter_kmer_len, &adapter_counts);
         }
-
-        let mut unpaired_iter = read_pair[1].string_iter();
-        while !unpaired_iter.at_end() {
-            let read = unpaired_iter.get();
-            let p = find_adapter_pos(&read, adapter_kmer_len, &adapter_counts);
-            if p >= 0 {
-                *clipping_points.entry(p as usize).or_insert(0) += 1;
+        stats
+    };
+    let stats = if chunks >= reads.len() {
+        clip_chunk(reads)
+    } else {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = reads
+                .chunks_mut(chunks)
+                .map(|chunk| scope.spawn(|| clip_chunk(chunk)))
+                .collect();
+            let mut total = AdapterClips::default();
+            for job in jobs {
+                let stats = job.join().expect("adapter clipping worker panicked");
+                total.count += stats.count;
+                for (pos, count) in stats.positions {
+                    *total.positions.entry(pos).or_default() += count;
+                }
             }
-            if p < 0 {
-                cleaned_unpaired.push_back_str(&read);
-            } else if p > 0 {
-                cleaned_unpaired.push_back_str(&read[..p as usize]);
-                clipped_count += 1;
-            } else {
-                clipped_count += 1;
-            }
-            unpaired_iter.advance();
-        }
-
-        read_pair[0] = cleaned_paired;
-        read_pair[1] = cleaned_unpaired;
-    }
+            total
+        })
+    };
+    let AdapterClips {
+        positions: clipping_points,
+        count: clipped_count,
+    } = stats;
 
     for (pos, count) in &clipping_points {
         eprintln!("Clipping point: {} {}", pos, count);
@@ -805,6 +728,63 @@ fn apply_adapter_counts(
     }
     for (count, adapter) in printable_adapters.iter().rev() {
         eprintln!("Adapter: {} {}", adapter, count);
+    }
+}
+
+#[derive(Default)]
+struct AdapterClips {
+    count: usize,
+    positions: std::collections::BTreeMap<usize, usize>,
+}
+
+impl AdapterClips {
+    fn clip_pair(&mut self, reads: &mut ReadPair, kmer_len: usize, adapters: &AdapterKmerMap) {
+        let mut cleaned = [ReadHolder::new(true), ReadHolder::new(false)];
+        for (out, src) in cleaned.iter_mut().zip(reads.iter()) {
+            out.reserve(src.total_seq(), src.read_num());
+        }
+
+        let find = |read: &StringIterator<'_>| {
+            read.find_kmer_p1(kmer_len, |word| {
+                adapters.contains_key(&KmerN::from_words(&[word]))
+            })
+        };
+        let mut mates = reads[0].string_iter();
+        while !mates.at_end() {
+            let first = mates.clone();
+            mates.advance();
+            if mates.at_end() {
+                cleaned[1].push_back_iter(&first);
+                break;
+            }
+            let second = mates.clone();
+            mates.advance();
+            let first_clip = find(&first);
+            let second_clip = find(&second);
+            let dest = &mut cleaned[usize::from(first_clip == Some(0) || second_clip == Some(0))];
+            self.copy_read(dest, &first, first_clip);
+            self.copy_read(dest, &second, second_clip);
+        }
+
+        let mut single = reads[1].string_iter();
+        while !single.at_end() {
+            self.copy_read(&mut cleaned[1], &single, find(&single));
+            single.advance();
+        }
+        *reads = cleaned;
+    }
+
+    fn copy_read(&mut self, dest: &mut ReadHolder, read: &StringIterator<'_>, clip: Option<usize>) {
+        match clip {
+            None => dest.push_back_iter(read),
+            Some(pos) => {
+                self.count += 1;
+                *self.positions.entry(pos).or_default() += 1;
+                if pos != 0 {
+                    dest.push_read_prefix(read, pos);
+                }
+            }
+        }
     }
 }
 

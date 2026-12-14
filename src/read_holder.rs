@@ -109,15 +109,29 @@ impl ReadHolder {
 
     /// Insert a read from another holder iterator by copying packed bits.
     pub fn push_back_iter(&mut self, iter: &StringIterator<'_>) {
-        let read_len = iter.read_len();
-        self.read_length.reserve(1);
-        self.storage.reserve((2 * read_len).div_ceil(64) + 1);
+        self.push_read_prefix(iter, iter.read_len());
+    }
+
+    /// Copy the requested prefix in original read orientation.
+    pub(crate) fn push_read_prefix(&mut self, iter: &StringIterator<'_>, read_len: usize) {
+        self.push_read_range(iter, 0..read_len);
+    }
+
+    /// Copy a range in original read orientation, including zero-length reads.
+    pub(crate) fn push_read_range(
+        &mut self,
+        iter: &StringIterator<'_>,
+        range: std::ops::Range<usize>,
+    ) {
+        assert!(range.start <= range.end && range.end <= iter.read_len());
+        let read_len = range.len();
+        self.reserve_for_read(read_len);
         self.read_length.push(read_len as u32);
         let destination_first_bit = 2 * self.total_seq;
         self.total_seq += read_len;
         self.storage.resize((2 * self.total_seq).div_ceil(64), 0);
 
-        let bit_from = iter.position;
+        let bit_from = iter.position + 2 * (iter.read_len() - range.end);
         let bit_to = bit_from + 2 * read_len;
         let dest_size = self.storage.len();
         iter.holder.copy_bits(
@@ -652,6 +666,33 @@ impl<'a> StringIterator<'a> {
         }
     }
 
+    /// Find a one-word k-mer from the original left end without unpacking the read.
+    pub(crate) fn find_kmer_p1(
+        &self,
+        kmer_len: usize,
+        mut matches: impl FnMut(u64) -> bool,
+    ) -> Option<usize> {
+        debug_assert!((1..=32).contains(&kmer_len));
+        let last = self.read_len().checked_sub(kmer_len)?;
+        let bit_len = 2 * kmer_len;
+        let mask = u64::MAX >> (64 - bit_len);
+        let storage = self.holder.storage();
+        // The holder stores the original left end at the highest bit position.
+        for offset in (0..=last).rev() {
+            let bit = self.position + 2 * offset;
+            let word = bit / 64;
+            let shift = bit % 64;
+            let mut kmer = storage[word] >> shift;
+            if shift + bit_len > 64 {
+                kmer |= storage[word + 1] << (64 - shift);
+            }
+            if matches(kmer & mask) {
+                return Some(last - offset);
+            }
+        }
+        None
+    }
+
     /// Get a k-mer iterator for this read
     pub fn kmers_for_read(&self, kmer_len: usize) -> KmerIterator<'a> {
         if kmer_len <= self.holder.read_length[self.read] as usize {
@@ -700,6 +741,25 @@ pub fn common_seq_len(seq1: &[u64], seq2: &[u64], word_len: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_read_search_and_range_copy_preserve_orientation() {
+        let sequence = format!("{}TTACCGGTTAACCGGTTAA{}", "A".repeat(37), "C".repeat(27));
+        let mut source = ReadHolder::new(false);
+        source.push_back_str("ACGTA");
+        source.push_back_str(&sequence);
+        let read = source.string_iter_at(1);
+        let key = KmerN::<1>::from_ascii_bytes(b"TTACCGGTTAACCGGTTAA").get_val();
+        assert_eq!(read.find_kmer_p1(19, |word| word == key), Some(37));
+
+        let mut output = ReadHolder::new(false);
+        output.push_back_str("TGCA");
+        output.push_read_range(&read, 13..71);
+        output.push_read_range(&read, 5..5);
+        assert_eq!(output.string_iter_at(0).get(), "TGCA");
+        assert_eq!(output.string_iter_at(1).get(), sequence[13..71]);
+        assert_eq!(output.string_iter_at(2).get(), "");
+    }
 
     #[test]
     fn test_push_back_and_read() {

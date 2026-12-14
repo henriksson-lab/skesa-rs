@@ -11,12 +11,13 @@ use crate::kmer::{precision_for_kmer, Kmer, KmerN, KmerNHashMap};
 use crate::model::{complement, to_ambiguous_iupac, BIN2NT};
 use crate::output::StdioOutput;
 use crate::paired_reads;
-use crate::read_holder::ReadHolder;
+use crate::read_holder::{ReadHolder, StringIterator};
 use crate::reads_getter::ReadPair;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, LinkedList, VecDeque};
 use std::io::Write;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const GRAPH_CLEANER_SELECTED_READS_SHIFT: u64 = 11;
@@ -10284,12 +10285,12 @@ impl<'a> GraphCleaner<'a> {
             let second = paired_iter.clone();
             paired_iter.advance();
 
-            let (clip1, color1) = self.check_and_clip_read_lite(&first.get());
-            let (clip2, color2) = self.check_and_clip_read_lite(&second.get());
+            let (clip1, color1) = self.clip_packed_read(&first);
+            let (clip2, color2) = self.clip_packed_read(&second);
             if color1 != 0 || color2 != 0 {
-                clipped_paired.push_back_str(&clip1);
+                clipped_paired.push_read_range(&first, clip1);
                 colors[0].push(color1);
-                clipped_paired.push_back_str(&clip2);
+                clipped_paired.push_read_range(&second, clip2);
                 colors[0].push(color2);
             }
         }
@@ -10298,9 +10299,9 @@ impl<'a> GraphCleaner<'a> {
         while !unpaired_iter.at_end() {
             let read = unpaired_iter.clone();
             unpaired_iter.advance();
-            let (clip, color) = self.check_and_clip_read_lite(&read.get());
+            let (clip, color) = self.clip_packed_read(&read);
             if color != 0 {
-                clipped_unpaired.push_back_str(&clip);
+                clipped_unpaired.push_read_range(&read, clip);
                 colors[1].push(color);
             }
         }
@@ -11890,62 +11891,80 @@ impl<'a> GraphCleaner<'a> {
         (!mate.at_end()).then(|| mate.get())
     }
 
-    pub(crate) fn check_and_clip_read_lite(&self, read: &str) -> (String, u8) {
+    fn clip_packed_read(&self, read: &StringIterator<'_>) -> (Range<usize>, u8) {
+        let read_len = read.read_len();
+        if read_len < self.kmer_len {
+            return (0..0, 0);
+        }
+
         crate::dispatch_kmer_precision!(self.kmer_len, |N| {
-            self.check_and_clip_read_lite_n::<N>(read)
+            let mut cursor = read.kmers_for_read(self.kmer_len);
+            let kmers = (0..=read_len - self.kmer_len).map(move |_| {
+                let kmer = cursor.get_n::<N>();
+                cursor.advance();
+                kmer
+            });
+            self.clip_kmer_span(read_len, kmers)
         })
     }
 
-    fn check_and_clip_read_lite_n<const N: usize>(&self, read: &str) -> (String, u8) {
+    #[cfg(test)]
+    fn check_and_clip_read_lite(&self, read: &str) -> (String, u8) {
         if read.len() < self.kmer_len {
             return (String::new(), 0);
         }
-        let kmer_count = read.len() - self.kmer_len + 1;
-        let mut kmers = Vec::with_capacity(kmer_count);
-        let mut good_base_delta = vec![0i32; read.len() + 1];
-        for start in 0..=read.len() - self.kmer_len {
-            let kmer = KmerN::<N>::from_ascii_bytes(&read.as_bytes()[start..start + self.kmer_len]);
+        let (range, color) = crate::dispatch_kmer_precision!(self.kmer_len, |N| {
+            let kmers = read
+                .as_bytes()
+                .windows(self.kmer_len)
+                .rev()
+                .map(KmerN::<N>::from_ascii_bytes);
+            self.clip_kmer_span(read.len(), kmers)
+        });
+        (read[range].to_owned(), color)
+    }
+
+    /// Merge the base ranges covered by good k-mers, scanning from right to left
+    /// in packed storage order. Equal-length spans keep the leftmost run.
+    fn clip_kmer_span<const N: usize>(
+        &self,
+        read_len: usize,
+        kmers: impl Iterator<Item = KmerN<N>> + Clone,
+    ) -> (Range<usize>, u8) {
+        let last = read_len - self.kmer_len;
+        let mut best = 0..0;
+        let mut current = 0..0;
+        for (start, kmer) in (0..=last).rev().zip(kmers.clone()) {
             let revcomp = kmer.revcomp(self.kmer_len);
-            let good_node = self.graph_has_good_node_n(&kmer, &revcomp);
-            kmers.push((kmer, revcomp));
-            if good_node {
-                good_base_delta[start] += 1;
-                good_base_delta[start + self.kmer_len] -= 1;
+            if !self.graph_has_good_node_n(&kmer, &revcomp) {
+                continue;
+            }
+
+            let end = start + self.kmer_len;
+            if current.is_empty() || end < current.start {
+                if current.len() >= best.len() {
+                    best = current;
+                }
+                current = start..end;
+            } else {
+                current.start = start;
             }
         }
-
-        let mut best_left = 0usize;
-        let mut best_len = 0usize;
-        let mut current_left = 0usize;
-        let mut current_len = 0usize;
-        let mut depth = 0i32;
-        for (pos, delta) in good_base_delta.iter().take(read.len()).copied().enumerate() {
-            depth += delta;
-            if depth > 0 {
-                if current_len == 0 {
-                    current_left = pos;
-                }
-                current_len += 1;
-            } else if current_len > 0 {
-                if current_len > best_len {
-                    best_left = current_left;
-                    best_len = current_len;
-                }
-                current_len = 0;
-            }
+        if current.len() >= best.len() {
+            best = current;
         }
-        if current_len > best_len {
-            best_left = current_left;
-            best_len = current_len;
+        if best.is_empty() {
+            return (0..0, 0);
         }
 
-        if best_len < self.kmer_len {
-            return (String::new(), 0);
-        }
-        let clipped = read[best_left..best_left + best_len].to_string();
-        let mut color = 0u8;
-        for start in best_left..=best_left + best_len - self.kmer_len {
-            let (kmer, revcomp) = kmers[start];
+        let mut color = 0;
+        // Color considers every k-mer in the retained span, including k-mers
+        // inside it that did not contribute to choosing that span.
+        for kmer in kmers
+            .skip(read_len - best.end)
+            .take(best.len() - self.kmer_len + 1)
+        {
+            let revcomp = kmer.revcomp(self.kmer_len);
             if let Some(kmer_color) = self.graph_colors.get_n(&kmer) {
                 color |= *kmer_color;
             }
@@ -11953,7 +11972,7 @@ impl<'a> GraphCleaner<'a> {
                 color |= *kmer_color;
             }
         }
-        (clipped, color)
+        (best, color)
     }
 
     fn graph_has_good_node_n<const N: usize>(&self, kmer: &KmerN<N>, revcomp: &KmerN<N>) -> bool {
@@ -12904,6 +12923,25 @@ mod tests {
             ("TACGT".to_string(), 1)
         );
         assert_eq!(cleaner.check_and_clip_read_lite("TTTT"), (String::new(), 0));
+    }
+
+    #[test]
+    fn test_graph_cleaner_packed_clip_keeps_leftmost_equal_span() {
+        let mut graphs = vec![graph_with_right_kmers(
+            "target1",
+            "AAACCC",
+            &[("AAA", 2), ("CCC", 3)],
+        )];
+        let mut reads = Vec::<ReadPair>::new();
+        let cleaner = GraphCleaner::new(&mut graphs, &mut reads, 3, 0.0, false, true, 1);
+        let mut holder = ReadHolder::new(false);
+        holder.push_back_str(&"A".repeat(29));
+        holder.push_back_str("AAAATATATACCCC");
+
+        assert_eq!(
+            cleaner.clip_packed_read(&holder.string_iter_at(1)),
+            (0..4, 1)
+        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ Pure Rust port of NCBI's [SKESA](https://github.com/ncbi/SKESA) (Strategic K-mer
 Based on SKESA v2.4.0 / SAUTE v1.3.0 (commit [`27caba2`](https://github.com/ncbi/SKESA/commit/27caba2ed075c7f44dd5bd4a24332c23b5b2bdaa), 2024-10-11)
 
 * 2026-12-13: 0.4.0 adds the `gfa-connector` CLI and library API. Fixed automatic maximum k-mer selection and paired-read graph filtering. The Shovill fixture now produces a byte-identical draft FASTA and GFA to upstream SKESA.
-* 2027-08-16: New Rust API, exposing less of the internals (let me know if you need more access). Rust crate version bumped
-* 2027-08-16: Performance and parity now back
+* 2026-08-16: New Rust API, exposing less of the internals (let me know if you need more access). Rust crate version bumped
+* 2026-08-16: Performance and parity now back
 * 2026-08-14: SAUTE parity but more testing needed. Changing data structures to be closer to original, improving performance
 * 2026-08-13: Initial SAUTE translation
 * 2026-08-11: Larger audit performed
